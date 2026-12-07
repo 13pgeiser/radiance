@@ -445,7 +445,7 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
     const int64_t ood_rank = p_int(a, "ood_rank", 0);
     const double ood_max_dist = (double)p_f32(a, "ood_max_dist", -1.0f);
     const int64_t ood_norm = p_int(a, "ood_norm", 1);
-    if (n <= 0 || hc <= 1 || n_routes < 1 || n_routes > 8 || max_slots < 1) return RAD_E_SHAPE;
+    if (n <= 0 || hc < 1 || n_routes < 1 || n_routes > 16 || max_slots < 1) return RAD_E_SHAPE;
     const int64_t hn = hc * n;
     const int64_t rows = rows_of(h, hn);
     if (rows <= 0 || numel(on) < rows || numel(seq_route) < max_slots) return RAD_E_SHAPE;
@@ -547,7 +547,7 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
     const int64_t n_routes = p_int(a, "n_routes", 0), n_experts = p_int(a, "n_experts", 0);
     const int64_t max_slots = p_int(a, "max_slots", 0);
     const float sc = p_f32(a, "scale", 1.0f);
-    if (n <= 0 || hc <= 1 || n_routes < 1 || n_experts < 1 || max_slots < 1) return RAD_E_SHAPE;
+    if (n <= 0 || hc < 1 || n_routes < 1 || n_experts < 1 || max_slots < 1) return RAD_E_SHAPE;
     const int64_t hn = hc * n;
     const int64_t rows = rows_of(h, hn);
     if (rows <= 0 || numel(v) < n_experts * hn || numel(on) < rows ||
@@ -617,7 +617,7 @@ int ref_hc_token_gate_eval(const RadArgs* a, RadStream) {
     const int64_t n_gates   = p_int(a, "n_gates", 0);
     const int32_t eval_mask = (int32_t)p_int(a, "eval_mask", -1);
     const int32_t raw_mode  = (int32_t)p_int(a, "raw_mode", 0);
-    if (n <= 0 || hc <= 1 || n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES)
+    if (n <= 0 || hc < 1 || n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES)
         return RAD_E_SHAPE;
     const int64_t hn   = hc * n;
     const int64_t rows = rows_of(h, hn);
@@ -784,7 +784,7 @@ int ref_hc_token_gate_add(const RadArgs* a, RadStream) {
     const int64_t n_gates   = p_int(a, "n_gates", 0);
     const float   sc        = p_f32(a, "scale", 1.0f);
     const int32_t gate_mask = (int32_t)p_int(a, "gate_mask", -1);
-    if (n <= 0 || hc <= 1 || n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES)
+    if (n <= 0 || hc < 1 || n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES)
         return RAD_E_SHAPE;
     const int64_t hn   = hc * n;
     const int64_t rows = rows_of(h, hn);
@@ -862,7 +862,7 @@ int ref_hc_cast_tgate_add(const RadArgs* a, RadStream) {
     const int64_t max_slots = p_int(a, "max_slots", 0), n_gates = p_int(a, "n_gates", 0);
     const float sc = p_f32(a, "scale", 1.0f), tsc = p_f32(a, "tscale", 1.0f);
     const int32_t gate_mask = (int32_t)p_int(a, "gate_mask", -1);
-    if (n <= 0 || hc <= 1 || n_routes < 1 || n_experts < 1 || max_slots < 1 ||
+    if (n <= 0 || hc < 1 || n_routes < 1 || n_experts < 1 || max_slots < 1 ||
         n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES)
         return RAD_E_SHAPE;
     const int64_t hn = hc * n;

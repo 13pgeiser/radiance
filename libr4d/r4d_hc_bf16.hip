@@ -714,8 +714,8 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
     const float inv_norm = rsqrtf(tot_ss + 1e-12f);
 
     const float* bias = rtbl + (long)(1 + n_routes) * hn;
-    __shared__ float s_scores[8];
-    for (int c = 0; c < n_routes && c < 8; ++c) {
+    __shared__ float s_scores[16];
+    for (int c = 0; c < n_routes && c < 16; ++c) {
         const float* wc = rtbl + (long)(1 + c) * hn;
         float acc = 0.0f;
         for (long j = threadIdx.x; j < hn; j += kThreads)
@@ -788,7 +788,7 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
     if (threadIdx.x == 0) {
         int best = -1;
         float best_s = -1e30f, second_s = -1e30f;
-        for (int c = 0; c < n_routes && c < 8; ++c) {
+        for (int c = 0; c < n_routes && c < 16; ++c) {
             const float sc = s_scores[c];
             if (sc > best_s) { second_s = best_s; best_s = sc; best = c; }
             else if (sc > second_s) { second_s = sc; }
@@ -6811,7 +6811,7 @@ extern "C" int r4d_rad_hc_cast_route(const RadArgs* a, RadStream stream) {
     const int ood_rank = (int)r4d_geti_or(a, "ood_rank", 0);
     const float ood_max_dist = (float)r4d_getf(a, "ood_max_dist", -1.0);
     const int ood_norm = (int)r4d_geti_or(a, "ood_norm", 1);
-    if (n_routes < 1 || n_routes > 8 || max_slots < 1) return R4D_NO(RAD_E_INVAL);
+    if (n_routes < 1 || n_routes > 16 || max_slots < 1) return R4D_NO(RAD_E_INVAL);
     const long long hn = hc * n;
     if (ood_basis && ood_rank > 0 && r4d_numel(ood_basis) < (long long)ood_rank * hn)
         return R4D_NO(RAD_E_STRIDE);
@@ -6846,7 +6846,7 @@ extern "C" int r4d_rad_hc_cast_add(const RadArgs* a, RadStream stream) {
     const int n_routes  = (int)r4d_geti_or(a, "n_routes", 0);
     const int n_experts = (int)r4d_geti_or(a, "n_experts", 0);
     const int max_slots = (int)r4d_geti_or(a, "max_slots", 0);
-    if (n_routes < 1 || n_routes > 8 || n_experts < 1 || n_experts > 8 || max_slots < 1)
+    if (n_routes < 1 || n_routes > 16 || n_experts < 1 || n_experts > 16 || max_slots < 1)
         return R4D_NO(RAD_E_INVAL);
     if (ecfg && r4d_numel(ecfg) < (long long)n_experts * 4) return R4D_NO(RAD_E_STRIDE);
 
@@ -6984,7 +6984,7 @@ extern "C" int r4d_rad_hc_cast_tgate_add(const RadArgs* a, RadStream stream) {
     const int max_slots = (int)r4d_geti_or(a, "max_slots", 0);
     const int n_gates   = (int)r4d_geti_or(a, "n_gates", 0);
     const int gate_mask = (int)r4d_geti_or(a, "gate_mask", -1);
-    if (n_routes < 1 || n_routes > 8 || n_experts < 1 || n_experts > 8 || max_slots < 1 ||
+    if (n_routes < 1 || n_routes > 16 || n_experts < 1 || n_experts > 16 || max_slots < 1 ||
         n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES)
         return R4D_NO(RAD_E_INVAL);
     long long tvrows = 0, rgrows = 0;

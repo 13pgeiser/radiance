@@ -1095,8 +1095,8 @@ static int control_vector_load_cast(const std::string& path, const std::string& 
             const int64_t n_routes  = pj.cast_n_routes;
             const int64_t n_experts = pj.cast_n_experts;
             const int64_t rlayer    = pj.cast_router_layer;
-            if (n_routes < 1 || n_routes > 8 || n_experts < 1 || n_experts > 8)
-                return fail("control vector " + path + ": cast n_routes and n_experts must be in 1..8");
+            if (n_routes < 1 || n_routes > 16 || n_experts < 1 || n_experts > 16)
+                return fail("control vector " + path + ": cast n_routes and n_experts must be in 1..16");
             if (rlayer < 1 || rlayer >= n_model_layers)
                 return fail("control vector " + path + ": cast router_layer out of range");
             if ((int64_t) pj.cast_bias.size() != n_routes || (int64_t) pj.cast_rmap.size() != n_routes * 3)

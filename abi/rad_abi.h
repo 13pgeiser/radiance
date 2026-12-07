@@ -23,7 +23,7 @@ extern "C" {
 /* Extra encoder feature planes carried with each request. */
 #define RAD_ENCODER_MAX_AUX 4
 /* Maximum rank (directions per layer) a control vector package may carry. */
-#define RAD_CONTROL_VECTOR_MAX_RANK 32
+#define RAD_CONTROL_VECTOR_MAX_RANK 64
 /* Maximum independent per-token soft-ramp gates (CAST v2/v3) carried by a single package. */
 #define RAD_CONTROL_VECTOR_MAX_TOKEN_GATES 8
 /* Rolling-window PID history ring length (64 max_spec + 1 committed slot) for CAST v3. */
