@@ -481,6 +481,9 @@ struct Model {
      * (ar_pcn_world). Unset, the program at every world is the stock one.
      * shortcut: an environment variable read at declare; a config key if it becomes the default. */
     bool ar_pcn3 = false;
+    /* RADIANCE_DS41_ROUTER_BF16=1: the routers' f32 projections held as bf16 (GlmRouter::Config::w_bf16;
+     * this checkpoint's are bf16 values, so the routing is unchanged and the router reads half the bytes). */
+    bool router_bf16 = false;
     /* RADIANCE_DS41_STEP_TRIM: a bit for each trim of the step's op program (kTrim*), none of
      * which changes a byte of the output. Unset or 0, the program is the stock one.
      * shortcut: an environment variable read at declare; a config key if it becomes the default. */
@@ -1593,6 +1596,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     s.cfg.norm_topk = c.norm_topk;
     s.cfg.sigmoid_router = 1;
     s.cfg.router_score = "sqrtsoftplus";
+    s.cfg.router_w_bf16 = m.router_bf16 ? 1 : 0;
     s.cfg.route_scale = c.route_scale;
     s.cfg.swiglu_limit = c.swiglu_limit;
     s.cfg.shared_ungated = 1;
@@ -1812,6 +1816,7 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
     s.cfg.norm_topk = c.norm_topk;
     s.cfg.sigmoid_router = 1;
     s.cfg.router_score = "sqrtsoftplus";
+    s.cfg.router_w_bf16 = m.router_bf16 ? 1 : 0;
     s.cfg.route_scale = c.route_scale;
     s.cfg.swiglu_limit = c.swiglu_limit;
     s.cfg.shared_ungated = 1;
@@ -2144,6 +2149,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     auto& nm = m.nm;
     DS_TRY(read_cfg(m.c, meta));
     if (const char* s = std::getenv("RADIANCE_DS41_AR_PCN3")) m.ar_pcn3 = !std::strcmp(s, "1");
+    if (const char* s = std::getenv("RADIANCE_DS41_ROUTER_BF16")) m.router_bf16 = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_STEP_TRIM")) m.trim = std::atoi(s) & 7;
     m.release = is_release(meta);
     m.vl = ctx->max_enc_patches > 0;
