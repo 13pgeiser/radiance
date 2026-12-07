@@ -179,6 +179,30 @@ static const RadConstraint cGatedHadQuantI8g[] = {
     C_EQ("group", 256), C_DIV("n", 256), C_IN("dtype", "bf16"), C_IN("act", "silu sigmoid"),
 };
 
+/* The fused decode step -- the convolution, the recurrence and (for the `_had` op) the rotated
+ * int8 codes -- at the geometry the model declares: head 128, conv width 4, and a step of at most
+ * eight tokens a sequence, which is what the LDS window and the eight-token staging are built
+ * for. `per_candidate` is the only state form it serves; see the unit's header for why `anchor` is
+ * a second contract and not a flag.
+ *
+ * The `group` forms are two rows because the parameter is optional and a constraint can only hold
+ * on a value: the wide one is IQ8R's paired scale and is refused unless `group` is 256, and the
+ * narrow one is everything else -- a trunk whose codes are one scale a 128 columns declares the op
+ * with no `group` at all, and an absent value matches no constraint. A declaration that names
+ * another width reaches the narrow row's launch, which refuses it. */
+static const RadConstraint cGdnConvRecurrent[] = {
+    C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("conv_width", 4),
+    C_GE("q_len", 1), C_LE("q_len", 8),
+    C_IN("state_form", "per_candidate"),
+};
+static const RadConstraint cGdnConvRecurrentWide[] = {
+    C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("conv_width", 4),
+    C_GE("q_len", 1), C_LE("q_len", 8),
+    /* The pair shares one scale, so an odd head count has no partner to arrive at. */
+    C_DIV("n_head_v", 2),
+    C_IN("state_form", "per_candidate"), C_IN("group", "256"),
+};
+
 /* ================================================================== rows */
 
 static const RadKernelInfo kKernels[] = {
@@ -300,6 +324,53 @@ static const RadKernelInfo kKernels[] = {
                    "bf16 q/k/v/o and z, f32 a/b/A_log/dt_bias/norm_w -> bf16 o, in-place state",
                    R2D_PRIO, cGdnRecurrent,
                    r2d_rad_gdn_recurrent_update),
+
+    /* The same step with the convolution fused in front of it: q, k and v are never written, and
+     * the workgroup convolves its own three quarters of a fused projection row into LDS. The
+     * conv state's rolling window is gdn_conv_update's. */
+    ROW_DEV_NOTUNE("r2d_gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update",
+                   "gdn",
+                   "RDNA2 wave32 gdn decode fold: the depthwise causal convolution of a key head's "
+                   "q and k and a value head's v into LDS, then the 128x128-state recurrence and "
+                   "the gated RMS norm, per_candidate slots",
+                   "head_k 128, head_v 128, conv_width 4, q_len 1..8, state_form per_candidate, "
+                   "f32 or f16 state; bf16 or f32 conv weight, any head ratio",
+                   "bf16 x/conv_state/a/b/z/o, bf16 or f32 conv_w and conv_b, f32 "
+                   "A_log/dt_bias/norm_w -> bf16 o, in-place conv and recurrent state",
+                   R2D_PRIO, cGdnConvRecurrent,
+                   r2d_rad_gdn_conv_recurrent_update),
+
+    /* And the rotated int8 epilogue over that o: had_quant_act_i8g's codes, one scale a
+     * (token, value head) at `group` 128, one a pair of heads at 256. The pair's amax spans two
+     * workgroups, so this form is the one that keeps counters between launches. */
+    ROW_DEV_NOTUNE("r2d_gdn_conv_recurrent_update_had_k128_v128_g256",
+                   "gdn_conv_recurrent_update_had", "gdn",
+                   "the fold above with had_quant_act_i8g's pass in its epilogue at IQ8R's "
+                   "group 256: one scale over two value heads, each rotated on its own 128, from "
+                   "the stored bf16 o",
+                   "head_k 128, head_v 128, conv_width 4, q_len 1..8, group 256, state_form "
+                   "per_candidate; the codes are had_quant_act_i8g's over o",
+                   "as the fold, plus i8 o_q [tokens, n_head_v * head_v] and f32 o_scale "
+                   "[tokens, n_head_v / 2]",
+                   R2D_PRIO + 10, cGdnConvRecurrentWide,
+                   r2d_rad_gdn_conv_recurrent_update_had, r2d_rad_gdn_conv_recurrent_scratch,
+                   nullptr, nullptr, r2d_shape_gdn_conv_recurrent_had, nullptr,
+                   r2d_fuse_gdn_conv_recurrent_update_had),
+
+    /* The narrow form, and the one a trunk with no `group` parameter reaches: the scale is the
+     * workgroup's own row, quantised in place, so nothing is kept between launches. */
+    ROW_DEV_NOTUNE("r2d_gdn_conv_recurrent_update_had_k128_v128",
+                   "gdn_conv_recurrent_update_had", "gdn",
+                   "the fold above with had_quant_act_i8g's 128-wide rotation in its epilogue: one "
+                   "scale a (token, value head) row, quantised where it was just written",
+                   "head_k 128, head_v 128, conv_width 4, q_len 1..8, group absent or 128, "
+                   "state_form per_candidate; the codes are had_quant_act_i8g's over o",
+                   "as the fold, plus i8 o_q [tokens, n_head_v * head_v] and f32 o_scale "
+                   "[tokens, n_head_v]",
+                   R2D_PRIO, cGdnConvRecurrent,
+                   r2d_rad_gdn_conv_recurrent_update_had, nullptr, nullptr, nullptr,
+                   r2d_shape_gdn_conv_recurrent_had, nullptr,
+                   r2d_fuse_gdn_conv_recurrent_update_had),
 
     ROW_DEV_NOTUNE("r2d_moe_scatter_i32", "moe_scatter", "moe",
                    "RDNA2 wave32 stable counting sort of the routing slots by expert: one "

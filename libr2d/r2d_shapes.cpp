@@ -168,6 +168,28 @@ int r2d_shape_attn_paged(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     R2D_PICK(list);
 }
 
+/* An index-fill descriptor of any dtype: the gdn state caches are index-addressed floats, and the
+ * pfx-less builders above only spell the i32 forms. */
+RadOpdDesc sh_idx(uint32_t dt, int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t max,
+                  uint32_t flags, int64_t konst = -1) {
+    RadOpdDesc d = opd(dt, d0, d1, d2, d3);
+    d.fill      = (uint32_t)RAD_FILL_INDEX;
+    d.idx_max   = max;
+    d.idx_const = konst;
+    d.flags     = flags;
+    return d;
+}
+
+/* `cu` as libref builds it: N+1 i32 entries, each sequence's prefix sum. */
+RadOpdDesc sh_cu(int64_t S) {
+    RadOpdDesc d = opd((uint32_t)RAD_I32, S + 1);
+    d.fill      = (uint32_t)RAD_FILL_INDEX;
+    d.idx_max   = 0;
+    d.idx_const = -1;
+    d.flags     = (uint32_t)RAD_OPD_F_IDX_CU;
+    return d;
+}
+
 /* moe_scatter's: the routing in, the same slots sorted by expert out, then the offsets and the
  * counts, as libref's hook describes them so that one fixture covers every library's row. The ids
  * draw over the whole router, [0, n_expert), which exercises the sort rather than the dropping of
@@ -205,6 +227,50 @@ int r2d_shape_logits_gemm(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     const int64_t ne = gi(p, n_p, "n_embd", 0);
     if (M <= 0 || nv <= 0 || ne <= 0) return RAD_E_UNSUPPORTED;
     const RadOpdDesc list[] = { opd(D, M, ne), opd(D, nv, ne), opd((uint32_t)RAD_F32, M, nv) };
+    R2D_PICK(list);
+}
+
+/* gdn_conv_recurrent_update_had's, laid out as libref's gdn_conv_recurrent_update is (ref_shapes.cpp
+ * gdn_recurrent_tail) and then the two operands that op does not have: the codes and their scale.
+ * The head counts are not parameters of any gdn op -- a kernel reads them off the tensors -- so the
+ * caller supplies `n_head_k` and `n_head_v` (rad-kbench's ShapeCtx does), and `n_seq` for a ragged
+ * batch. This hook is the only description the `_had` op has: libref implements the base op and the
+ * quantiser separately, and the ABI's fusion step holds sixteen operands while this fold has
+ * eighteen, so a chain cannot describe it either. */
+int r2d_shape_gdn_conv_recurrent_had(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t Hk = gi(p, n_p, "n_head_k", 0), Hv = gi(p, n_p, "n_head_v", 0);
+    const int64_t hk = gi(p, n_p, "head_k", 0), hv = gi(p, n_p, "head_v", 0);
+    const int64_t width = gi(p, n_p, "conv_width", 4);
+    const int64_t M = gi(p, n_p, "q_len", 0);          /* the band's ceiling */
+    const int64_t S = gi(p, n_p, "n_seq", 1);
+    /* One scale a (token, head) at `group` 128, one a pair of heads at 256 (IQ8R's). */
+    const int64_t grp = gi(p, n_p, "group", hv);
+    if (Hk <= 0 || Hv <= 0 || hk <= 0 || hv <= 0 || width < 2 || M <= 0 || S <= 0) 
+        return RAD_E_UNSUPPORTED;
+    if (grp != hv && grp != 2 * hv) return RAD_E_UNSUPPORTED;
+
+    const uint32_t D = (uint32_t)RAD_BF16, F = (uint32_t)RAD_F32;
+    const int64_t T = S * M, conv_dim = 2 * Hk * hk + Hv * hv;
+    const int64_t sl = width - 2 + M;
+    const RadOpdDesc list[] = {
+        opd(D, T, conv_dim),                                   /* x */
+        opd(D, conv_dim, width),                               /* conv_w */
+        opd_none(),                                            /* conv_b */
+        sh_idx(D, S, conv_dim, sl, 0, S, (uint32_t)RAD_OPD_F_IDX_UNIQUE),  /* conv_state */
+        sh_idx((uint32_t)RAD_I32, S, 0, 0, 0, S,
+               (uint32_t)RAD_OPD_F_IDX_UNIQUE),                /* conv_idx: one slot a sequence */
+        opd(D, T, Hv), opd(D, T, Hv),                          /* a, b */
+        opd(F, Hv), opd(F, Hv),                                /* A_log, dt_bias */
+        sh_idx(F, T, Hv, hv, hk, T, (uint32_t)RAD_OPD_F_IDX_UNIQUE),    /* state: a slot a token */
+        sh_idx((uint32_t)RAD_I32, S, M, 0, 0, T, 0),           /* state_idx [S, q_len] */
+        sh_idx((uint32_t)RAD_I32, S, 0, 0, 0, 0, 0, 1),        /* num_accepted: all ones */
+        sh_cu(S),                                              /* cu */
+        opd(D, T, Hv, hv),                                     /* z */
+        opd(F, hv),                                            /* norm_w */
+        opd(D, T, Hv, hv),                                     /* o */
+        opd((uint32_t)RAD_I8, T, Hv * hv),                     /* o_q */
+        opd(F, T, grp == 2 * hv ? Hv / 2 : Hv),                /* o_scale */
+    };
     R2D_PICK(list);
 }
 

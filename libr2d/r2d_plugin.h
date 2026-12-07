@@ -69,6 +69,14 @@ int r2d_shape_rmsnorm_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
 int r2d_shape_had_quant_act_i8g(const RadParam*, int, int, RadOpdDesc*);
 int r2d_shape_gated_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
 int r2d_shape_gate_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+/* --- the same step with the convolution fused in front of it (r2d_gdn_conv_recurrent.hip) --- */
+int r2d_rad_gdn_conv_recurrent_update(const RadArgs*, RadStream);
+int r2d_rad_gdn_conv_recurrent_update_had(const RadArgs*, RadStream);
+int64_t r2d_rad_gdn_conv_recurrent_scratch(const RadArgs*);
+int r2d_shape_gdn_conv_recurrent_had(const RadParam*, int, int, RadOpdDesc*);
+int r2d_fuse_gdn_conv_recurrent_update_had(const RadParam*, int, uint64_t, int, RadFuseStep*);
+
+/* --- the rotated int8 group quantiser (r2d_had_quant_i8.hip) --- */
 
 #ifdef __cplusplus
 }

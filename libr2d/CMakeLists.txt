@@ -42,6 +42,7 @@ set(R2D_HIP_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_attn_dense_q.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_gdn.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_gdn_recurrent.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/r2d_gdn_conv_recurrent.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_logits.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_moe_gather.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_logits_i8.hip
