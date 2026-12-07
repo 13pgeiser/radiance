@@ -85,6 +85,7 @@ server::TransportOptions transport_options(const FleetConfig& fc) {
     t.api_key = c.api_key;
     t.cors = c.cors;
     t.keyless_remote_access = c.keyless_remote_access;
+    t.dashboard_lite = c.dashboard_lite;
     t.read_timeout_s = c.http_read_timeout_s;
     t.write_timeout_s = c.http_write_timeout_s;
     t.keep_alive_timeout_s = c.http_keep_alive_timeout_s;
@@ -644,6 +645,7 @@ private:
         std::string              host, api_key;
         std::vector<std::string> allow_hosts;
         bool                     keyless_remote_access = false;
+        bool                     dashboard_lite = false;
     };
     struct View {
         std::vector<Group> groups;
@@ -693,7 +695,8 @@ private:
 Fleet::Fleet(FleetConfig fc)
     : fc_(std::move(fc)),
       op_{ fc_.models.front().cfg.host, fc_.models.front().cfg.api_key,
-           fc_.models.front().cfg.allow_hosts, fc_.models.front().cfg.keyless_remote_access },
+           fc_.models.front().cfg.allow_hosts, fc_.models.front().cfg.keyless_remote_access,
+           fc_.models.front().cfg.dashboard_lite },
       front_(transport_options(fc_), fc_.keepalive_ms) {
     publish_view();
     dev_stuck_exit_ms.store(fc_.stuck_exit_ms, std::memory_order_relaxed);
@@ -2762,6 +2765,7 @@ std::string Fleet::reload() {
     if (a.host != b.host || a.port != b.port || a.api_key != b.api_key ||
         a.http_threads != b.http_threads || a.cors != b.cors || a.allow_hosts != b.allow_hosts ||
         a.keyless_remote_access != b.keyless_remote_access ||
+        a.dashboard_lite != b.dashboard_lite ||
         nf.cards != fc_.cards)
         return "server: and cards: changes need a restart";
     /* A loaded single-model engine has already split its pools against these reserves. */
@@ -3224,12 +3228,35 @@ void Fleet::add_routes() {
      * comes from the sampler's last read, so a page that polls this reads nothing of the engine:
      * it neither brings a model back nor costs a running one anything. A model's history is as
      * open as its /stats, whose figures it repeats, and the fleet's as guarded as /admin/fleet:
-     * a browser the fleet view is refused to still draws the server's own model from it. */
-    front_.route("GET", "/history", [this, guard, ok](const server::HttpRequest& q) {
+     * a browser the fleet view is refused to still draws the server's own model from it.
+     *
+     * Dashboard Lite (--dashboard-lite / RADIANCE_DASHBOARD_LITE): with an API key configured, a
+     * caller that offers no key -- or a wrong one -- is served the redacted history instead of the
+     * refusal, tagged "limited": true, so the page opens for a viewer who holds no key and shows
+     * what a stranger may see. A foreign Origin is still refused: the limited view is for a person
+     * opening the page, not for a page in someone else's browser. */
+    auto lite_for = [this](const server::HttpRequest& q) {
+        return op_.dashboard_lite && !op_.api_key.empty() && !operator_ok(q);
+    };
+    auto cross_origin = [](const server::HttpRequest& q) {
+        return server::HttpResponse::json_body(
+            403, server::error_body(q.path, 403, "permission_error",
+                                    "a request from a page on another origin is refused"));
+    };
+    front_.route("GET", "/history", [this, guard, ok, lite_for, cross_origin](const server::HttpRequest& q) {
         double since = 0;
         if (auto it = q.query.find("since"); it != q.query.end()) since = std::strtod(it->second.c_str(), nullptr);
-        if (auto it = q.query.find("model"); it != q.query.end() && !it->second.empty())
+        if (auto it = q.query.find("model"); it != q.query.end() && !it->second.empty()) {
+            if (lite_for(q)) {
+                if (q.is_cross_origin()) return cross_origin(q);
+                return server::HttpResponse::json_body(200, history_.model_body(it->second, since, true));
+            }
             return server::HttpResponse::json_body(200, history_.model_body(it->second, since));
+        }
+        if (lite_for(q)) {
+            if (q.is_cross_origin()) return cross_origin(q);
+            return server::HttpResponse::json_body(200, history_.fleet_body(since, true));
+        }
         if (auto g = guard(q)) return *g;
         return server::HttpResponse::json_body(200, history_.fleet_body(since));
     });
