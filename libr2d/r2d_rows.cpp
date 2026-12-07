@@ -140,6 +140,34 @@ static const RadConstraint cMoeGather[] = {
     C_IN("dtype", "bf16"), C_GE("M", 1), C_GE("n", 1), C_GE("top_k", 1), C_LE("top_k", 64),
 };
 
+/* ================================================================== the rotated int8 producers
+ *
+ * IQ8R's activation: one f32 scale per 256 columns, each 128-wide half rotated on its own, for a
+ * weight stored at i8a8h whose scale carries the factor of 128 the rotation costs. `n` is whole
+ * 256s because a rotation block may not straddle the end of a row: a half butterfly over padding
+ * mixes real values with nothing, and no rotated weight block matches it. Everything else the ops
+ * take (the gain at bf16 or f32, an optional residual, an optional bf16 plane) is read off the
+ * operands, so nothing about them is left to the geometry. */
+static const RadConstraint cHadQuantI8g[] = {
+    C_EQ("group", 256), C_DIV("n", 256), C_IN("dtype", "bf16"),
+};
+
+/* The same pass where a scale covers a SINGLE 128-wide rotation: a routed arm whose expert width a
+ * rank's share does not tile in 256s, and a drafter's linears, both of which the architectures
+ * declare at 128. One arm of the same kernel, so the rotation and the quantiser cannot drift
+ * between the two bands. */
+static const RadConstraint cHadQuantActI8g128[] = {
+    C_EQ("group", 128), C_DIV("n", 128), C_IN("dtype", "bf16"),
+};
+
+/* The two gated forms compute the activation the geometry names. `situ` softcaps the gate and the
+ * up half and is a different function, so it is not claimed here -- a model that asks for it gets
+ * the unfused `situ_mul` and a quantiser, which is what the architecture declares next. The packed
+ * form's product and the gate form's are also not interchangeable: see r2d_quant_had.hip. */
+static const RadConstraint cGatedHadQuantI8g[] = {
+    C_EQ("group", 256), C_DIV("n", 256), C_IN("dtype", "bf16"), C_IN("act", "silu sigmoid"),
+};
+
 /* ================================================================== rows */
 
 static const RadKernelInfo kKernels[] = {
@@ -293,6 +321,70 @@ static const RadKernelInfo kKernels[] = {
                    "route plane kept at f32 is read at its own dtype",
                    R2D_PRIO, cMoeGather,
                    r2d_rad_moe_gather, nullptr, nullptr, nullptr, r2d_shape_moe_gather),
+    /* The rotated int8 producers: the arm that writes the codes is the second pass of the norm
+     * (pass one is the row's sum of squares) and, for the other three, the only pass -- one wave a
+     * 256-column group, four values a lane, the rotation in registers and one dword of codes and
+     * one f32 scale a lane group. `out_bf16` is the unrotated norm output or product when the
+     * graph binds it, and nothing when it does not. */
+    ROW_DEV_NOTUNE("r2d_rmsnorm_had_quant_i8g", "rmsnorm_had_quant_i8g", "quant",
+                   "RDNA2 wave32 RMS norm, width-128 Hadamard and per-256 int8 quantiser in one "
+                   "pass: one wave a row, the residual added and stored first (bf16-narrowed, as "
+                   "the unfused add would be), pass two normalising, rotating and quantising",
+                   "group=256, n a multiple of 256, dtype=bf16, an optional residual and an "
+                   "optional unrotated bf16 norm output",
+                   "bf16 x, a bf16 residual in and out, a bf16 or f32 gain -> int8 codes [M, n] "
+                   "with an f32 scale per (row, 256 columns), an optional bf16 norm output",
+                   R2D_PRIO, cHadQuantI8g,
+                   r2d_rad_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
+                   r2d_shape_rmsnorm_had_quant_i8g),
+
+    ROW_DEV_NOTUNE("r2d_had_quant_act_i8g", "had_quant_act_i8g", "quant",
+                   "RDNA2 wave32 width-128 Hadamard and per-256 int8 quantiser over an existing "
+                   "bf16 row: one wave a 256-column group, no pass over the row and no barrier",
+                   "group=256, n a multiple of 256, dtype=bf16",
+                   "bf16 x -> int8 codes [M, n] with an f32 scale per (row, 256 columns)",
+                   R2D_PRIO, cHadQuantI8g,
+                   r2d_rad_had_quant_act_i8g, nullptr, nullptr, nullptr,
+                   r2d_shape_had_quant_act_i8g),
+
+    /* The per-(row, 128) band, and the one data/kernels.rkb's recorded cases of this op were taken
+     * at: one 128-wide rotation per scale, so the group IS the rotation. */
+    ROW_DEV_NOTUNE("r2d_had_quant_act_i8g_g128", "had_quant_act_i8g", "quant",
+                   "RDNA2 wave32 width-128 Hadamard and the per-128 int8 quantiser over an "
+                   "existing bf16 row: one wave a 128-column group",
+                   "group=128, n a multiple of 128, dtype=bf16",
+                   "bf16 x -> int8 codes [M, n] with an f32 scale per (row, 128 columns)",
+                   R2D_PRIO, cHadQuantActI8g128,
+                   r2d_rad_had_quant_act_i8g, nullptr, nullptr, nullptr,
+                   r2d_shape_had_quant_act_i8g),
+
+    ROW_DEV_NOTUNE("r2d_gated_had_quant_i8g", "gated_had_quant_i8g", "quant",
+                   "RDNA2 wave32 silu- or sigmoid-gated product over a packed [M, 2n] plane, the "
+                   "width-128 Hadamard and the per-256 int8 quantiser in one pass: the activation "
+                   "stays in f32 and the product is narrowed once, as silu_mul does",
+                   "group=256, n a multiple of 256, dtype=bf16, act silu or sigmoid, an optional "
+                   "bf16 product",
+                   "bf16 gate_up [M, 2n] -> int8 codes [M, n] with an f32 scale per (row, 256 "
+                   "columns), an optional bf16 unrotated product",
+                   R2D_PRIO, cGatedHadQuantI8g,
+                   r2d_rad_gated_had_quant_i8g, nullptr, nullptr, nullptr,
+                   r2d_shape_gated_had_quant_i8g),
+
+    /* A row here is a (token, head) pair: the gate is a column view of the [q|gate] projection at
+     * twice the head's pitch and the attention output is the other operand, so the kernel reads two
+     * pitches and writes one scale plane a head. */
+    ROW_DEV_NOTUNE("r2d_gate_had_quant_i8g", "gate_had_quant_i8g", "quant",
+                   "RDNA2 wave32 sigmoid(gate)*x with the gate on its own stride (a gated "
+                   "attention's [q|gate] column view), the width-128 Hadamard and the per-256 int8 "
+                   "quantiser in one pass: the activation is narrowed to bf16 before the multiply, "
+                   "as the sigmoid buffer and `mul` of the unfused pair round it",
+                   "group=256, n a multiple of 256, dtype=bf16, act silu or sigmoid, any pitch on "
+                   "either operand",
+                   "bf16 gate and bf16 x -> int8 codes [M, n] with an f32 scale per (row, 256 "
+                   "columns), an optional bf16 product",
+                   R2D_PRIO, cGatedHadQuantI8g,
+                   r2d_rad_gate_had_quant_i8g, nullptr, nullptr, nullptr,
+                   r2d_shape_gate_had_quant_i8g),
 };
 
 /* ================================================================== plugin exports */

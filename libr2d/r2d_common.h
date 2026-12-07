@@ -80,4 +80,26 @@ __device__ __forceinline__ float r2d_wave_sum(float v) {
     return r2d_xor_sum<32>(v);
 }
 
+/* The same exchange in float. */
+template <int N>
+__device__ __forceinline__ float r2d_xor_lane_f(float v) {
+    return __builtin_bit_cast(float, r2d_xor_lane_u32<N>(__builtin_bit_cast(uint32_t, v)));
+}
+
+/* The same butterfly for a maximum. A max is associative and commutative, so its partition cannot
+ * move a result the way a sum's can: this is exactly libref's amax over the group, whatever the
+ * order. */
+template <int N>
+__device__ __forceinline__ float r2d_xor_max(float v) {
+    static_assert(N >= 1 && N <= 32 && (N & (N - 1)) == 0, "lane group");
+    if constexpr (N >= 2)  v = fmaxf(v, r2d_xor_lane_f<1>(v));
+    if constexpr (N >= 4)  v = fmaxf(v, r2d_xor_lane_f<2>(v));
+    if constexpr (N >= 8)  v = fmaxf(v, r2d_xor_lane_f<4>(v));
+    if constexpr (N >= 16) v = fmaxf(v, r2d_xor_lane_f<8>(v));
+    if constexpr (N >= 32) v = fmaxf(v, r2d_xor_lane_f<16>(v));
+    return v;
+}
+
+__device__ __forceinline__ float r2d_wave_max(float v) { return r2d_xor_max<32>(v); }
+
 #endif /* R2D_COMMON_H */

@@ -45,6 +45,7 @@ set(R2D_HIP_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_logits.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_moe_gather.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_moe_scatter.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/r2d_quant_had.hip
 )
 
 set(R2D_DECL_SRCS

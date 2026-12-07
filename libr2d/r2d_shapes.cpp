@@ -78,6 +78,64 @@ int r2d_shape_gemm_i8a8h(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     R2D_PICK(list);
 }
 
+/* ================================================================== the rotated int8 producers
+ *
+ * `x`/`gate_up` at the activation dtype, the codes [M, n] int8, one f32 scale per `group` of
+ * columns, and the optional bf16 output each schema carries (the unrotated norm output or the
+ * unrotated product). `group` is IQ8R's 256 and n is whole 256s -- what the library's rows claim --
+ * so a geometry outside that band is not described at all rather than described as something the
+ * kernel would not produce. */
+static int64_t i8g_ngroups(const RadParam* p, int n_p, int64_t n) {
+    const int64_t grp = gi(p, n_p, "group", 0);
+    if (n <= 0 || grp <= 0 || n % grp) return -1;
+    return n / grp;
+}
+
+/* rmsnorm_had_quant_i8g: `x`, `residual`:inout?, `w`w -> `q`, `scale`, `out_bf16`?. */
+int r2d_shape_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const int64_t ng = i8g_ngroups(p, n_p, n);
+    if (M <= 0 || ng <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = { opd(D, M, n), opd(D, M, n), opd(D, n), opd((uint32_t)RAD_I8, M, n),
+                                opd((uint32_t)RAD_F32, M, ng), opd(D, M, n) };
+    R2D_PICK(list);
+}
+
+/* had_quant_act_i8g: `x` -> `q`, `scale`. */
+int r2d_shape_had_quant_act_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const int64_t ng = i8g_ngroups(p, n_p, n);
+    if (M <= 0 || ng <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = { opd(D, M, n), opd((uint32_t)RAD_I8, M, n),
+                                opd((uint32_t)RAD_F32, M, ng) };
+    R2D_PICK(list);
+}
+
+/* gated_had_quant_i8g: `gate_up` -> `q`, `scale`, `out_bf16`?. The packed plane is [M, 2n]. */
+int r2d_shape_gated_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const int64_t ng = i8g_ngroups(p, n_p, n);
+    if (M <= 0 || ng <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = { opd(D, M, 2 * n), opd((uint32_t)RAD_I8, M, n),
+                                opd((uint32_t)RAD_F32, M, ng), opd(D, M, n) };
+    R2D_PICK(list);
+}
+
+/* gate_had_quant_i8g: `gate`, `x` -> `q`, `scale`, `out_bf16`?. Two sources, one row each: the
+ * gate is the column view of a [q|gate] projection whose pitch the launch reads off the operand. */
+int r2d_shape_gate_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    const int64_t ng = i8g_ngroups(p, n_p, n);
+    if (M <= 0 || ng <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = { opd(D, M, n), opd(D, M, n), opd((uint32_t)RAD_I8, M, n),
+                                opd((uint32_t)RAD_F32, M, ng), opd(D, M, n) };
+    R2D_PICK(list);
+}
+
 /* attn_paged over a bf16 cache: q, kv_cache, block_table, seqused, no descales, out. The same
  * eight operands libr3d's and libr4d's hooks describe, so one fixture covers both. */
 int r2d_shape_attn_paged(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

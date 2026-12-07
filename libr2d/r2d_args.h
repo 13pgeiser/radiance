@@ -63,6 +63,24 @@ static inline long long r2d_rows_pitch(const RadTensor* t, long long n, long lon
     return trail == n ? r2d_row_pitch(t) : -1;
 }
 
+/* The same question for an operand that is a *column view* of a wider plane: the last extent is
+ * exactly `n`, elements are contiguous, and every extent above it is uniformly spaced, so
+ * [tokens, heads, n] flattens to tokens * heads rows at the head's pitch. That is the gate of a
+ * gated attention, which is the second half of a [q|gate] projection: one row per (token, head) at
+ * twice the head's width. A tensor that is contiguous falls back to a pitch of `n`, since a
+ * [tokens, heads * n] plane is the same bytes with rows of one head. Returns the pitch, or -1 when
+ * the rows are not evenly spaced (an outer axis was sliced too, so a row would read the next head's
+ * values). */
+static inline long long r2d_pitch_rows(const RadTensor* t, long long n) {
+    if (!t || t->rank < 1 || n <= 0) return -1;
+    if (t->shape[t->rank - 1] != n) return rad_tensor_is_contiguous(t) ? n : -1;
+    if (t->stride[t->rank - 1] != 1) return -1;
+    if (t->rank == 1) return n;
+    for (int i = (int)t->rank - 2; i >= 1; --i)
+        if (t->stride[i - 1] != t->shape[i] * t->stride[i]) return -1;
+    return t->stride[t->rank - 2];
+}
+
 /* ================================================================== dense operand views
  *
  * The GDN and dense-attention kernels index (token, head, element) arithmetically, so an operand

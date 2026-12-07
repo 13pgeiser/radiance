@@ -52,6 +52,16 @@ int r2d_rad_gdn_kkt_solve(const RadArgs*, RadStream);
 int r2d_rad_gdn_chunk_scan(const RadArgs*, RadStream);
 int r2d_rad_gdn_recurrent_update(const RadArgs*, RadStream);
 
+/* --- the rotated int8 producers of a w8a8 trunk (r2d_quant_had.hip) --- */
+int r2d_rad_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
+int r2d_rad_had_quant_act_i8g(const RadArgs*, RadStream);
+int r2d_rad_gated_had_quant_i8g(const RadArgs*, RadStream);
+int r2d_rad_gate_had_quant_i8g(const RadArgs*, RadStream);
+int r2d_shape_rmsnorm_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+int r2d_shape_had_quant_act_i8g(const RadParam*, int, int, RadOpdDesc*);
+int r2d_shape_gated_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+int r2d_shape_gate_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+
 #ifdef __cplusplus
 }
 #endif
