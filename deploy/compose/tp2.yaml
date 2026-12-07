@@ -40,6 +40,9 @@ services:
     # starts.
     environment:
       RADIANCE_API_KEY: ${RADIANCE_API_KEY:?set RADIANCE_API_KEY in .env}
+      # true serves the dashboard's limited view to a viewer with no key (docs/GUIDE.md):
+      # /history answers them redacted, tagged "limited"; every other route keeps its 401.
+      RADIANCE_DASHBOARD_LITE: ${RADIANCE_DASHBOARD_LITE:-false}
     # Docker's default seccomp profile refuses io_uring (used for the n-gram table's reads from the
     # model file) and the NUMA binding calls (mbind, set_mempolicy) the ROCm runtime makes for
     # host memory. seccomp-radiance.json beside this file is Docker's default plus exactly those
