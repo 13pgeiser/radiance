@@ -44,6 +44,20 @@ static const RadConstraint cGemmBiasBf16[] = {
     C_IN("act", "none gelu gelu_tanh"),
 };
 
+/* The grouped bf16 GEMM over one unquantised weight table. Both arms serve the whole op -- the tile
+ * arm above 16 sorted rows and the weight-streaming decode arm at or below it -- so the height is
+ * not a constraint either. N and K are unconstrained: a column tile and a K pass both take a tail
+ * as zeros. `a_order` is left unconstrained (both spellings are served, and an absent one is the
+ * schema's "token", as in libref). `n_expert` is bounded because every block finds its run by
+ * walking the offsets: 65536 experts is libr4d's ceiling for the same table, and a scan of that
+ * length against a tile of K-long products is still under a percent. The quantised weight forms and
+ * their `parts` stacking are moe_gemm_q's rows, which this one does not claim. */
+static const RadConstraint cMoeGemmBf16[] = {
+    C_IN("dtype", "bf16"),
+    C_GE("M", 1), C_GE("N", 1), C_GE("K", 1),
+    C_GE("n_expert", 1), C_LE("n_expert", 65536), C_GE("top_k", 1),
+};
+
 /* Paged attention over a bf16 cache, one row a head width: the lanes split the head into
  * head_dim / 32 elements each, so 64, 128 and 256 are the three the kernel is instantiated for and
  * a card is never handed a height it would have to refuse at launch. */
@@ -129,6 +143,16 @@ static const RadKernelInfo kKernels[] = {
                    "bf16 a, b, res and y, bf16 or f32 bias -> bf16 y",
                    R2D_PRIO, cGemmBiasBf16,
                    r2d_rad_gemm_nt_bias, nullptr, nullptr, nullptr, r2d_shape_gemm_nt_bias),
+
+    ROW_DEV_NOTUNE("r2d_moe_gemm_bf16", "moe_gemm", "moe",
+                   "RDNA2 wave32 grouped bf16 GEMM over an expert-sorted order: one run of one "
+                   "expert's rows a block, weight-row streaming decode arm (16 rows) and the 64x64 "
+                   "tile of r2d_tile64.h above it, f32 MACs in ascending k",
+                   "dtype=bf16, any M, N, K, n_expert and top_k, a_order token or sorted",
+                   "bf16 a and one bf16 [N, K] plane per expert, i32 sorted_tok and "
+                   "expert_offset -> bf16 y",
+                   R2D_PRIO, cMoeGemmBf16,
+                   r2d_rad_moe_gemm_bf16),
 
     ROW_DEV_NOTUNE("r2d_attn_paged_h64", "attn_paged", "attn",
                    "RDNA2 wave32 paged attention, head 64: one wave a (row, head), online softmax, "

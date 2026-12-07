@@ -16,6 +16,9 @@ int r2d_shape_gemm_bf16(const RadParam*, int, int, RadOpdDesc*);
 int r2d_rad_gemm_nt_bias(const RadArgs*, RadStream);
 int r2d_shape_gemm_nt_bias(const RadParam*, int, int, RadOpdDesc*);
 
+/* --- the grouped GEMM over one unquantised weight table (r2d_moe_gemm.hip) --- */
+int r2d_rad_moe_gemm_bf16(const RadArgs*, RadStream);
+
 /* --- paged attention (r2d_attn_paged.hip) --- */
 int r2d_rad_attn_paged(const RadArgs*, RadStream);
 int r2d_shape_attn_paged(const RadParam*, int, int, RadOpdDesc*);
