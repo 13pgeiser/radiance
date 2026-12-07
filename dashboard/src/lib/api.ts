@@ -19,6 +19,9 @@ export interface HistoryBody<Live> {
   c: Columns
   requests?: FinishedRequest[]
   live: Live | null
+  /** The server's answer to "who is this client": true when it served the redacted view of a
+   * keyed server's /history to a caller with no key (dashboard lite). Absent on full bodies. */
+  limited?: boolean
 }
 
 export interface FleetModel {
@@ -107,7 +110,19 @@ export const auth = {
     needKey = false
     listeners.forEach((f) => f())
   },
+  /** Opens the key dialog by hand: a limited viewer never meets a 401 to trigger it. */
+  ask() { needKey = true; listeners.forEach((f) => f()) },
   subscribe(f: () => void) { listeners.add(f); return () => { listeners.delete(f) } },
+}
+
+/* What the server says this client is: `limited` once an answer carries the redacted view's tag,
+ * full again the moment one does not (a key entered). Set from every /history poll. */
+const viewListeners = new Set<() => void>()
+let limited = false
+export const view = {
+  get limited() { return limited },
+  set(v: boolean) { if (limited !== v) { limited = v; viewListeners.forEach((f) => f()) } },
+  subscribe(f: () => void) { viewListeners.add(f); return () => { viewListeners.delete(f) } },
 }
 
 export class HttpError extends Error {
@@ -120,7 +135,9 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   if (apiKey) headers.Authorization = "Bearer " + apiKey
   const r = await fetch(new URL(path, document.baseURI), { cache: "no-store", ...init, headers })
   if (r.status === 401) {
-    if (!needKey) { needKey = true; listeners.forEach((f) => f()) }
+    /* In the limited view the 401s are the point -- those routes stay behind the key -- so they
+     * must not pop the dialog a limited viewer never asked for. */
+    if (!needKey && !view.limited) { needKey = true; listeners.forEach((f) => f()) }
     throw new HttpError(401, "an API key is required")
   }
   if (!r.ok) {
