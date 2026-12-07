@@ -294,6 +294,15 @@ TEST(a_short_first_chunk_is_counted_in_the_video_api_duration) {
     d.min_chunks = d.default_chunks = 1;
     d.max_chunks = 3;
 
+    const auto models = v.f->get("/v1/models");
+    REQUIRE_EQ(models.status, 200);
+    const auto caps = json::parse(models.body)["data"][0]["capabilities"];
+    CHECK_EQ(caps["video_min_frames"], 1);
+    CHECK_EQ(caps["video_max_frames"], 9);
+    CHECK_EQ(caps["video_frame_step"], 4);
+    CHECK_EQ(caps["video_fps_num"], 16);
+    CHECK_EQ(caps["video_fps_den"], 1);
+
     for (const auto& [seconds, chunks] : std::vector<std::pair<double, int>>{
              {0.0625, 1}, {0.20, 2}, {0.33, 3}}) {
         const auto r = v.create(Videos::body({{"seconds", seconds}, {"size", "256x256"}}));
@@ -878,6 +887,9 @@ TEST(ref2va_requests_are_refused_naming_the_part) {
     json c;
     caps(&c);
     CHECK_EQ(c["video_generation"], true);
+    CHECK_EQ(c["video_min_frames"], 124);
+    CHECK_EQ(c["video_max_frames"], 345);
+    CHECK_EQ(c["video_frame_step"], 17);
     CHECK_EQ(c["video_max_text"], 64);
     CHECK_EQ(c["video_max_ref_images"], 9);
     CHECK_EQ(c["video_max_ref_videos"], 3);
