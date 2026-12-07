@@ -137,6 +137,39 @@ TEST(keyless_remote_access_is_off_by_default_and_refused_with_an_api_key) {
     CHECK(has(err, "--api-key"));
 }
 
+/* Dashboard Lite: off unless a flag or RADIANCE_DASHBOARD_LITE says on; the variable speaks only
+ * boolean words, and anything else is refused rather than guessed. A flag -- either value --
+ * outranks the variable. With no key it promises nothing, so the start warns rather than refuses. */
+TEST(dashboard_lite_is_off_by_default_and_comes_from_a_flag_or_the_environment) {
+    unsetenv("RADIANCE_DASHBOARD_LITE");
+    Config c;
+    CHECK_EQ(parse({ "--model", "m.rad" }, &c), 0);
+    CHECK(!c.dashboard_lite);
+    Config on;
+    CHECK_EQ(parse({ "--model", "m.rad", "--dashboard-lite", "true" }, &on), 0);
+    CHECK(on.dashboard_lite);
+    Config off;
+    CHECK_EQ(parse({ "--model", "m.rad", "--dashboard-lite", "false" }, &off), 0);
+    CHECK(!off.dashboard_lite);
+    setenv("RADIANCE_DASHBOARD_LITE", "on", 1);
+    Config env;
+    CHECK_EQ(parse({ "--model", "m.rad" }, &env), 0);
+    CHECK(env.dashboard_lite);
+    /* An explicit off outranks the variable; a word the variable does not speak is refused. */
+    Config flagwins;
+    CHECK_EQ(parse({ "--model", "m.rad", "--dashboard-lite", "false" }, &flagwins), 0);
+    CHECK(!flagwins.dashboard_lite);
+    setenv("RADIANCE_DASHBOARD_LITE", "maybe", 1);
+    CHECK_EQ(parse_fresh({ "--model", "m.rad" }), RAD_E_INVAL);
+    unsetenv("RADIANCE_DASHBOARD_LITE");
+    /* No key: it does nothing, and the start says so rather than serving a lie. */
+    const std::string warn = stderr_of([&] {
+        Config k;
+        parse({ "--model", "m.rad", "--dashboard-lite", "true" }, &k);
+    });
+    CHECK(has(warn, "does nothing"));
+}
+
 /* --allow-host repeats: the loopback-only routes take the set of names, and an empty one is
  * a hole cut by a typo, so it is refused like the empty key. */
 TEST(allow_host_repeats_and_refuses_the_empty_name) {
@@ -666,6 +699,7 @@ std::vector<std::pair<std::string, std::string>> usage_options() {
 const std::map<std::string, std::vector<std::string>>& legal_values() {
     static const std::map<std::string, std::vector<std::string>> v = {
         { "--model", { "/m/y.rad" } }, { "--download-dir", { "/d" } },
+        { "--dashboard-lite", { "true" } },
         { "--model-revision", { "v1.2" } },
         { "--radiance-home", { "/h1:/h2" } }, { "--kernels", { "libref" } },
         { "--tp", { "2" } }, { "--tp-wire", { "wht6" } }, { "--tp-wire-min-kb", { "64" } },
