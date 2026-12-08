@@ -893,12 +893,15 @@ static const RadConstraint cMoeGemmIqr[] = {
 #endif
 static const RadConstraint cMoeGemmQW4A8[] = { C_IN("dtype", "w4a8"), C_GE("n_expert", 1),
                                                C_GE("top_k", 1) };
-/* moe_gemm_q dtype i8a8 / i8a8h. libhalo's cMoeGemmI8 takes a_group "128 256"; this kernel folds one
- * scale per 128 of K, so only 128. `a_group` is optional on the op, so a band that leaves it out
- * does not resolve to this row (as libhalo's). */
+/* moe_gemm_q dtype i8a8 / i8a8h, at an activation scale per 128 or per 256 of K (IQ8R's activation),
+ * as libhalo's cMoeGemmI8 "128 256": the kernel folds 128-block b with activation scale b / 2 at 256
+ * (and refuses a K that is not whole 256s there). C_IN is for string parameters, so the integer
+ * a_group is bounded and stepped instead. `a_group` is optional on the op, so a band that leaves it
+ * out does not resolve to this row (as libhalo's). */
 static const RadConstraint cMoeGemmI8A8[] = {
     C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 65536),
-    C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8 i8a8h"), C_EQ("a_group", 128),
+    C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8 i8a8h"),
+    C_GE("a_group", 128), C_LE("a_group", 256), C_DIV("a_group", 128),
 };
 /* moe_gemm_q dtype w4nl64a8i8h / w4nl32a8i8h (libhalo's cMoeGemmW4I8 narrowed to the codebook names;
  * a_group is bounded, not listed: C_IN is for string parameters; the shim serves 128 and 256). */
@@ -2014,8 +2017,8 @@ ROW_DEV_NOTUNE("moe_gemm_iqr", "moe_gemm_q", "moe",
    */
    ROW_DEV("moe_gemm_i8a8", "moe_gemm_q", "moe",
     "The grouped int8 GEMM over the expert-sorted rows: y[i] = a[sorted_tok[i]/top_k] @ w_e^T, e the expert of sorted row i; int8 codes on both sides, each 128-block of K summed exactly in i32 and folded by (sub * scale_a) * scale_w in f32",
-    "16 (or 8) sorted rows per block, eight (or four) waves of 16 columns; the block walks its expert runs, the padding rows reading the run's first; K % 128, N % 64, a_group 128; the even experts are entry e/2 of `w` / `w_scale`, the odd of `w_odd` / `w_odd_scale`; token or sorted a",
-    "I8 row-major weight tables with a bf16 w_scale per (row, 128 of K); int8 a with an f32 a_scale per (row, 128 of K); bf16 y in sorted order; bit-exact against the reference's quant_dot order",
+    "16 (or 8) sorted rows per block, eight (or four) waves of 16 columns; the block walks its expert runs, the padding rows reading the run's first; K % 128 (% 256 at a_group 256), N % 64, a_group 128 or 256; the even experts are entry e/2 of `w` / `w_scale`, the odd of `w_odd` / `w_odd_scale`; token or sorted a",
+    "I8 row-major weight tables with a bf16 w_scale per (row, 128 of K); int8 a with an f32 a_scale per (row, 128 or 256 of K); bf16 y in sorted order; bit-exact against the reference's quant_dot order",
     R3D_PRIO_ONLY, cMoeGemmI8A8, tMoeGemmQW4, NELEM(tMoeGemmQW4), nullptr, nullptr, nullptr, r3d_rad_moe_gemm_i8a8, nullptr, nullptr, nullptr, nullptr, nullptr),
   /* ------------------------------------------------------------------ r3dh_moe_gemm_q.hip
    *

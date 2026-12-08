@@ -5062,12 +5062,13 @@ static void check_attn_vit_h72_numerics() {
 }
 
 /* ---- moe_gemm_q dtype i8a8, bit for bit against a host mirror --------------------------------------
- * int8 activation (an f32 scale per (row, 128 of K)) against int8 experts (a bf16 scale per (row, 128
- * of K)), forty sorted rows over four experts whose runs are 7, 12, 0 and 21 rows long, so runs cross
+ * int8 activation (an f32 scale per (row, 128 of K), or per 256 at a_group 256: IQ8R's activation,
+ * where 128-block b folds with scale b / 2) against int8 experts (a bf16 scale per (row, 128 of K)), forty sorted rows over four experts whose runs are 7, 12, 0 and 21 rows long, so runs cross
  * the 16-row block edge and one expert is empty. Each 128-block of K sums exactly in i32 (at most
  * 127 * 127 * 128 < 2^24), then folds as ((sub * scale_a) * scale_w) in f32, blocks ascending, and
  * one bf16 store: the mirror does the same in the same order, so every output element must match
- * exactly. Both `a_order`s, and the four block shapes the tune can pick (mrows 16/8, wv 8/4). */
+ * exactly. Both `a_order`s, both a_groups (K 384 at 128, 512 at 256), and the four block shapes the
+ * tune can pick (mrows 16/8, wv 8/4); a_group 256 over a K that is not whole 256s must be refused. */
 static void check_moe_i8a8_numerics() {
     std::printf("== moe_gemm_q dtype i8a8, against a host mirror, by value\n");
 #ifndef RAD_HAVE_HIP
@@ -5079,7 +5080,9 @@ static void check_moe_i8a8_numerics() {
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
 
-    const long long M = 10, TK = 4, T = M * TK, N = 192, K = 384, NE = 4, G = K / 128;
+    for (const long long AG : { 128LL, 256LL }) {
+    const long long M = 10, TK = 4, T = M * TK, N = 192, K = AG == 128 ? 384 : 512, NE = 4,
+                    G = K / 128, GA = K / AG;
     const int32_t off[NE + 1] = { 0, 7, 19, 19, 40 };
     const long long ne0 = (NE + 1) / 2, ne1 = NE / 2;
     uint32_t st = 0x18A8F00Du;
@@ -5111,7 +5114,7 @@ static void check_moe_i8a8_numerics() {
         const long long AR = sorted_a ? T : M;
         std::vector<int8_t> a((size_t)(AR * K));
         for (auto& x : a) x = code();
-        std::vector<float> as((size_t)(AR * G));
+        std::vector<float> as((size_t)(AR * GA));
         for (auto& x : as) x = scale();
         /* The mirror: row i is owned by the expert whose span holds it. */
         std::vector<uint16_t> want((size_t)(T * N), 0x7fc0u);
@@ -5127,7 +5130,7 @@ static void check_moe_i8a8_numerics() {
                     for (long long k = 0; k < 128; ++k)
                         sub += (int)a[(size_t)(src * K + b * 128 + k)] * (int)w[(size_t)((e * N + n) * K + b * 128 + k)];
                     float t = (float)sub;
-                    t = t * as[(size_t)(src * G + b)];
+                    t = t * as[(size_t)(src * GA + b * 128 / AG)];
                     t = t * bf16_to_f32(ws[(size_t)((e * N + n) * G + b)]);
                     acc = acc + t;
                 }
@@ -5136,13 +5139,13 @@ static void check_moe_i8a8_numerics() {
         }
         for (const int mrows : { 16, 8 })
         for (const int wv : { 8, 4 }) {
-            char what[96];
-            std::snprintf(what, sizeof(what), "moe_gemm_i8a8, a_order %s, mrows %d, wv %d",
-                          sorted_a ? "sorted" : "token", mrows, wv);
+            char what[112];
+            std::snprintf(what, sizeof(what), "moe_gemm_i8a8, a_group %lld, a_order %s, mrows %d, wv %d",
+                          AG, sorted_a ? "sorted" : "token", mrows, wv);
             Dev dv;
             RadTensor t[9] = {};
             t[0] = dense(dv.put_vec(a), RAD_I8, AR, K);
-            t[1] = dense(dv.put_vec(as), RAD_F32, AR, G);
+            t[1] = dense(dv.put_vec(as), RAD_F32, AR, GA);
             t[2] = t3(dv.put_vec(we), RAD_I8, ne0, N, K);
             t[3] = t3(dv.put_vec(wse), RAD_BF16, ne0, N, G);
             t[4] = vec(dv.put_vec(sorted), RAD_I32, T);
@@ -5154,7 +5157,7 @@ static void check_moe_i8a8_numerics() {
             const RadParam p[] = { pi("M", M), pi("N", N), pi("K", K), pi("n_expert", NE),
                                    pi("top_k", TK), pi("group", 128), ps("a_order", sorted_a ? "sorted" : "token"),
                                    ps("dtype", "i8a8"), pi("N_odd", N), pi("K_odd", K), pi("parts", 1),
-                                   pi("a_group", 128), pi("mrows", mrows), pi("wv", wv) };
+                                   pi("a_group", AG), pi("mrows", mrows), pi("wv", wv) };
             const int rc = launch_sync(fn, t, 9, p, (int)(sizeof(p) / sizeof(p[0])));
             if (rc != 0) { fail("%s: the launch returned %d", what, rc); continue; }
             auto got = StDevScope::get_vec<uint16_t>(t[8].data, (size_t)(T * N));
@@ -5165,6 +5168,39 @@ static void check_moe_i8a8_numerics() {
                           what, bad, got.size(), first / N, first % N, got[(size_t)first], want[(size_t)first]);
             else ok("%s: %zu values, bit for bit", what, got.size());
         }
+    }
+    }
+    {   /* a_group 256 needs whole 256s of K: K 384 is refused, not folded short */
+        const long long M = 2, TK = 1, T = 2, N = 64, K = 384, NE = 2;
+        Dev dv;
+        std::vector<int8_t> a((size_t)(M * K), 1), we((size_t)(N * K), 1), wo((size_t)(N * K), 1);
+        std::vector<float> as((size_t)(M * 2), 1.0f);
+        std::vector<uint16_t> ws((size_t)(N * 3), f32_to_bf16(1.0f)), y((size_t)(T * N), 0);
+        std::vector<int32_t> sorted = { 0, 1 }, offv = { 0, 1, 2 };
+        RadTensor t[9] = {};
+        auto t3 = [](void* d, uint32_t dt, long long e, long long r, long long c) {
+            RadTensor x{};
+            x.data = d; x.dtype = dt; x.rank = 3;
+            x.shape[0] = e; x.shape[1] = r; x.shape[2] = c;
+            x.stride[0] = r * c; x.stride[1] = c; x.stride[2] = 1;
+            return x;
+        };
+        t[0] = dense(dv.put_vec(a), RAD_I8, M, K);
+        t[1] = dense(dv.put_vec(as), RAD_F32, M, 2);
+        t[2] = t3(dv.put_vec(we), RAD_I8, 1, N, K);
+        t[3] = t3(dv.put_vec(ws), RAD_BF16, 1, N, 3);
+        t[4] = vec(dv.put_vec(sorted), RAD_I32, T);
+        t[5] = vec(dv.put_vec(offv), RAD_I32, NE + 1);
+        t[6] = t3(dv.put_vec(wo), RAD_I8, 1, N, K);
+        t[7] = t3(dv.put_vec(ws), RAD_BF16, 1, N, 3);
+        t[8] = dense(dv.put_vec(y), RAD_BF16, T, N);
+        const RadParam p[] = { pi("M", M), pi("N", N), pi("K", K), pi("n_expert", NE),
+                               pi("top_k", TK), pi("group", 128), ps("a_order", "token"),
+                               ps("dtype", "i8a8h"), pi("N_odd", N), pi("K_odd", K), pi("parts", 1),
+                               pi("a_group", 256) };
+        const int rc = launch_sync(fn, t, 9, p, (int)(sizeof(p) / sizeof(p[0])));
+        if (rc == 0) fail("moe_gemm_i8a8, a_group 256 at K 384: launched, want a refusal");
+        else ok("moe_gemm_i8a8, a_group 256 at K 384: refused (%d)", rc);
     }
 #endif
 }
