@@ -36,6 +36,7 @@ tile is loaded by the lanes that read it, behind a barrier.
 | `gemm_nt_q` | `r2d_gemm_i8a8h` | `dtype=i8a8h`, `group=256`, `K % 256 == 0`, any `M`, `N`; int8 codes both sides, one f32 scale per (row, 256) for the activation and one bf16 a row for the weight |
 | `gemm_nt_bias` | `r2d_gemm_bias_bf16` | `dtype=bf16`, `act` none/`gelu`/`gelu_tanh`, bf16 or f32 bias, any `M`, `N`, `K`, `res` may be `y` |
 | `attn_paged` | `r2d_attn_paged_h64` / `_h128` / `_h256` | `q_dtype=bf16`, `kv_dtype=bf16`, head 64/128/256, any `gqa`, `block_size`, `q_len`; causal, sliding window, ragged `cu_seqlens` |
+| `attn_paged` | `r2d_attn_paged_i8` | the same over the int8 cache: `kv_dtype=i8`, head 64/128/256, the key's codes widened by the scale its own row carries |
 | `attn_dense` | `r2d_attn_dense_q64` / `_q72` | `dtype=bf16`, head 64 or 72, `causal=0`, any `gqa` and ragged `cu_seqlens`; one thread a query row, the key rows amortized over the wave's 32 rows |
 | `attn_dense` | `r2d_attn_dense_h64` / `_h128` / `_h256` | `dtype=bf16`, head 64/128/256, any `gqa` and ragged `cu_seqlens`; causal, `window`, `window_right`, `block`, `cu_div` as bounds |
 | `sam_attn` | `r2d_sam_attn_bf16` | `dtype=bf16`, head 64, any `n_head` and grid; windowed-within, global grid-wide, decomposed relative position resampled on read |
@@ -48,8 +49,11 @@ tile is loaded by the lanes that read it, behind a barrier.
 | `gdn_kkt_solve` | `r2d_gdn_kkt_solve_k128_c64` | head_k 128, chunk 64 |
 | `gdn_chunk_scan` | `r2d_gdn_chunk_scan_k128_v128_c64` | head_k 128, head_v 128, chunk 64, f32 or f16 state |
 | `gdn_recurrent_update` | `r2d_gdn_recurrent_update_k128_v128_bf16` | head_k 128, head_v 128, `state_form=per_candidate` |
+| `gdn_recurrent_update` | `r2d_gdn_recurrent_update_k128_v128_bf16_anchor` | the same at `state_form=anchor`: the accepted prefix replayed onto the committed state, this step's factors written beside it |
 | `gdn_conv_recurrent_update` | `r2d_gdn_conv_recurrent_update_k128_v128_bf16` | head_k 128, head_v 128, `conv_width=4`, `q_len <= 8`, `state_form=per_candidate` |
+| `gdn_conv_recurrent_update` | `r2d_gdn_conv_recurrent_update_k128_v128_bf16_anchor` | the fold's step at `state_form=anchor` |
 | `gdn_conv_recurrent_update_had` | `r2d_gdn_conv_recurrent_update_had_k128_v128_g256` / `_k128_v128` | the same step with the rotated int8 epilogue, one scale a pair of heads at `group=256` or a head at 128 |
+| `gdn_conv_recurrent_update_had` | `r2d_gdn_conv_recurrent_update_had_k128_v128_g256_anchor` | the same with the epilogue, at `state_form=anchor` -- the row an IQ8R trunk drafts with |
 | `moe_scatter` | `r2d_moe_scatter_i32` | any `M`, `top_k`, `n_expert <= 512`, `expert_base` any slice, `protect` up to eight experts |
 | `moe_gather` | `r2d_moe_gather_bf16` | `dtype=bf16`, any `M`, `n`, `top_k <= 64`; the sum over a token's slots in ascending slot order |
 | `moe_gemm` | `r2d_moe_gemm_bf16` | `dtype=bf16`, any `M`, `N`, `K`, `n_expert <= 65536`, both `a_order` readings |
@@ -119,8 +123,9 @@ nothing left in the container's mapping. What is still worth a row:
 1. `rmsnorm`, `layernorm`, `rope` and `grid_embed` -- libgeneric serves them on the card today, one
    row each, and a row here would only be faster;
 2. the per-row (`*_i8`) quantiser twins, which the routed and drafter arms declare;
-3. `gdn_recurrent_update` and its `_had` form at `state_form=anchor`, the form a speculative decode
-   needs; nothing on this machine serves it, so a drafter cannot run on RDNA2 yet.
+3. `gdn_conv_recurrent_update_had` at `state_form=anchor` has no check `rad-kbench` can run: the
+   chain that would describe it is an eighteen-operand step and `RadFuseStep::from` holds sixteen,
+   so it is verified against the base fold plus `had_quant_act_i8g` instead, byte for byte.
 
 ## Building
 

@@ -9,6 +9,7 @@
 #include "r2d_plugin.h"
 #include "rad_gpu_shapes.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 
@@ -168,6 +169,36 @@ int r2d_shape_attn_paged(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     R2D_PICK(list);
 }
 
+/* The same op over the int8 cache: a key's row is 2 * head_dim codes followed by the two f16
+ * scales they are read at, so the element dimension is four wider and the descales stay absent
+ * (libref's i8 branch: "dense rows of 2 * head_dim + 4 bytes, each key's scales in its own
+ * row"). */
+int r2d_shape_attn_paged_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M   = gi(p, n_p, "q_len", 0);
+    const int64_t hd  = gi(p, n_p, "head_dim", 0);
+    const int64_t bs  = gi(p, n_p, "block_size", 16);
+    const int64_t gqa = gi(p, n_p, "gqa", 1);
+    const int64_t nh  = gi(p, n_p, "n_head", gqa);
+    if (M <= 0 || hd <= 0 || bs <= 0 || gqa <= 0 || nh <= 0 || nh % gqa) return RAD_E_UNSUPPORTED;
+    const int64_t kvh = nh / gqa;
+    int64_t ctx = gi(p, n_p, "ctx", 0);
+    if (ctx < M) ctx = M;
+    const int64_t max_blocks = (ctx + bs - 1) / bs;
+
+    const uint32_t QT = (uint32_t)RAD_BF16;
+    const RadOpdDesc list[] = {
+        opd(QT, M, nh, hd),                            /* q */
+        opd((uint32_t)RAD_I8, max_blocks, kvh, bs, 2 * hd + 4),  /* kv_cache: codes then scales */
+        opd_idx(1, max_blocks, -1, 0, max_blocks),     /* block_table */
+        opd_idx(1, 0, ctx),                            /* seqused */
+        opd_none(),                                    /* k_descale */
+        opd_none(),                                    /* v_descale */
+        opd_none(),                                    /* cu_seqlens */
+        opd(QT, M, nh, hd)                             /* out */
+    };
+    R2D_PICK(list);
+}
+
 /* An index-fill descriptor of any dtype: the gdn state caches are index-addressed floats, and the
  * pfx-less builders above only spell the i32 forms. */
 RadOpdDesc sh_idx(uint32_t dt, int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t max,
@@ -270,6 +301,40 @@ int r2d_shape_gdn_conv_recurrent_had(const RadParam* p, int n_p, int operand, Ra
     const uint32_t D = (uint32_t)RAD_BF16, F = (uint32_t)RAD_F32;
     const int64_t T = S * M, conv_dim = 2 * Hk * hk + Hv * hv;
     const int64_t sl = width - 2 + M;
+    /* Under `anchor` the recurrent state is six columns a sequence -- three copies of the
+     * committed state, then three factor blocks (abi/rad_gdn_anchor.h) -- and a step's records
+     * have to fit before the block's stamp, which libref's hook refuses rather than describes. */
+    const bool anchor = gs(p, n_p, "state_form") &&
+                        std::strcmp(gs(p, n_p, "state_form"), "anchor") == 0;
+    if (anchor) {
+        const int64_t groups = (hv + 31) / 32, fstr = groups * hk + hv + 2 * groups;
+        const int64_t tmax = std::min<int64_t>(16, (hv * hk - 1) / fstr);
+        if (tmax < 1 || M > tmax) return RAD_E_UNSUPPORTED;
+        /* Six columns a sequence, and the pool sized exactly to them: a wider table is a
+         * different question (a step reads six). The draw cannot address one sequence's column
+         * range, so a case that describes more than one sequence hands two of them one slot --
+         * record recipes at n_seq 1. */
+        const int64_t cols = 6, slots = S * cols;
+        const RadOpdDesc lista[] = {
+            opd(D, T, conv_dim),                                   /* x */
+            opd(D, conv_dim, width),                               /* conv_w */
+            opd_none(),                                            /* conv_b */
+            sh_idx(D, S, conv_dim, sl, 0, S, (uint32_t)RAD_OPD_F_IDX_UNIQUE),  /* conv_state */
+            sh_idx((uint32_t)RAD_I32, S, 0, 0, 0, S, (uint32_t)RAD_OPD_F_IDX_UNIQUE),  /* conv_idx */
+            opd(D, T, Hv), opd(D, T, Hv),                          /* a, b */
+            opd(F, Hv), opd(F, Hv),                                /* A_log, dt_bias */
+            sh_idx(F, slots, Hv, hv, hk, slots, (uint32_t)RAD_OPD_F_IDX_UNIQUE),  /* state */
+            sh_idx((uint32_t)RAD_I32, S, cols, 0, 0, slots, 0),    /* state_idx [S, cols] */
+            sh_idx((uint32_t)RAD_I32, S, 0, 0, 0, 0, 0, 1),        /* num_accepted: all ones */
+            sh_cu(S),                                              /* cu */
+            opd(D, T, Hv, hv),                                     /* z */
+            opd(F, hv),                                            /* norm_w */
+            opd(D, T, Hv, hv),                                     /* o */
+            opd((uint32_t)RAD_I8, T, Hv * hv),                     /* o_q */
+            opd(F, T, grp == 2 * hv ? Hv / 2 : Hv),                /* o_scale */
+        };
+        R2D_PICK(lista);
+    }
     const RadOpdDesc list[] = {
         opd(D, T, conv_dim),                                   /* x */
         opd(D, conv_dim, width),                               /* conv_w */

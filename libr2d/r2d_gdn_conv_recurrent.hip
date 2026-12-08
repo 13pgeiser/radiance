@@ -39,12 +39,27 @@
  * Numerics: f32 throughout, expf and log1pf as libref evaluates them, MACs in ascending k per lane
  * with the lanes' partials combined by a quad butterfly, one bf16 rounding on `o` and none after.
  *
- * State forms: `per_candidate` only. `anchor` -- one committed state with each step's rank-1
- * factors recorded beside it and replayed on the next -- is libref's too and libr4d's second
- * contract; it is a different cache layout and a different question about the same operands, and
- * this row does not answer it. The arch declares `anchor` as soon as a deployment drafts, so a 9B
- * that wants a drafter needs a row that serves that form; until one lands, this row refuses it
- * (RAD_E_UNSUPPORTED) rather than reading a per-candidate cache as an anchor.
+ * State forms (`state_form`), which say what the state cache MEANS. `per_candidate`, the default:
+ * the state is read from state_idx[s, num_accepted - 1] and every candidate token writes a slot of
+ * its own, since which candidate survives is unknown until verification. `anchor`: one committed
+ * state a sequence, with each step's rank-1 factors recorded beside it and replayed on the next
+ * (abi/rad_gdn_anchor.h, docs/OPS.md). state_idx then carries six columns -- three copies of the
+ * committed state, then three factor blocks -- a paged window being able to shift by a page a
+ * step; the block a sequence replays from is column 4's, whose stamp names the copy the last step
+ * published (rounded to 1, 2 or 3 it is column 3 - (stamp - 1), a block no step has written 0 and
+ * column 2, where every step publishes). The accepted prefix is replayed out of that block onto
+ * the state, the state is published at column 2, all three blocks are stamped 1, 2, 3, and this
+ * step's tokens then run as they do above -- except that each writes its own record into all three
+ * factor blocks (they are the pages a paged window can shift onto, so whichever the next step's
+ * stamp names must hold it) instead of a state slot. A record is the token's normalised k once per
+ * 32-row group of head_v, then its raw v, then (decay exponent, beta) a group; every group replays
+ * from its own copy, with the token loop's own arithmetic, so a replay is the update the same
+ * tokens would have made.
+ * Everything but the state is shared with `per_candidate`: the convolution still reads its history
+ * at num_accepted - 1 and still shifts it down by one, and `o` is the same number from the same
+ * operands, which is what lets a caller substitute one form for the other. A sequence with no rows
+ * in the step is left as it is -- no replay, no publication -- as the per_candidate path leaves it,
+ * the convolution half having no run to advance; the band gives every sequence a row of its own.
  *
  * Ported from libr4d/r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip (the same fusion and
  * the same pair protocol), with libref/ref_gdn.cpp's arithmetic as the oracle.
@@ -77,6 +92,18 @@ constexpr int kCrCV    = 2 * kCrK + kCrV; /* the channels this workgroup convolv
  * a wider call is refused at launch rather than launched with a truncated window. */
 constexpr int kCrTMax  = 8;
 
+/* The `anchor` form's record block, inside one head's [head_v, head_k] block of a state slot
+ * (abi/rad_gdn_anchor.h): the normalised k once per 32-row group of head_v, then the raw v, then
+ * (decay exponent, beta) a group, and the shift stamp past the last record. At 128 x 128 a record
+ * is 648 elements and the block holds libr4d's sixteen, so the stamp sits at 10368 -- libr4d's
+ * layout byte for byte, which is the one a drafter's cache is written in. */
+constexpr int kCrAGrp  = kCrV / 32;                             /* 32-row groups of head_v */
+constexpr int kCrARec  = 16;                                    /* records before the stamp */
+constexpr int kCrFstr  = kCrAGrp * kCrK + kCrV + 2 * kCrAGrp;   /* 648 elements a record */
+constexpr int kCrAVb   = kCrAGrp * kCrK;                        /* where its raw v row starts */
+constexpr int kCrAGb   = kCrAGrp * kCrK + kCrV;                 /* and its (decay, beta) pairs */
+constexpr int kCrAMark = kCrARec * kCrFstr;                     /* the shift stamp */
+
 /* Counters for the `group` 256 pairs, one per (sequence, pair of value heads): the batch depth
  * and head count a launch may ask for, fixed so one block serves every step of a model. */
 constexpr int kCrPairCap = 16 * 32;
@@ -84,6 +111,21 @@ constexpr int kCrPairCap = 16 * 32;
 /* The state cache's element type (0 f32, 1 f16); all arithmetic is f32. */
 template <int SDT> struct CrStateType { using T = float; };
 template <>        struct CrStateType<1> { using T = _Float16; };
+
+/* One element of the state cache, whichever dtype a slot holds. The anchor form reaches single
+ * elements of a slot (a record's v, its decay exponent and beta, the shift stamp), which the
+ * whole-row copies the per_candidate path stores do not. */
+template <int SDT>
+__device__ __forceinline__ float cr_sld(const typename CrStateType<SDT>::T* p) {
+    if constexpr (SDT) return (float)*p;
+    else               return *(const float*)p;
+}
+template <int SDT>
+__device__ __forceinline__ void cr_sst(typename CrStateType<SDT>::T* p, float v) {
+    using ST = typename CrStateType<SDT>::T;
+    if constexpr (SDT) *p = (ST)v;
+    else               *(float*)p = v;
+}
 
 /* An operand that may arrive f32 or bf16: libref's ldt reads either, and a bf16 model mixes bf16
  * columns of a fused projection with f32 per-head scalars. */
@@ -123,7 +165,7 @@ __global__ __launch_bounds__(kCrThr) void gdn_conv_recurrent_kernel(
     const void* __restrict__ a_log, long long al_s,
     const void* __restrict__ dt_bias, long long dt_s, int dt_flags,
     typename CrStateType<SDT>::T* __restrict__ state, long long st_slot, long long st_head,
-    const int32_t* __restrict__ sidx, int sw, long long sidx_p,
+    const int32_t* __restrict__ sidx, int sw, long long sidx_p, int anchor,
     const int32_t* __restrict__ nacc, const int32_t* __restrict__ cu,
     const void* __restrict__ z, long long z_hs, long long z_ts,
     const void* __restrict__ nw, long long nw_s,
@@ -173,9 +215,28 @@ __global__ __launch_bounds__(kCrThr) void gdn_conv_recurrent_kernel(
     const int cslot = cidx ? *(const int32_t*)(cidx + n) : n;
     if (cslot < 0) return;
     const int rd = na > 0 ? na - 1 : 0;
-    const int slot_in = sidx
+    int slot_in = sidx
         ? *(const int32_t*)(sidx + (size_t)n * (size_t)sidx_p + (rd < sw ? rd : sw - 1))
         : n;
+    /* The `anchor` form's six columns, and the copy of the committed state the stamp at the read
+     * factor block picks out: a stamp of 1, 2 or 3 (the column its writer published from) puts the
+     * anchor at column 3 - (stamp - 1), and a block no step has written yet -- a zero -- at
+     * column 2, where every step publishes. A column the caller left negative is a sequence with
+     * no state, as a negative slot is below, and nothing is written for it. A prefix longer than
+     * the block's sixteen records cannot be replayed, so it is not half-replayed either. */
+    int acol[6] = { 0, 0, 0, 0, 0, 0 };
+    if (anchor) {
+        if (na > kCrARec) return;
+        int pad = 0;
+        for (int c = 0; c < 6; ++c) {
+            acol[c] = sidx ? *(const int32_t*)(sidx + (size_t)n * (size_t)sidx_p + (size_t)c) : -1;
+            pad |= (acol[c] < 0);
+        }
+        if (pad) return;
+        const int mv = (int)(cr_sld<SDT>(state + (size_t)acol[4] * (size_t)st_slot +
+                                         (size_t)h * (size_t)st_head + (size_t)kCrAMark) + 0.5f);
+        slot_in = acol[(mv >= 1 && mv <= 3) ? 3 - (mv - 1) : 2];
+    }
     if (slot_in < 0) return;
 
     /* ---- 1. the window: conv_width - 1 entries of history, then this step's `x` rows --------- */
@@ -255,6 +316,45 @@ __global__ __launch_bounds__(kCrThr) void gdn_conv_recurrent_kernel(
         for (int i = 0; i < kCrQ; ++i) St[i] = *(const float*)(sp + i);
     }
     __syncthreads();
+
+    /* `anchor`: fold the accepted prefix in -- one record's rank-1 update a token, each 32-row
+     * group of head_v from its own copy of k and its own (decay, beta), in the token loop's own
+     * arithmetic -- then publish the state the step starts from and stamp the three factor blocks
+     * so the next step reads this publication. The barriers are here because the six columns are
+     * the caller's: a slot that is both the anchor's and a factor block would otherwise be
+     * overwritten under another thread's replay, and the stamp (which sits inside the block) under
+     * a publication of its own. */
+    if (anchor) {
+        const ST* const fb = state + (size_t)acol[4] * (size_t)st_slot + (size_t)h * (size_t)st_head;
+        const int agi = vr >> 5;              /* the record's group of this thread's V row */
+        for (int t = 0; t < na; ++t) {
+            const ST* const f = fb + (size_t)t * (size_t)kCrFstr;
+            const float dec = expf(cr_sld<SDT>(f + kCrAGb + 2 * agi));
+            const float bt  = cr_sld<SDT>(f + kCrAGb + 2 * agi + 1);
+            const float ve  = cr_sld<SDT>(f + kCrAVb + vr);
+            float sk2 = 0.0f;
+#pragma unroll
+            for (int i = 0; i < kCrQ; ++i) {
+                St[i] *= dec;
+                sk2 += St[i] * cr_sld<SDT>(f + agi * kCrK + d0 + i);
+            }
+            sk2 = r2d_xor_sum<4>(sk2);
+            const float au = bt * (ve - sk2);
+#pragma unroll
+            for (int i = 0; i < kCrQ; ++i) St[i] += au * cr_sld<SDT>(f + agi * kCrK + d0 + i);
+        }
+        __syncthreads();
+        ST* const ap = state + (size_t)acol[2] * (size_t)st_slot + (size_t)h * (size_t)st_head +
+                       (size_t)vr * (size_t)kCrK + (size_t)d0;
+#pragma unroll
+        for (int i = 0; i < kCrQ; ++i) cr_sst<SDT>(ap + i, St[i]);
+        __syncthreads();
+        if (tid == 0) {
+            for (int c = 0; c < 3; ++c)
+                cr_sst<SDT>(state + (size_t)acol[c + 3] * (size_t)st_slot +
+                            (size_t)h * (size_t)st_head + (size_t)kCrAMark, (float)(c + 1));
+        }
+    }
 
     for (int t = 0; t < qlen; ++t) {
         const int tok = bos + t;
@@ -336,19 +436,42 @@ __global__ __launch_bounds__(kCrThr) void gdn_conv_recurrent_kernel(
         }
 
         /* This token's own slot: survivors are unknown until verification, so every candidate
-         * writes one (docs/OPS.md). */
-        const int so = sidx
-            ? *(const int32_t*)(sidx + (size_t)n * (size_t)sidx_p + (t < sw ? t : sw - 1))
-            : n;
-        if (so >= 0) {
-            ST* dp = state + (size_t)so * (size_t)st_slot + (size_t)h * (size_t)st_head +
-                     (size_t)vr * (size_t)kCrK + (size_t)d0;
-            if constexpr (SDT) {
+         * writes one (docs/OPS.md). Under `anchor` there is one state and a record a token
+         * instead, in the same order as the layout: the first row of each 32-row group of head_v
+         * writes the group's copy of the normalised k^, whose 128 columns its four threads hold,
+         * and that row's first thread the group's (decay, beta); every row's first thread writes
+         * its own raw v. A record goes into all three factor blocks, which are the pages a paged
+         * window can shift onto -- the next step reads whichever its stamp names, so all three
+         * have to hold it (and when the three columns name one slot the writes are one). */
+        if (anchor) {
+            const int agi = vr >> 5;
+            for (int c = 0; c < 3; ++c) {
+                ST* const f = state + (size_t)acol[c + 3] * (size_t)st_slot +
+                              (size_t)h * (size_t)st_head + (size_t)t * (size_t)kCrFstr;
+                if ((vr & 31) == 0) {
 #pragma unroll
-                for (int i = 0; i < kCrQ; ++i) dp[i] = (ST)St[i];
-            } else {
+                    for (int i = 0; i < kCrQ; ++i) cr_sst<SDT>(f + agi * kCrK + d0 + i, sKf[d0 + i]);
+                    if (qk == 0) {
+                        cr_sst<SDT>(f + kCrAGb + 2 * agi, gv);
+                        cr_sst<SDT>(f + kCrAGb + 2 * agi + 1, bt);
+                    }
+                }
+                if (qk == 0) cr_sst<SDT>(f + kCrAVb + vr, ve);
+            }
+        } else {
+            const int so = sidx
+                ? *(const int32_t*)(sidx + (size_t)n * (size_t)sidx_p + (t < sw ? t : sw - 1))
+                : n;
+            if (so >= 0) {
+                ST* dp = state + (size_t)so * (size_t)st_slot + (size_t)h * (size_t)st_head +
+                         (size_t)vr * (size_t)kCrK + (size_t)d0;
+                if constexpr (SDT) {
 #pragma unroll
-                for (int i = 0; i < kCrQ; ++i) dp[i] = St[i];
+                    for (int i = 0; i < kCrQ; ++i) dp[i] = (ST)St[i];
+                } else {
+#pragma unroll
+                    for (int i = 0; i < kCrQ; ++i) dp[i] = St[i];
+                }
             }
         }
 
@@ -468,10 +591,12 @@ static int conv_recurrent_launch(const RadArgs* a, RadStream stream, int had) {
     if (had != 0 && !OQ) return R2D_NO(RAD_E_INVAL);
     if (had == 0 && OQ) return R2D_NO(RAD_E_UNSUPPORTED);
 
-    /* `anchor` is a second contract over the same operands (see the header); libref declines it
-     * too, and a row that claimed it here would read a per-candidate cache as an anchor. */
+    /* Which contract about the state cache this call asks for (see the header): the per-candidate
+     * form is the default and what libref serves; `anchor` is the second, a different cache layout
+     * over the same operands. Any other name is a form this row cannot answer. */
     const char* sf = r2d_gets(a, "state_form");
-    if (sf && std::strcmp(sf, "per_candidate") != 0) return R2D_NO(RAD_E_UNSUPPORTED);
+    const int anchor = sf != nullptr && std::strcmp(sf, "anchor") == 0;
+    if (sf && !anchor && std::strcmp(sf, "per_candidate") != 0) return R2D_NO(RAD_E_UNSUPPORTED);
 
     /* The geometry the kernels are instantiated for: head_k 128, head_v 128, conv_width 4. */
     if (r2d_geti_or(a, "head_k", kCrK) != kCrK || r2d_geti_or(a, "head_v", kCrV) != kCrV)
@@ -599,6 +724,10 @@ static int conv_recurrent_launch(const RadArgs* a, RadStream stream, int had) {
     if ((sf16 != 0) != (st_dt == RAD_F16)) return R2D_NO(RAD_E_DTYPE);
     long long st_slot = 0, st_head = 0;
     if (!r2d_state_strides(S, kCrK, n_seq, Hv, &st_slot, &st_head)) return R2D_NO(RAD_E_STRIDE);
+    /* `anchor` names six slots a sequence -- three copies of the committed state and three factor
+     * blocks -- so a state with no slot dimension would have every column read and written through
+     * one block, which is not that contract. */
+    if (anchor && st_slot <= 0) return R2D_NO(RAD_E_SHAPE);
 
     int sw = 1;
     long long sidx_p = 1;
@@ -609,8 +738,9 @@ static int conv_recurrent_launch(const RadArgs* a, RadStream stream, int had) {
     if (SI->rank >= 2 && SI->shape[SI->rank - 2] < n_seq) return R2D_NO(RAD_E_SHAPE);
     if (SI->rank < 2 && n_seq > 1) return R2D_NO(RAD_E_SHAPE);
     /* One entry a row of a run: a table shorter than the tallest run would give two rows the same
-     * state slot and one of them would be lost. */
-    if (sw < hmax) return R2D_NO(RAD_E_SHAPE);
+     * state slot and one of them would be lost. `anchor` reads its six columns instead, whatever
+     * the step's height, and needs no column a row. */
+    if (anchor ? (sw < 6) : ((long long)sw < hmax)) return R2D_NO(RAD_E_SHAPE);
 
     /* The epilogue's two outputs: one scale a (token, value head) for `group` 128, one a pair for
      * 256, and the codes laid out as [tokens, n_head_v * head_v]. */
@@ -650,7 +780,7 @@ static int conv_recurrent_launch(const RadArgs* a, RadStream stream, int had) {
         (const int32_t*)CID->data, AV->data, a_p, BV->data, b_p,                                   \
         AL->data, al_s, DT->data, dt_s, dt_flags,                                                  \
         (STT*)S->data, st_slot, st_head,                                                           \
-        (const int32_t*)SI->data, sw, sidx_p, NA ? (const int32_t*)NA->data : nullptr,             \
+        (const int32_t*)SI->data, sw, sidx_p, anchor, NA ? (const int32_t*)NA->data : nullptr,      \
         (const int32_t*)CU->data, Z->data, z_hs, z_ts, NW->data, nw_s,                             \
         (uint16_t*)O->data, o_hs, o_ts,                                                            \
         OQ ? (int8_t*)OQ->data : nullptr, oq_pitch, OS ? (float*)OS->data : nullptr, os_pitch,     \

@@ -89,6 +89,15 @@ R2D_ATTN_CONS(128);
 R2D_ATTN_CONS(256);
 #undef R2D_ATTN_CONS
 
+/* The same op over the int8 cache (--kv-cache-dtype i8): K and V as int8 codes with one f16 scale
+ * each, the pair in the last four bytes of a key's row (abi/rad_builder.h). One row for the three
+ * widths the kernel is instantiated for, because the cache's element size is the op's `kv_dtype`
+ * and not the head's. */
+static const RadConstraint cAttnPagedI8[] = {
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"), C_IN("head_dim", "64 128 256"),
+    C_GE("gqa", 1), C_GE("block_size", 1), C_GE("q_len", 1), C_GE("window", 0),
+};
+
 /* Dense attention, query-tiled: one thread a query row and the head in its registers, so the
  * lanes of a wave walk the same key at once and a key row is one broadcast load instead of 32
  * reads. Only the non-causal geometry claims it -- that is the shape whose lanes share a key range
@@ -186,6 +195,12 @@ static const RadConstraint cLogitsI8[] = { C_IN("dtype", "bf16"), C_GE("n_embd",
                                            C_DIV("n_embd", 128), C_GE("n_vocab", 1) };
 static const RadConstraint cGdnRecurrent[] = { C_EQ("head_k", 128), C_EQ("head_v", 128),
                                                C_IN("state_form", "per_candidate") };
+/* The same step under `anchor`. No `q_len` here: a head's factor block holds sixteen records, so
+ * a step or an accepted prefix deeper than that is refused at launch, where the sequence count is
+ * known -- a constraint on the parameter would refuse the whole band, since this op's declaration
+ * does not carry it. */
+static const RadConstraint cGdnRecurrentAnchor[] = { C_EQ("head_k", 128), C_EQ("head_v", 128),
+                                                     C_IN("state_form", "anchor") };
 
 /* The routed mixture of experts' gather, at the dtype the op's operands are declared at. `top_k`
  * is the ceiling the LDS slot table is sized for -- the kernel rebuilds a chunk of the inverse
@@ -244,6 +259,23 @@ static const RadConstraint cGdnConvRecurrentWide[] = {
     /* The pair shares one scale, so an odd head count has no partner to arrive at. */
     C_DIV("n_head_v", 2),
     C_IN("state_form", "per_candidate"), C_IN("group", "256"),
+};
+
+/* The same two rows under `anchor`, the form a drafting deployment declares (rad_block_gdn_q.h):
+ * one committed state replayed from the accepted prefix's records and the step's own records
+ * written beside it, two state slots whatever the depth. Same geometry, same entry point, which
+ * reads `state_form`; the form is a row of its own because a constraint can only hold on a value
+ * and the two are different questions about the same operands. */
+static const RadConstraint cGdnConvRecurrentAnchor[] = {
+    C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("conv_width", 4),
+    C_GE("q_len", 1), C_LE("q_len", 8),
+    C_IN("state_form", "anchor"),
+};
+static const RadConstraint cGdnConvRecurrentWideAnchor[] = {
+    C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("conv_width", 4),
+    C_GE("q_len", 1), C_LE("q_len", 8),
+    C_DIV("n_head_v", 2),
+    C_IN("state_form", "anchor"), C_IN("group", "256"),
 };
 
 /* ================================================================== rows */
@@ -310,6 +342,16 @@ static const RadKernelInfo kKernels[] = {
                    "bf16 q, bf16 paged kv, i32 block table and seqused -> bf16 out",
                    R2D_PRIO, cAttnPaged256,
                    r2d_rad_attn_paged, nullptr, nullptr, nullptr, r2d_shape_attn_paged),
+
+    ROW_DEV_NOTUNE("r2d_attn_paged_i8", "attn_paged", "attn",
+                   "RDNA2 wave32 paged attention over the int8 cache: the same one-pass online "
+                   "softmax, each key's codes widened by the K scale stored in its row and each "
+                   "value's by the V one",
+                   "q_dtype=bf16, kv_dtype=i8, head_dim 64, 128 or 256, any gqa/block_size/q_len",
+                   "bf16 q, i8 paged kv (2 * head_dim codes then two f16 scales a key row), i32 "
+                   "block table and seqused -> bf16 out",
+                   R2D_PRIO, cAttnPagedI8,
+                   r2d_rad_attn_paged_i8, nullptr, nullptr, nullptr, r2d_shape_attn_paged_i8),
 
     ROW_DEV_NOTUNE("r2d_attn_dense_q64", "attn_dense", "attn",
                    "RDNA2 wave32 query-tiled dense attention, head 64, non-causal: a thread a "
@@ -394,6 +436,23 @@ static const RadKernelInfo kKernels[] = {
                    R2D_PRIO, cGdnRecurrent,
                    r2d_rad_gdn_recurrent_update),
 
+    /* The same step under `anchor`, the form a deployment that drafts declares
+     * (rad_block_gdn_q.h): one committed state, replayed from the accepted prefix's records, with
+     * this step's own records written beside it (abi/rad_gdn_anchor.h). Same entry point, which
+     * reads `state_form`; the form is a row of its own because a constraint holds on a value and
+     * the two are different questions about the same operands. */
+    ROW_DEV_NOTUNE("r2d_gdn_recurrent_update_k128_v128_bf16_anchor", "gdn_recurrent_update", "gdn",
+                   "the step above under the anchor state form: the accepted prefix's records "
+                   "replayed onto the committed state, then this step's tokens, whose own factors "
+                   "are written beside it",
+                   "head_k 128, head_v 128, state_form anchor, f32 or f16 state; any head ratio, and a "
+                   "step or an accepted prefix up to the sixteen records a block holds",
+                   "bf16 q/k/v/o and z, f32 a/b/A_log/dt_bias/norm_w -> bf16 o, in-place state, "
+                   "with a six-column state_idx (three anchor slots then three factor blocks) and "
+                   "a state slot per column",
+                   R2D_PRIO, cGdnRecurrentAnchor,
+                   r2d_rad_gdn_recurrent_update),
+
     /* The same step with the convolution fused in front of it: q, k and v are never written, and
      * the workgroup convolves its own three quarters of a fused projection row into LDS. The
      * conv state's rolling window is gdn_conv_update's. */
@@ -409,6 +468,22 @@ static const RadKernelInfo kKernels[] = {
                    R2D_PRIO, cGdnConvRecurrent,
                    r2d_rad_gdn_conv_recurrent_update),
 
+    /* The same fold under `anchor`: what a deployment that drafts issues, since a draft makes the
+     * arch declare the form. The target a verifying step leaves is one committed state plus a
+     * record block of its rows' rank-1 factors, and the next step replays the accepted prefix onto
+     * the state before its own tokens (abi/rad_gdn_anchor.h). */
+    ROW_DEV_NOTUNE("r2d_gdn_conv_recurrent_update_k128_v128_bf16_anchor",
+                   "gdn_conv_recurrent_update", "gdn",
+                   "the fold above under the anchor state form: the accepted prefix's records "
+                   "replayed onto the committed state, then this step's tokens, whose own factors "
+                   "are written beside it",
+                   "head_k 128, head_v 128, conv_width 4, q_len 1..8, state_form anchor, f32 or f16 "
+                   "state; bf16 or f32 conv weight, any head ratio",
+                   "as the fold above, with a six-column state_idx (three anchor slots then three "
+                   "factor blocks) and a state slot per column",
+                   R2D_PRIO, cGdnConvRecurrentAnchor,
+                   r2d_rad_gdn_conv_recurrent_update),
+
     /* And the rotated int8 epilogue over that o: had_quant_act_i8g's codes, one scale a
      * (token, value head) at `group` 128, one a pair of heads at 256. The pair's amax spans two
      * workgroups, so this form is the one that keeps counters between launches. */
@@ -422,6 +497,21 @@ static const RadKernelInfo kKernels[] = {
                    "as the fold, plus i8 o_q [tokens, n_head_v * head_v] and f32 o_scale "
                    "[tokens, n_head_v / 2]",
                    R2D_PRIO + 10, cGdnConvRecurrentWide,
+                   r2d_rad_gdn_conv_recurrent_update_had, r2d_rad_gdn_conv_recurrent_scratch,
+                   nullptr, nullptr, r2d_shape_gdn_conv_recurrent_had, nullptr,
+                   r2d_fuse_gdn_conv_recurrent_update_had),
+
+    /* IQ8R's epilogue over the anchor form: the row above at the width the 9B's rotated trunk
+     * declares, which is the one this card serves a drafter with. */
+    ROW_DEV_NOTUNE("r2d_gdn_conv_recurrent_update_had_k128_v128_g256_anchor",
+                   "gdn_conv_recurrent_update_had", "gdn",
+                   "the anchor fold above with had_quant_act_i8g's pass in its epilogue at IQ8R's "
+                   "group 256: one scale over two value heads, each rotated on its own 128",
+                   "head_k 128, head_v 128, conv_width 4, q_len 1..8, group 256, state_form "
+                   "anchor; the codes are had_quant_act_i8g's over o",
+                   "as the anchor fold, plus i8 o_q [tokens, n_head_v * head_v] and f32 o_scale "
+                   "[tokens, n_head_v / 2]",
+                   R2D_PRIO + 10, cGdnConvRecurrentWideAnchor,
                    r2d_rad_gdn_conv_recurrent_update_had, r2d_rad_gdn_conv_recurrent_scratch,
                    nullptr, nullptr, r2d_shape_gdn_conv_recurrent_had, nullptr,
                    r2d_fuse_gdn_conv_recurrent_update_had),

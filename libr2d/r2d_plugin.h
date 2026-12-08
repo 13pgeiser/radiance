@@ -29,7 +29,9 @@ int r2d_rad_moe_gemm_bf16(const RadArgs*, RadStream);
 
 /* --- paged attention (r2d_attn_paged.hip) --- */
 int r2d_rad_attn_paged(const RadArgs*, RadStream);
+int r2d_rad_attn_paged_i8(const RadArgs*, RadStream);
 int r2d_shape_attn_paged(const RadParam*, int, int, RadOpdDesc*);
+int r2d_shape_attn_paged_i8(const RadParam*, int, int, RadOpdDesc*);
 
 /* --- dense attention (r2d_attn_dense.hip, r2d_attn_dense_q.hip) --- */
 int r2d_rad_attn_dense(const RadArgs*, RadStream);
