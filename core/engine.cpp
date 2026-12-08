@@ -6030,6 +6030,8 @@ int Engine::run_server() {
         dc.layers = cfg_.document_layers == "image" ? server::DocOptions::Layers::Image
                   : cfg_.document_layers == "text"  ? server::DocOptions::Layers::Text
                                                     : server::DocOptions::Layers::Both;
+        dc.text_order = cfg_.document_text_order == "stream" ? server::DocOptions::TextOrder::Stream
+                                                             : server::DocOptions::TextOrder::Layout;
         dc.max_pages = cfg_.document_max_pages;
         dc.max_bytes = cfg_.document_max_mib << 20;
         dc.page_tokens = cfg_.document_page_tokens;

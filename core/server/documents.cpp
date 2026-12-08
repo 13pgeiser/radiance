@@ -257,6 +257,10 @@ int DocReader::run(const std::vector<uint8_t>& pdf, int64_t page_pixels, int64_t
                                       std::string("--max-pixels"), std::to_string(o_.max_pixels) })
             args.push_back(s);
     }
+    if (o_.text_order == DocOptions::TextOrder::Layout) {
+        args.push_back("--text-order");
+        args.push_back("layout");
+    }
     std::vector<char*> argv;
     for (std::string& a : args) argv.push_back(a.data());
     argv.push_back(nullptr);

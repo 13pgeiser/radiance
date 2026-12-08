@@ -1379,8 +1379,11 @@ the chat template into a header text part, a picture part and a text part for ea
 processor, the encoder and the prefix cache take a page as any picture; a text file becomes one
 text part. `tools/rad-pdf` (pdfium, built only with `RAD_PDFIUM_DIR`) reads each PDF in a process of
 its own under memory, CPU and wall-clock limits, and draws a page to a token budget on the
-processor's grid (`--document-page-tokens`), so the processor's resize leaves it as drawn. Reads
-are cached by content, since a chat client sends the file again every turn.
+processor's grid (`--document-page-tokens`), so the processor's resize leaves it as drawn. A
+page's text comes in layout order (`--document-text-order`): line by line down the page, columns
+of prose one at a time, a table's cells kept in their rows; `stream` keeps pdfium's order, which
+is the order the page draws them. Reads are cached by content, since a chat client sends the
+file again every turn.
 
 **The processor is `core/mm/`.** One decoder (libavformat/libavcodec) reads every image and video
 format from a memory buffer, with an empty protocol whitelist, and converts at the frame's own

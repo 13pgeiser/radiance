@@ -39,6 +39,9 @@ struct DocOptions {
     bool enabled = false;
     /* What a page becomes: its picture and its text, the picture alone, or the text alone. */
     enum class Layers { Both, Image, Text } layers = Layers::Both;
+    /* The order of a page's text: line by line down the page, columns of prose one at a time
+     * (a table drawn a column at a time keeps its rows), or as the page draws it. */
+    enum class TextOrder { Stream, Layout } text_order = TextOrder::Layout;
     int64_t max_pages = 100;               /* a request's documents together */
     int64_t max_bytes = 50ll << 20;        /* one decoded file */
     int32_t page_tokens = 1568;            /* the picture budget `detail: auto` gives a page */

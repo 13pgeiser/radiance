@@ -442,6 +442,66 @@ TEST(rad_pdf_refuses_what_it_cannot_read_and_the_next_read_works) {
     REQUIRE(after.rc == RAD_OK);
     CHECK_EQ((*after.pages)[0].text, std::string("still here"));
 }
+
+/* A table drawn a column at a time, and a row drawn right cell first: in drawing order (the
+ * default) the cells come column by column; in layout order each row reads left to right, its
+ * cells split by tabs, and columns of prose a column at a time. A turned page keeps drawing
+ * order. */
+TEST(rad_pdf_layout_order_reads_a_table_row_by_row) {
+    const std::string table =
+        "BT /F1 12 Tf 72 700 Td (Sep 27) Tj 0 -20 Td (Oct 16) Tj ET "
+        "BT /F1 12 Tf 200 700 Td (Valve Corp) Tj 0 -20 Td (Steam Purchase) Tj ET "
+        "BT /F1 12 Tf 400 700 Td ($1,411.04) Tj 0 -20 Td ($64.09) Tj ET "
+        "BT /F1 12 Tf 400 660 Td ($5.00) Tj -328 0 Td (Dec 2) Tj ET";
+    DocOptions st = real_options();
+    st.text_order = DocOptions::TextOrder::Stream;
+    DocReader drawn(st);
+    Read a(drawn, make_pdf({ table }), 0);
+    REQUIRE(a.rc == RAD_OK);
+    const std::string& s = (*a.pages)[0].text;
+    CHECK(s.find("Oct 16") < s.find("Valve Corp"));
+
+    DocOptions o = real_options();
+    o.text_order = DocOptions::TextOrder::Layout;
+    DocReader rows(o);
+    Read b(rows, make_pdf({ table }), 0);
+    REQUIRE(b.rc == RAD_OK);
+    CHECK_EQ((*b.pages)[0].text, std::string("Sep 27\tValve Corp\t$1,411.04\n"
+                                             "Oct 16\tSteam Purchase\t$64.09\n"
+                                             "Dec 2\t$5.00"));
+
+    Read turned(rows, make_pdf({ text_page("Side") }, "/Rotate 90"), 0);
+    REQUIRE(turned.rc == RAD_OK);
+    CHECK_EQ((*turned.pages)[0].text, std::string("Side"));
+
+    /* Two columns of prose drawn a line of each in turn read a column at a time, under a heading
+     * that spans both. */
+    std::string cols = "BT /F1 14 Tf 72 730 Td (A heading across both columns of the page) Tj ET ";
+    std::string want = "A heading across both columns of the page\n", right;
+    for (int i = 1; i <= 6; ++i) {
+        const std::string y = std::to_string(700 - 14 * i), n = std::to_string(i);
+        cols += "BT /F1 10 Tf 72 " + y + " Td (left column words line " + n + ") Tj ET "
+                "BT /F1 10 Tf 320 " + y + " Td (right column words line " + n + ") Tj ET ";
+        want += "left column words line " + n + "\n";
+        right += "\nright column words line " + n;
+    }
+    Read c(rows, make_pdf({ cols }), 0);
+    REQUIRE(c.rc == RAD_OK);
+    CHECK_EQ((*c.pages)[0].text, want + right.substr(1));
+
+    /* A wide table whose header cells start lowercase is still a table: its rows stay whole. */
+    std::string wide = "BT /F1 9 Tf 72 700 Td (Card) Tj 80 0 Td (Model) Tj 70 0 Td (1K) Tj 70 0 Td (4K) Tj "
+                       "70 0 Td (32K) Tj 70 0 Td (64K) Tj ET BT /F1 9 Tf 222 688 Td (prompt / out) Tj 70 0 Td "
+                       "(prompt / out) Tj 70 0 Td (prompt / out) Tj 70 0 Td (prompt / out) Tj ET ";
+    for (int i = 0; i < 5; ++i)
+        wide += "BT /F1 9 Tf 72 " + std::to_string(670 - 14 * i) + " Td (RTX 30" + std::to_string(i) +
+                "0) Tj 80 0 Td (Q2_0) Tj 70 0 Td (~355 / ~128) Tj 70 0 Td (~491 / ~140) Tj 70 0 Td "
+                "(~521 / ~130) Tj 70 0 Td (~512 / ~115) Tj ET ";
+    Read w(rows, make_pdf({ wide }), 0);
+    REQUIRE(w.rc == RAD_OK);
+    CHECK((*w.pages)[0].text.find("RTX 3020\tQ2_0\t~355 / ~128\t~491 / ~140\t~521 / ~130\t~512 / ~115\n") !=
+          std::string::npos);
+}
 #endif
 
 RAD_TEST_MAIN()

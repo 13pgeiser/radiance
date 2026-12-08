@@ -1564,6 +1564,7 @@ struct Config {
      * See DocOptions (server/documents.h). Off by default: a file part is refused. */
     bool        documents = false;
     std::string document_layers = "both";    /* both | image | text */
+    std::string document_text_order = "layout";   /* layout | stream */
     int64_t     document_max_pages = 100;
     int64_t     document_max_mib = 50;
     int32_t     document_page_tokens = 1568;

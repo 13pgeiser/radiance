@@ -1492,6 +1492,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 "both (default): each page's picture and text. image: the picture alone.\n"
                 "                                    text: the text alone (a model without vision always gets this)",
                 &Config::document_layers, { "both", "image", "text" }, "both, image or text"),
+        opt_str_enum("--document-text-order", "ORDER",
+                "layout (default): a page's text line by line down the page, columns of prose one at a\n"
+                "                                    time; a table drawn a column at a time keeps its rows. stream: in\n"
+                "                                    the order the page draws it",
+                &Config::document_text_order, { "layout", "stream" }, "layout or stream"),
         opt_int("--document-max-pages", "N", "the most pages a request's files may have together (default 100)",
                 &Config::document_max_pages, 1, 100000),
         opt_int("--document-max-mib", "N", "the largest file, decoded (default 50)",
