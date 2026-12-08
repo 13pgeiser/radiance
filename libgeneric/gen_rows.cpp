@@ -237,6 +237,9 @@ static const RadConstraint cCastBf16[] = {
 static const RadConstraint cCastF32[] = {
     C_IN("from", "f32"), C_IN("to", "f32"),
 };
+static const RadConstraint cCastI32[] = {
+    C_IN("from", "i32"), C_IN("to", "i32"),
+};
 static const RadConstraint cConv3dPointwise[] = { C_IN("dtype", "bf16"), C_EQ("stride", 1), C_EQ("stride_t", 1), C_IN("pad", "same"), C_IN("tpad", "zero"), C_EQ("tpre", 0), C_GE("cout", 1), C_LE("cout", 16384), C_EQ("k", 1), C_EQ("kt", 1),
     C_GE("cin", 1), C_LE("cin", 16384), C_EQ("causal", 0), C_EQ("reflect", 0) };
 static const RadConstraint cConv3dRgb[] = { C_IN("dtype", "bf16"), C_EQ("stride", 1), C_EQ("stride_t", 1), C_IN("pad", "same"), C_IN("tpad", "zero"), C_EQ("tpre", 0), C_GE("cout", 1), C_LE("cout", 16384), C_EQ("k", 3), C_EQ("kt", 3),
@@ -317,7 +320,7 @@ static const RadConstraint cQkvNormRopeKvI8[] = {
 };
 static const RadConstraint cResizeBil[] = { C_IN("dtype", "bf16 f32"), C_DIV("n", 8) };
 static const RadConstraint cRopeRow[]   = { C_GE("head_dim", 1),
-                                            C_IN("mode", "neox mrope gptj imrope axial") };
+                                            C_IN("mode", "neox mrope gptj imrope axial imrope_gptj") };
 static const RadConstraint cRopeTable[] = {
     C_GE("M", 1), C_GE("rot", 2), C_DIV("rot", 2), C_IN("dtype", "f32 bf16"),
 };
@@ -1592,6 +1595,12 @@ ROW_DEV_NOTUNE("cast_f32_f32", "cast", "elem",
     "f32 in, f32 out, byte-for-byte",
     GEN_PRIO_ONLY, cCastF32, gen_rad_cast, nullptr, nullptr, nullptr, gen_shape_cast),
 
+ROW_DEV_NOTUNE("cast_i32_i32", "cast", "elem",
+    "y = x, i32 to i32 -- a strided row copy through 2D copy",
+    D_2,
+    "i32 in, i32 out, byte-for-byte",
+    GEN_PRIO_ONLY, cCastI32, gen_rad_cast, nullptr, nullptr, nullptr, gen_shape_cast),
+
 ROW_DEV_NOTUNE("seg_mean_bf16_sum", "seg_mean_bf16_sum", "elem",
     "native BF16 sum/division mean pooling over whole nonempty segments",
     "M and segment count fit int32; pitched BF16 rows and int32 cumulative lengths",
@@ -1699,6 +1708,12 @@ ROW_DEV_NOTUNE("fill_f32", "fill", "elem",
     "any M, n; a row pitch is honoured",
     "f32 out, the value exactly",
     GEN_PRIO_ONLY, cF32Row, gen_rad_fill, nullptr, nullptr, nullptr, gen_shape_fill),
+
+ROW_DEV_NOTUNE("fill_i32", "fill", "elem",
+    "constant fill, a row a workgroup",
+    "any M, n; a row pitch is honoured",
+    "i32 out; the value rounds to nearest even and saturates as libref's integer store",
+    GEN_PRIO_ONLY, cI32Row, gen_rad_fill, nullptr, nullptr, nullptr, gen_shape_fill),
 
 ROW_DEV_NOTUNE("softmax2_f32", "softmax", "elem",
     "Max-subtracted softmax over two scores",

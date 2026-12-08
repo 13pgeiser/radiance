@@ -661,6 +661,7 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
         share_note = fmt("a file in %s that other engines share", cfg_.ngram_share_dir.c_str());
         if (file_ && !ranks_.empty()) {
             const Program& prog = ranks_.front()->program;
+            int64_t ready_bytes = 0;
             for (size_t i = 1; i < prog.weights.size(); ++i) {
                 const WeightInfo& w = prog.weights[i];
                 if (!is_ngram_table(prog, (rad_weight)i) || w.n_sel < 1) continue;
@@ -670,14 +671,16 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
                 if ((int64_t)p0.bytes < kTableShareMin) continue;
                 const std::string id =
                     table_share_id(file_->path(), (int64_t)p0.offset, (int64_t)p0.bytes);
-                if (table_share_is_ready(cfg_.ngram_share_dir, id, (int64_t)p0.bytes)) {
-                    need = align_up(std::max<int64_t>(ngram_bytes - (int64_t)p0.bytes, 0),
-                                    (int64_t)2 << 20);
-                    share_note = fmt("a complete shared file in %s already holds it, which "
-                                     "takes no memory of this engine's own for the table",
-                                     cfg_.ngram_share_dir.c_str());
-                }
-                break;
+                if (table_share_is_ready(cfg_.ngram_share_dir, id, (int64_t)p0.bytes))
+                    ready_bytes += (int64_t)p0.bytes;
+            }
+            if (ready_bytes > 0) {
+                need = align_up(std::max<int64_t>(ngram_bytes - ready_bytes, 0),
+                                (int64_t)2 << 20);
+                share_note = fmt("complete shared file(s) in %s already hold %.2f GiB of it, which "
+                                 "takes no memory of this engine's own for the table",
+                                 cfg_.ngram_share_dir.c_str(),
+                                 (double)ready_bytes / (double)(1ull << 30));
             }
         }
     }
@@ -1738,8 +1741,7 @@ int Engine::declare() {
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
         const char* bad = nullptr;
         if (cfg_.n_spec <= 0)                         bad = "speculation is off (this container carries no draft head)";
-        else if (draft_tree_)                         bad = "it needs the head's chain, not a block drafter's tree";
-        else if (pb.draft_depth_fixed)                bad = "this drafter is a block drafter, not a serial head";
+        else if (draft_tree_)                         bad = "it needs a drafter's chain, not a block drafter's tree";
         else if (cfg_.draft_window == DraftWindow::Adaptive)
                                                       bad = "it needs the fixed window (--draft-window fixed)";
         else if (cfg_.draft_verify_block)             bad = "it cannot be combined with --draft-verify block "
@@ -1747,6 +1749,15 @@ int Engine::declare() {
         if (bad) {
             RAD_ERR("--draft-suffix on: %s", bad);
             return RAD_E_UNSUPPORTED;
+        }
+        /* A block drafter (DFlash2): its pass and its buffers are declared for the block the
+         * verify window names (num-speculative-tokens picks it), so the window stays the block's
+         * and a suffix chain is cut to it. Its context pass mirrors every row the trunk verified,
+         * so a suffix step leaves no hole in its cache. */
+        if (pb.draft_depth_fixed && cfg_.draft_suffix_max > cfg_.n_spec) {
+            RAD_WARN("--draft-suffix-max %d: a block drafter's verify window is its block, %d draft(s); "
+                     "a suffix step verifies at most that many", cfg_.draft_suffix_max, cfg_.n_spec);
+            cfg_.draft_suffix_max = cfg_.n_spec;
         }
         const int window = std::max(cfg_.n_spec, cfg_.draft_suffix_max);
         if (window > (int)RAD_SCHED_MAX_SPEC) {

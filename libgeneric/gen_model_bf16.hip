@@ -7,6 +7,7 @@
 #include "gen_chain.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
@@ -76,8 +77,8 @@ __global__ __launch_bounds__(kThreads) void embed_lookup_kernel(
 template <uint32_t V, bool Q>
 __global__ __launch_bounds__(kThreads) void embed_lookup_q_kernel(
     const int32_t* __restrict__ tok, const void* __restrict__ wte, const void* __restrict__ sc,
-    uint32_t sc_f32, uint16_t* __restrict__ x, uint32_t M, uint32_t n_embd, int32_t n_vocab,
-    int32_t vocab_off, uint32_t x_ld) {
+    uint32_t sc_f32, uint32_t sc_row, uint16_t* __restrict__ x, uint32_t M, uint32_t n_embd,
+    int32_t n_vocab, int32_t vocab_off, uint32_t x_ld) {
     const uint32_t per_row = n_embd / V;
     const uint64_t g = (uint64_t)blockIdx.x * kThreads + threadIdx.x;
     if (g >= (uint64_t)M * per_row) return;
@@ -89,7 +90,8 @@ __global__ __launch_bounds__(kThreads) void embed_lookup_q_kernel(
         else                  dst[0] = 0;
         return;
     }
-    const float s = !sc ? 1.0f : sc_f32 ? *(const float*)sc : bf16_to_f32(*(const uint16_t*)sc);
+    const uint32_t si = sc_row ? (uint32_t)id : 0u;
+    const float s = !sc ? 1.0f : sc_f32 ? ((const float*)sc)[si] : bf16_to_f32(((const uint16_t*)sc)[si]);
     const size_t at = (size_t)id * n_embd + j;
     float v[V];
     if constexpr (Q && V == 4) {
@@ -645,8 +647,8 @@ static int embed_lookup_bf16_emit(long tok, long wte, long x, int M, int n_embd,
 }
 
 static int embed_lookup_q_emit(const int32_t* tok, const void* wte, bool q, const void* sc,
-                               bool sc_f32, uint16_t* x, long long M, int n_embd, int n_vocab,
-                               int vocab_off, long long x_ld, RadStream stream) {
+                               bool sc_f32, bool sc_row, uint16_t* x, long long M, int n_embd,
+                               int n_vocab, int vocab_off, long long x_ld, RadStream stream) {
     const bool quad = n_embd % 4 == 0 && x_ld % 4 == 0 && gen_aligned(x, 8) &&
                       gen_aligned(wte, q ? 4 : 8);
     const uint64_t threads = (uint64_t)M * (uint64_t)(quad ? n_embd / 4 : n_embd);
@@ -654,8 +656,9 @@ static int embed_lookup_q_emit(const int32_t* tok, const void* wte, bool q, cons
     auto* kern = quad ? (q ? embed_lookup_q_kernel<4, true> : embed_lookup_q_kernel<4, false>)
                       : (q ? embed_lookup_q_kernel<1, true> : embed_lookup_q_kernel<1, false>);
     return emit_rc(gen_emit(stream, kern, grid, dim3(kThreads), 0, tok, wte, sc,
-                            (uint32_t)(sc_f32 ? 1u : 0u), x, (uint32_t)M, (uint32_t)n_embd,
-                            (int32_t)n_vocab, (int32_t)vocab_off, (uint32_t)x_ld));
+                            (uint32_t)(sc_f32 ? 1u : 0u), (uint32_t)(sc_row ? 1u : 0u), x,
+                            (uint32_t)M, (uint32_t)n_embd, (int32_t)n_vocab, (int32_t)vocab_off,
+                            (uint32_t)x_ld));
 }
 
 static int gather_rows_bf16_emit(long x, long idx, long y, int M, int n, int src_rows,
@@ -826,6 +829,17 @@ extern "C" int gen_fill_f32(long y, int M, int n, int y_ld, float value, long st
     return fill_emit<uint32_t>(y, M, n, y_ld, bits, stream);
 }
 
+extern "C" int gen_fill_i32(long y, int M, int n, int y_ld, float value, long stream) {
+    int32_t iv = 0;
+    if (value == value) {
+        const float r = std::nearbyintf(value);
+        iv = r >= 2147483648.0f ? INT32_MAX : (r < -2147483648.0f ? INT32_MIN : (int32_t)r);
+    }
+    uint32_t bits;
+    std::memcpy(&bits, &iv, sizeof bits);
+    return fill_emit<uint32_t>(y, M, n, y_ld, bits, stream);
+}
+
 template <typename T>
 static int logit_softcap_emit(long x, long y, int M, int n, float cap, int x_ld, int y_ld,
                               long stream, bool chain) {
@@ -989,9 +1003,12 @@ extern "C" int gen_rad_embed_lookup_q(const RadArgs* a, RadStream stream) {
     if (sc && gen_numel(sc) < 1) return GEN_NO(RAD_E_SHAPE);
     long long M, n_embd, n_vocab, voff, x_ld;
     GEN_NEED(rad_embed_geom(a, tok, wte, x, &M, &n_embd, &n_vocab, &voff, &x_ld));
+    const bool sc_row = sc && n_vocab > 1 && gen_numel(sc) == n_vocab;
+    if (sc && gen_numel(sc) > 1 && !sc_row) return GEN_NO(RAD_E_SHAPE);
+    if (sc_row && !gen_contig(sc)) return GEN_NO(RAD_E_STRIDE);
     return embed_lookup_q_emit((const int32_t*)gen_addr(tok), (const void*)gen_addr(wte), q,
                                sc ? (const void*)gen_addr(sc) : nullptr,
-                               sc && sc->dtype == RAD_F32, (uint16_t*)gen_addr(x), M,
+                               sc && sc->dtype == RAD_F32, sc_row, (uint16_t*)gen_addr(x), M,
                                (int)n_embd, (int)n_vocab, (int)voff, x_ld, stream) == 0
                ? RAD_OK : RAD_E_DEVICE;
 }
@@ -1087,10 +1104,45 @@ extern "C" int gen_rad_cast(const RadArgs* a, RadStream s) {
     const RadTensor* x = gen_opt(a, CS_X), *y = gen_opt(a, CS_Y);
     if (!x || !y) return GEN_NO(RAD_E_INVAL);
     if (!cast_dt_ok(x->dtype) || !cast_dt_ok(y->dtype)) return GEN_NO(RAD_E_DTYPE);
-    long long M, n, x_ld, y_ld;
-    GEN_NEED(rad_xy_rows(a, x, y, y, false, &M, &n, &x_ld, &y_ld));
-    if (x->dtype == y->dtype && (x->dtype == RAD_BF16 || x->dtype == RAD_F32)) {
-        const size_t es = x->dtype == RAD_F32 ? 4u : 2u;
+    long long n = gen_geti_or(a, "n", gen_dim(y, (int)y->rank - 1));
+    if (n <= 0) return GEN_NO(RAD_E_SHAPE);
+    long long M = 0, Mx = 0;
+    long long y_ld = gen_rows_pitch(y, n, &M);
+    long long x_ld = gen_rows_pitch(x, n, &Mx);
+    if (y_ld < 0 || x_ld < 0) {
+        /* A row of n that is not one run of memory: heads side by side inside a wider head
+         * ([T, H, nope + rope] written per part, Hy4-flash's non-absorbed query). Copy the inner
+         * rows instead, the last axis of the strided side, when both sides collapse to one pitch
+         * at that width. */
+        const RadTensor* t = y_ld < 0 ? y : x;
+        const long long w = (t->rank >= 1 && t->rank <= RAD_MAX_RANK) ? t->shape[t->rank - 1] : 0;
+        if (w <= 0 || n % w) return GEN_NO(RAD_E_STRIDE);
+        auto inner = [&](const RadTensor* u, long long* rows) -> long long {
+            if (!u || u->rank < 1 || u->rank > RAD_MAX_RANK) return -1;
+            const long long nel = gen_numel(u);
+            if (nel <= 0 || nel % w) return -1;
+            *rows = nel / w;
+            if (gen_contig(u)) return w;
+            if (u->rank < 2 || u->shape[u->rank - 1] != w || u->stride[u->rank - 1] != 1) return -1;
+            const long long pitch = u->stride[u->rank - 2];
+            if (pitch < w) return -1;
+            long long acc = pitch;
+            for (int i = (int)u->rank - 3; i >= 0; --i) {
+                if (u->shape[i + 1] <= 0) return -1;
+                acc *= u->shape[i + 1];
+                if (u->stride[i] < 0) return -1;
+                if (u->shape[i] != 1 && u->stride[i] != acc) return -1;
+            }
+            return pitch;
+        };
+        y_ld = inner(y, &M);
+        x_ld = inner(x, &Mx);
+        if (y_ld < 0 || x_ld < 0) return GEN_NO(RAD_E_STRIDE);
+        n = w;
+    }
+    if (M <= 0 || Mx < M) return GEN_NO(RAD_E_SHAPE);
+    if (x->dtype == y->dtype && (x->dtype == RAD_BF16 || x->dtype == RAD_F32 || x->dtype == RAD_I32)) {
+        const size_t es = x->dtype == RAD_BF16 ? 2u : 4u;
         return hipMemcpy2DAsync(gen_wp(y), (size_t)y_ld * es, gen_p(x), (size_t)x_ld * es,
                                 (size_t)n * es, (size_t)M, hipMemcpyDeviceToDevice,
                                 (hipStream_t)s) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
@@ -1294,7 +1346,8 @@ extern "C" int gen_rad_sigmoid(const RadArgs* a, RadStream s) {
 extern "C" int gen_rad_fill(const RadArgs* a, RadStream s) {
     const RadTensor* y = gen_opt(a, 0);
     if (!y) return GEN_NO(RAD_E_INVAL);
-    if (y->dtype != RAD_BF16 && y->dtype != RAD_F32) return GEN_NO(RAD_E_DTYPE);
+    if (y->dtype != RAD_BF16 && y->dtype != RAD_F32 && y->dtype != RAD_I32)
+        return GEN_NO(RAD_E_DTYPE);
     const long long n = gen_geti_or(a, "n", gen_dim(y, (int)y->rank - 1));
     if (n <= 0) return GEN_NO(RAD_E_SHAPE);
     long long M = 0;
@@ -1302,7 +1355,9 @@ extern "C" int gen_rad_fill(const RadArgs* a, RadStream s) {
     if (y_ld < 0) return GEN_NO(RAD_E_STRIDE);
     if (M <= 0) return GEN_NO(RAD_E_SHAPE);
     const double v = gen_getf(a, "value", 0.0);
-    const int e = (y->dtype == RAD_F32 ? gen_fill_f32 : gen_fill_bf16)(
+    const int e = (y->dtype == RAD_I32 ? gen_fill_i32
+                   : y->dtype == RAD_F32 ? gen_fill_f32
+                                         : gen_fill_bf16)(
         gen_addr(y), (int)M, (int)n, (int)y_ld, (float)v, (long)(uintptr_t)s);
     return e == 0 ? RAD_OK : RAD_E_DEVICE;
 }

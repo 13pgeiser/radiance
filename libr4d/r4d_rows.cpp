@@ -2485,7 +2485,7 @@ static const RadConstraint cKvStoreI6r[] = { C_GE("block_size", 1), C_DIV("head_
                                              C_LE("head_dim", 256), C_IN("kv_dtype", "i6r") };
 /* The int8 cache: a workgroup is one head's dims, one a lane. */
 static const RadConstraint cRopeRow[]   = { C_GE("head_dim", 1),
-                                            C_IN("mode", "neox mrope gptj imrope axial") };
+                                            C_IN("mode", "neox mrope gptj imrope axial imrope_gptj") };
 /* The vision tower's rows. The GEMM stages 16-byte chunks, so K is a multiple of 8; the norm and
  * the position embedding take any width. */
 static const RadConstraint cGridEmbed[] = { C_GE("n", 1), C_GE("side", 1), C_IN("dtype", "bf16") };

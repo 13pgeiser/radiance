@@ -920,8 +920,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
         rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
-    if (ctx->kv_dtype != RAD_DT_INVALID && ctx->kv_dtype != RAD_BF16)
-        return refuse("the latent cache is bf16; run with --kv-cache-dtype bf16");
+    if (ctx->kv_dtype != RAD_DT_INVALID && ctx->kv_dtype != RAD_BF16 && ctx->kv_dtype != RAD_I8)
+        return refuse("the latent cache is int8 or bf16; run with --kv-cache-dtype i8 or bf16");
     const bool sizing = ctx->shape_probe != 0;
     /* A calibration run records into host squares and files from its declare's sites; a sizing
      * declare of it would pin those again. Its levels are dropped (the engine notes it and lends

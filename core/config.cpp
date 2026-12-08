@@ -1261,7 +1261,7 @@ const std::vector<ConfigOpt>& config_opts() {
                 &Config::draft_depth_load, "on", "off", "off or on"),
         opt_int("--draft-depth-load-from", "N",
                 "--draft-depth-load: the fewest drafting sequences of a step the\nload-aware rule decides (default 5)",
-                &Config::draft_depth_load_from, 2, 64),
+                &Config::draft_depth_load_from, 1, 64),
         opt_int("--draft-depth-load-min", "N",
                 "--draft-depth-load: rounds a load-aware step always runs (default 2)",
                 &Config::draft_depth_load_min, 1, 16),
