@@ -3628,6 +3628,18 @@ TEST(the_placement_flags_find_their_tables_by_what_reads_them) {
     CHECK(is_ngram_table(f.prog, 5));
     CHECK(!is_ngram_table(f.prog, 1));
 
+    /* A GGML-coded table has its own gather, and moves with the others. */
+    Fixture g;
+    const rad_weight e = g.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    g.op("embed_lookup_ggml", {e}, false);
+    const rad_weight h = g.weight("output.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    g.op("logits_gemm", {h}, false);
+    CHECK(is_embedding_table(g.prog, e));
+    CHECK(!is_embedding_table(g.prog, h));
+    weight_footprint(g.prog, &fp, TablePlacement::Ram, TablePlacement::Disk, false, true);
+    CHECK_EQ(fp.embedding, 1 * MiB);
+    CHECK_EQ(fp.hosted, 1 * MiB);
+
     /* A head tied to the table: one weight read by both the lookup and the logits GEMM. */
     Fixture t;
     const rad_weight m = t.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
