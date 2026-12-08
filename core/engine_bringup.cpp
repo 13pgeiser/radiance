@@ -1155,11 +1155,23 @@ int Engine::load_plugins() {
     reg_->set_ar_windowed(probe.ar_slots_bounded ? 1 : 0);
     if (probe.ar_slots_bounded)
         RAD_INFO("ar scratch: bounded slots, a wider message through them in windows (this model asks)");
-    /* The kernel library's card-to-card count, where it keeps one (Ctx::LinkTraffic). */
+    /* The kernel library's card-to-card count, where it keeps one (Ctx::LinkTraffic), and the
+     * optional zero-sync GPU logit-bias launcher for CAST think_exit (r4d_cast_think_exit_bias). */
     Ctx::set_traffic_source(nullptr);
+    think_exit_bias_fn_ = nullptr;
+    bool traffic_found = false;
     for (const Plugin& pl : reg_->plugins()) {
-        void* f = pl.handle ? dlsym(pl.handle, "r4d_ar_traffic_rank") : nullptr;
-        if (f) { Ctx::set_traffic_source(reinterpret_cast<Ctx::TrafficFn>(f)); break; }
+        if (!pl.handle) continue;
+        if (!traffic_found) {
+            if (void* f = dlsym(pl.handle, "r4d_ar_traffic_rank")) {
+                Ctx::set_traffic_source(reinterpret_cast<Ctx::TrafficFn>(f));
+                traffic_found = true;
+            }
+        }
+        if (!think_exit_bias_fn_) {
+            if (void* f = dlsym(pl.handle, "r4d_cast_think_exit_bias"))
+                think_exit_bias_fn_ = reinterpret_cast<ThinkExitBiasFn>(f);
+        }
     }
     const Plugin* ap = reg_->plugin(plugins_.arch_plugin);
     arch_step_ = ap ? ap->arch_step : nullptr;

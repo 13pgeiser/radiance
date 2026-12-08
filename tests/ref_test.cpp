@@ -15280,3 +15280,46 @@ TEST(wan_vae_norm_rounds_length_before_division) {
         .s("act", "none").s("dtype", "bf16")));
     CHECK_EQ(y.at(0), 2.78125f); CHECK_EQ(y.at(1), 0.46484375f);
 }
+
+TEST(hc_cast_add_geodesic_scale_invariant_and_safe) {
+    /* mode == 3 (geodesic_cosine_clamp): verify scale-invariant angular interpolation across
+     * 100x different stream norms, exact clamp at L_d >= 1, and sin_theta <= 1e-4 safety. */
+    const int64_t n = 4, hc = 2;
+    T h(RAD_F32, {1, hc * n});
+    /* stream 0: ||h|| = 1, stream 1: ||h|| = 100; both orthogonal to v = [0, 1, 0, 0]. */
+    h.f({1.0f, 0.0f, 0.0f, 0.0f,  100.0f, 0.0f, 0.0f, 0.0f});
+    T v(RAD_F32, {1, hc * n});
+    v.f({0.0f, 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f, 0.0f});
+    T on(RAD_I32, {1});        on.n({2});         /* phase 2, slot 0 */
+    T seq_route(RAD_I32, {1}); seq_route.n({0});  /* route 0 */
+    T rmap(RAD_I32, {3});      rmap.n({0, 0, 0}); /* expert 0 */
+    T ecfg(RAD_F32, {4});      ecfg.f({3.0f, 0.5f, 1.0f, 1.0f}); /* mode=3, target_cos=0.5, is_cos=1, on=1 */
+
+    CHECK_OK(run("hc_cast_add", A().t(h).t(v).t(on).t(seq_route).t(rmap).t(ecfg)
+        .i("M", 1).i("n", n).i("hc", hc).i("n_routes", 1).i("n_experts", 1)
+        .i("max_slots", 1).d("scale", 0.25).s("dtype", "f32")));
+
+    /* theta = pi/2, theta_star = acos(0.5) = pi/3, t = 0.25 -> theta_p = 11*pi/24. */
+    const double theta = std::acos(0.0);
+    const double theta_star = std::acos(0.5);
+    const double theta_p = theta - 0.25 * (theta - theta_star);
+    const double want_cos = std::cos(theta_p);
+    const double want_sin = std::sin(theta_p);
+    /* Stream 0 (||h|| = 1) and stream 1 (||h|| = 100) must rotate by the exact same angle. */
+    CHECK_NEAR(h.at(0), want_sin, 1e-5);
+    CHECK_NEAR(h.at(1), want_cos, 1e-5);
+    CHECK_NEAR(h.at(4), 100.0 * want_sin, 1e-3);
+    CHECK_NEAR(h.at(5), 100.0 * want_cos, 1e-3);
+
+    /* Full clamp when L_d >= 1.0: reaches target_cos = 0.5 with exact norm preservation. */
+    h.f({1.0f, 0.0f, 0.0f, 0.0f,  -1.0f, 0.0f, 0.0f, 0.0f});
+    /* Stream 1 is anti-aligned with v = [-1, 0, 0, 0] -> sin_theta = 0 <= 1e-4 -> no-op. */
+    v.f({0.0f, 1.0f, 0.0f, 0.0f,  1.0f, 0.0f, 0.0f, 0.0f});
+    CHECK_OK(run("hc_cast_add", A().t(h).t(v).t(on).t(seq_route).t(rmap).t(ecfg)
+        .i("M", 1).i("n", n).i("hc", hc).i("n_routes", 1).i("n_experts", 1)
+        .i("max_slots", 1).d("scale", 2.0).s("dtype", "f32")));
+    CHECK_NEAR(h.at(0), std::sqrt(0.75), 1e-5);
+    CHECK_NEAR(h.at(1), 0.5, 1e-5);
+    CHECK_NEAR(h.at(4), -1.0, 1e-6);
+    CHECK_NEAR(h.at(5), 0.0, 1e-6);
+}

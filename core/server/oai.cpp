@@ -2423,6 +2423,14 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
 
     std::string effective_effort;
     RAD_TRY(parse_thinking(b, lim, &opt, &effective_effort, err));
+    out->reasoning_effort = effective_effort;
+    if (out->reasoning_effort.empty()) {
+        if (auto it = opt.template_kwargs.find("reasoning_effort"); it != opt.template_kwargs.end()) {
+            bool over = false, deep = false;
+            const json v = parse_json_bounded(it->second, 0, &over, &deep);
+            if (!over && !deep && v.is_string()) out->reasoning_effort = v.get<std::string>();
+        }
+    }
     /* The request's reasoning_format overrides the deployment's (--reasoning-format), applied by
      * parse_thinking's template defaults. */
     if (!rfmt.empty()) opt.reasoning_format = rfmt;

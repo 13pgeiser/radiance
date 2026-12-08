@@ -98,12 +98,25 @@ struct CastThinkExitConfig {
     }
 };
 
+inline constexpr float kCastThinkExitHardCloseBias = 10000.0f;
+
 inline float cast_think_exit_boost(const CastThinkExitConfig& cfg, bool in_think, int64_t t_think,
                                    float pid_u, float pid_u_max = 1.0f,
                                    int64_t t_generated = -1, int64_t req_max_tokens = 0) {
-    if (!cfg.enabled || !in_think || t_think < (int64_t) cfg.min_think_tokens ||
-        cfg.bias_max <= 0.0f)
-        return 0.0f;
+    if (!cfg.enabled || !in_think || cfg.bias_max <= 0.0f) return 0.0f;
+    const int64_t gen = (t_generated >= 0) ? t_generated : t_think;
+    const int64_t eff_reserve =
+        (cfg.reserve_output_tokens > 0 && req_max_tokens > 1)
+            ? std::min<int64_t>((int64_t) cfg.reserve_output_tokens,
+                                std::max<int64_t>(1, req_max_tokens / 2))
+            : 0;
+    /* Hard-close fallback: once remaining output budget hits eff_reserve while still
+     * inside <think>, force an overwhelming close-token bias so hard loops cannot exhaust
+     * req_max_tokens with an empty final answer (still respects -inf grammar masks). */
+    if (eff_reserve > 0 && gen >= req_max_tokens - eff_reserve) {
+        return std::max(cfg.bias_max, kCastThinkExitHardCloseBias);
+    }
+    if (t_think < (int64_t) cfg.min_think_tokens) return 0.0f;
     bool triggered = false;
     float progress = 0.0f;
     const float ramp_denom = (float) std::max<int32_t>(1, cfg.ramp_tokens);
@@ -122,11 +135,9 @@ inline float cast_think_exit_boost(const CastThinkExitConfig& cfg, bool in_think
             std::clamp((float) (t_think - (int64_t) cfg.max_think_tokens) / ramp_denom, 0.0f, 1.0f);
         if (p_tok > progress) progress = p_tok;
     }
-    if (cfg.reserve_output_tokens > 0 && req_max_tokens > (int64_t) cfg.reserve_output_tokens) {
-        const int64_t gen = (t_generated >= 0) ? t_generated : t_think;
+    if (eff_reserve > 0) {
         const int64_t rstart = std::max<int64_t>(
-            0, req_max_tokens - (int64_t) cfg.reserve_output_tokens -
-                   (int64_t) std::max<int32_t>(1, cfg.ramp_tokens));
+            0, req_max_tokens - eff_reserve - (int64_t) std::max<int32_t>(1, cfg.ramp_tokens));
         if (gen >= rstart) {
             triggered = true;
             const float p_res = std::clamp((float) (gen - rstart) / ramp_denom, 0.0f, 1.0f);
@@ -239,6 +250,13 @@ struct ControlVector {
             for (char& c : lo) c = (char) std::tolower((unsigned char) c);
             const auto it = cast_think_exit_by_effort.find(lo);
             if (it != cast_think_exit_by_effort.end()) return it->second;
+            if (lo == "xhigh" || lo == "max") {
+                const auto hi = cast_think_exit_by_effort.find("high");
+                if (hi != cast_think_exit_by_effort.end()) return hi->second;
+            } else if (lo == "minimal") {
+                const auto mi = cast_think_exit_by_effort.find("low");
+                if (mi != cast_think_exit_by_effort.end()) return mi->second;
+            }
         }
         return cast_think_exit;
     }

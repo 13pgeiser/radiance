@@ -657,29 +657,72 @@ __device__ __forceinline__ void hc_red3(float v0, float v1, float v2, float s_bu
     *o2 = s_buf[2][0];
 }
 
+/* Exact scale-invariant geodesic cosine rotation coefficients in span(h, d):
+ *   h' = a * h + b * d, with ||h'|| == ||h|| and cos(h', d_hat) == cos(theta') (0.0% undershoot).
+ * Uses scale-invariant angular interpolation toward acos(c_star) weighted by t = min(1, ||d||),
+ * avoiding 1/||h|| underdosing and FP32 1 - c*c cancellation near +/-1.
+ * Returns false if already at/past target cosine, non-finite, or degenerate. */
 __device__ __forceinline__ bool hc_geodesic_coeffs(float tot_h, float tot_d, float tot_dot,
                                                    float target, int is_cos,
                                                    float* out_a, float* out_b) {
+    if (!isfinite(tot_h) || !isfinite(tot_d) || !isfinite(tot_dot) || !isfinite(target))
+        return false;
+    if (tot_h <= 1e-24f || tot_d <= 1e-24f) return false;
     const float L_h = sqrtf(tot_h);
     const float L_d = sqrtf(tot_d);
-    const float c = fminf(1.0f, fmaxf(-1.0f, tot_dot / (L_h * L_d)));
+    const float denom = L_h * L_d;
+    if (!isfinite(L_h) || !isfinite(L_d) || !isfinite(denom) || denom <= 0.0f) return false;
+    const float c = fminf(1.0f, fmaxf(-1.0f, tot_dot / denom));
     const float c_raw = (is_cos != 0) ? target : (target / L_h);
+    if (!isfinite(c) || !isfinite(c_raw)) return false;
     const float c_star = fminf(0.999999f, fmaxf(-0.999999f, c_raw));
     if (c >= c_star) return false;
-    const float sin2_c = 1.0f - c * c;
-    if (sin2_c <= 1e-12f) return false;
-    const float theta = acosf(c);
-    const float theta_star = acosf(c_star);
-    const float dtheta_max = L_d / L_h;
-    const float theta_p = fmaxf(theta_star, theta - dtheta_max);
-    if (theta_p >= theta - 1e-7f) return false;
-    const float c_p = cosf(theta_p);
-    const float sin2_cp = fmaxf(0.0f, 1.0f - c_p * c_p);
-    const float a = sqrtf(sin2_cp / sin2_c);
-    const float b = L_h * (c_p - a * c) / L_d;
+    /* Factored (1 - c)*(1 + c) avoids catastrophic FP32 cancellation near c = +/-1. */
+    const float sin_theta = sqrtf(fmaxf(0.0f, (1.0f - c) * (1.0f + c)));
+    if (sin_theta <= 1e-4f) return false;
+    const float theta = atan2f(sin_theta, c);
+    const float sin_star = sqrtf(fmaxf(0.0f, (1.0f - c_star) * (1.0f + c_star)));
+    const float theta_star = atan2f(sin_star, c_star);
+    /* Scale-invariant angular interpolation toward theta_star (independent of ||h||). */
+    const float t = fminf(1.0f, L_d);
+    const float dtheta = t * (theta - theta_star);
+    if (dtheta <= 1e-7f) return false;
+    const float theta_p = theta - dtheta;
+    const float a = sinf(theta_p) / sin_theta;
+    const float b = (L_h / L_d) * (sinf(dtheta) / sin_theta);
+    if (!isfinite(a) || !isfinite(b)) return false;
     *out_a = a;
     *out_b = b;
     return true;
+}
+
+/* ============================================================== hc_cast_think_exit_bias
+ *
+ * Zero-sync per-row logit bias for CAST think_exit: packs up to 32 (row, col, boost) entries
+ * by value into a POD kernarg struct so the caller needs no device staging buffer, no H2D/D2H
+ * memcpy, and no stream sync. Preserves non-finite entries (e.g. -inf grammar masks). */
+static constexpr int kThinkExitBiasChunk = 32;
+
+struct ThinkExitBiasBatch {
+    int32_t row[kThinkExitBiasChunk];
+    int32_t col[kThinkExitBiasChunk];
+    float   boost[kThinkExitBiasChunk];
+};
+
+__global__ __launch_bounds__(kThinkExitBiasChunk)
+void hc_cast_think_exit_bias_kernel(float* __restrict__ logits,
+                                    int64_t width,
+                                    ThinkExitBiasBatch batch,
+                                    int32_t count) {
+    const int i = (int)threadIdx.x;
+    if (i >= count) return;
+    const int32_t row = batch.row[i];
+    const int32_t col = batch.col[i];
+    const float   b   = batch.boost[i];
+    if (row < 0 || col < 0 || (int64_t)col >= width || !isfinite(b) || b == 0.0f) return;
+    const int64_t idx = (int64_t)row * width + (int64_t)col;
+    const float v = logits[idx];
+    if (isfinite(v)) atomicAdd(&logits[idx], b);
 }
 
 template <int kMaxReg>
@@ -806,6 +849,21 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
     if ((flag & 0xF) != 1) return;
     const int slot = (flag >> 8) & 0xFFF;
     if (slot < 0 || slot >= max_slots) return;
+
+    /* Deterministic last-row-wins when multiple batch rows target the same slot: if any later
+     * row r2 > r also latches this slot, exit before computing or writing seq_route/trace_out. */
+    __shared__ int s_superseded;
+    if (threadIdx.x == 0) s_superseded = 0;
+    __syncthreads();
+    for (long r2 = r + 1 + threadIdx.x; r2 < rows; r2 += kThreads) {
+        const int32_t f2 = on[r2];
+        if ((f2 & 0xF) == 1 && ((f2 >> 8) & 0xFFF) == slot) {
+            atomicOr(&s_superseded, 1);
+            break;
+        }
+    }
+    __syncthreads();
+    if (s_superseded) return;
 
     const long hn = (long)hc * n;
     const unsigned short* hp = h + r * hrow;
@@ -6726,6 +6784,29 @@ extern "C" int r4d_rad_hc_cast_tgate_add(const RadArgs* a, RadStream stream) {
                     n_routes, n_experts, max_slots, n_gates, (long)rgrow,
                     (float)r4d_getf(a, "scale", 1.0), (float)r4d_getf(a, "tscale", 1.0),
                     gate_mask);
+}
+
+extern "C" __attribute__((visibility("default")))
+int r4d_cast_think_exit_bias(float* logits, int64_t width,
+                             const int32_t* rows, const int32_t* cols,
+                             const float* boosts, int32_t count,
+                             RadStream stream) {
+    if (count <= 0) return RAD_OK;
+    if (!logits || width <= 0 || !rows || !cols || !boosts) return R4D_NO(RAD_E_INVAL);
+    for (int32_t off = 0; off < count; off += kThinkExitBiasChunk) {
+        const int32_t n = (count - off < kThinkExitBiasChunk) ? (count - off) : kThinkExitBiasChunk;
+        ThinkExitBiasBatch batch{};
+        for (int32_t i = 0; i < n; ++i) {
+            batch.row[i]   = rows[off + i];
+            batch.col[i]   = cols[off + i];
+            batch.boost[i] = boosts[off + i];
+        }
+        const int rc = R4D_EMIT(stream, hc_cast_think_exit_bias_kernel,
+                                dim3(1), dim3(kThinkExitBiasChunk), 0,
+                                logits, width, batch, n);
+        if (rc != RAD_OK) return rc;
+    }
+    return RAD_OK;
 }
 
 enum { MTE_H = 0, MTE_E, MTE_WH, MTE_WE, MTE_FCH, MTE_FCE, MTE_X };

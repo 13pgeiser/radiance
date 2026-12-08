@@ -658,6 +658,8 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.cvec_offset2 = cvec2.offset;
             rq.cvec_add2 = cvec2.hold && cvec2.mode == CvecMode::Add;
             rq.cvec_hold2 = cvec2.hold;
+            rq.reasoning_effort = r.reasoning_effort;
+            rq.has_tools = r.tools_present;
             /* Distinct seeds per choice, or `n` identical completions. An offset suffices: the
              * sampler's stream is seeded, not chained. */
             rq.sp.seed = r.sp.seed + (uint64_t)k;

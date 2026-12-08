@@ -57,6 +57,7 @@ int              derive_count();
 void                 cvec_set_cast_mode(CvecCastState* st, bool enabled, int64_t think_after = 24,
                                         bool has_router = true, bool trace = false);
 std::vector<int32_t> cvec_take_cast_route_slots(CvecCastState* st, int32_t step = -1);
+int32_t              cvec_cast_phase(const Request* r, int64_t pos, const CvecCastState& st);
 bool                 cvec_cast_entry_active(const StepEntry& e, const CvecCastState& st);
 void                 cvec_fill_init(const StepEntry& e, const CvecCastState& st, AdvCvecInit* out);
 

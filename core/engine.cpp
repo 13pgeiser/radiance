@@ -1018,6 +1018,7 @@ Engine::~Engine() {
      * the op table the rows name. */
     if (cfg_.profile_ops) for (auto& r : ranks_) r->ctx.dump_profile();
     if (stream_ctl_p_) rad_dev_free(stream_ctl_p_, RAD_MEM_HOST_PINNED);
+    if (tgate_pid_host_) rad_dev_free(tgate_pid_host_, RAD_MEM_HOST_PINNED);
     for (float* p : kld_host_) if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
     if (pooled_host_) rad_dev_free(pooled_host_, RAD_MEM_HOST_PINNED);
     for (auto& r : ranks_) if (r->score_host) rad_dev_free(r->score_host, RAD_MEM_HOST_PINNED);
@@ -1919,6 +1920,8 @@ int Engine::step_loop() {
         /* Behind the step's last resolve and before its end event, so collect_step's wait covers it. */
         st = stream_probe_issue(b);
         if (st < 0) return fail_loop(st);
+        st = tgate_pid_probe_issue(b, so);
+        if (st < 0) return fail_loop(st);
         st = mark_step_end(b, so);
         if (st < 0) return fail_loop(st);
         /* Then the next step's forward pass, before this step is read back. Its rows continue from
@@ -2042,6 +2045,9 @@ int Engine::step_loop() {
             if (st < 0) { RAD_ERR("step %d: waiting for its draft passes: %s", b->step,
                                   rad_strerror(st)); return fail_loop(st); }
             so.early = false;
+        }
+        if (so.n_rows > 0 && b && b->n_tok_decode > 0 && tgate_pid_host_) {
+            tgate_pid_valid_ = true;
         }
         /* Every scatter out of a parcel an admission took in ran ahead of this step, so once a
          * step has actually waited on the device (so.n_rows > 0 or embedding_) those host slots
@@ -2619,6 +2625,48 @@ int Engine::issue_scored_rows(Rank& r) {
     return RAD_OK;
 }
 
+bool Engine::think_exit_needs_pid() const {
+    if (!cvec_.has_think_exit() || cvec_.tgate_has_pid == 0 || cvec_.tgate_n_gates <= 0)
+        return false;
+    if (cvec_.cast_think_exit.enabled && cvec_.cast_think_exit.pid_gate_index >= 0) return true;
+    for (const auto& kv : cvec_.cast_think_exit_by_effort) {
+        if (kv.second.enabled && kv.second.pid_gate_index >= 0) return true;
+    }
+    return false;
+}
+
+/* Async shadow copy of rank 0's tgate_pid_state into pinned host memory, queued before
+ * mark_step_end so step_end_'s existing wait covers it with zero extra sync stalls. */
+int Engine::tgate_pid_probe_issue(const RadBatch* b, const StepOut& so) {
+    if (so.n_rows <= 0 || !b || b->n_tok_decode <= 0) return RAD_OK;
+    if (!think_exit_needs_pid() || ranks_.empty() || cvec_views_.empty()) return RAD_OK;
+    const RadControlVector& v0 = cvec_views_[0];
+    if (!v0.tgate_pid_state || v0.cast_max_slots <= 0 || cvec_.tgate_n_gates <= 0) return RAD_OK;
+    const int64_t n_floats = v0.cast_max_slots * cvec_.tgate_n_gates *
+                             (int64_t)RAD_CONTROL_VECTOR_PID_HIST * 2;
+    if (n_floats <= 0) return RAD_OK;
+    if (!tgate_pid_host_ || tgate_pid_floats_ < n_floats) {
+        if (tgate_pid_host_) rad_dev_free(tgate_pid_host_, RAD_MEM_HOST_PINNED);
+        tgate_pid_host_ = static_cast<float*>(
+            rad_dev_alloc(n_floats * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED));
+        tgate_pid_floats_ = tgate_pid_host_ ? n_floats : 0;
+        tgate_pid_max_slots_ = tgate_pid_host_ ? v0.cast_max_slots : 0;
+        tgate_pid_valid_ = false;
+        if (!tgate_pid_host_) {
+            RAD_ERR("tgate pid probe: no pinned host memory for PID state shadow");
+            return RAD_E_NOMEM;
+        }
+        std::memset(tgate_pid_host_, 0, (size_t)n_floats * sizeof(float));
+    }
+    const int rc = rad_memcpy_async(tgate_pid_host_, v0.tgate_pid_state,
+                                    n_floats * (int64_t)sizeof(float), ranks_[0]->ctx.stream());
+    if (rc < 0) {
+        RAD_ERR("tgate pid probe: async D2H copy failed: %s", rad_dev_last_error());
+        return RAD_E_STATE;
+    }
+    return RAD_OK;
+}
+
 /* Sampler </think> logit-bias exit: computes per-row boosts from committed tokens while ranks are
  * parked. Disabled by default. */
 void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
@@ -2641,7 +2689,10 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
         const Request* r = e.req;
         if (!r || !r->sp.use_control_vector || !r->sp.reasoning.known() || prompt_closed(r)) continue;
 
-        const CastThinkExitConfig& cfg = cvec_.think_exit_for_effort(cfg_.reasoning_effort);
+        const std::string& effort = !r->reasoning_effort.empty()
+                                        ? r->reasoning_effort
+                                        : cfg_.reasoning_effort;
+        const CastThinkExitConfig& cfg = cvec_.think_exit_for_effort(effort);
         if (!cfg.enabled) continue;
 
         const int32_t close_tok = (cfg.think_close_token >= 0)
@@ -2656,6 +2707,40 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
             if (base_rc.st == ReasoningCount::Done) break;
         }
         if (base_rc.st == ReasoningCount::Done) continue;
+
+        /* Read cached async tgate PID output for cfg.pid_gate_index (zero sync stall). */
+        float pid_u = 0.0f;
+        float pid_u_max = 1.0f;
+        int   pid_pmask = 7;
+        if (cfg.pid_gate_index >= 0 && !e.is_prefill && r->output.size() > 1 &&
+            tgate_pid_valid_ && tgate_pid_host_ && cvec_.tgate_has_pid != 0 &&
+            cfg.pid_gate_index < cvec_.tgate_n_gates &&
+            (size_t)(cfg.pid_gate_index * 5 + 4) < cvec_.tgate_pid_cfg.size()) {
+            const int64_t g = cfg.pid_gate_index;
+            if ((size_t)(g * 5 + 4) < cvec_.tgate_cfg.size())
+                pid_pmask = (int)cvec_.tgate_cfg[(size_t)(g * 5 + 4)];
+            const int32_t slot = e.card >= 0 ? e.card : (e.slot >= 0 ? e.slot : 0);
+            if (slot >= 0 && (int64_t)slot < tgate_pid_max_slots_) {
+                const int32_t prev_idx = std::clamp<int32_t>(
+                    e.n_accepted - 1, 0, RAD_CONTROL_VECTOR_PID_HIST - 1);
+                const int64_t base =
+                    (((int64_t)slot * cvec_.tgate_n_gates + g) *
+                         (int64_t)RAD_CONTROL_VECTOR_PID_HIST +
+                     (int64_t)prev_idx) * 2;
+                if (base + 1 < tgate_pid_floats_) {
+                    const float I_val = tgate_pid_host_[base + 0];
+                    const float e_val = tgate_pid_host_[base + 1];
+                    const float kp    = cvec_.tgate_pid_cfg[(size_t)(g * 5 + 0)];
+                    const float ki    = cvec_.tgate_pid_cfg[(size_t)(g * 5 + 1)];
+                    const float i_max = cvec_.tgate_pid_cfg[(size_t)(g * 5 + 4)];
+                    if (std::isfinite(I_val) && std::isfinite(e_val)) {
+                        const float u = kp * e_val + ki * I_val;
+                        if (std::isfinite(u) && u > 0.0f) pid_u = u;
+                    }
+                    pid_u_max = std::max(1.0f, kp + ki * std::max(0.0f, i_max));
+                }
+            }
+        }
 
         const int32_t n_rows = e.is_prefill ? 1 : (1 + e.n_spec);
         for (int32_t k = 0; k < n_rows; ++k) {
@@ -2674,7 +2759,10 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
             if (!in_think) continue;
             const int64_t t_think = (cur.st == ReasoningCount::Think) ? cur.body : 0;
             const int64_t t_gen   = (int64_t) r->output.size() + draft_depth;
-            const float boost = cast_think_exit_boost(cfg, true, t_think, 0.0f, 1.0f,
+            const int row_phase = (t_think < cvec_.cast_think_after) ? 2 : 3;
+            const bool pid_phase_ok = (pid_pmask > 0) && (((pid_pmask >> (row_phase - 2)) & 1) != 0);
+            const float boost = cast_think_exit_boost(cfg, true, t_think,
+                                                      pid_phase_ok ? pid_u : 0.0f, pid_u_max,
                                                       t_gen, (int64_t) r->max_tokens);
             if (boost > 0.0f)
                 think_exit_rows_.push_back(ThinkExitRow{ so.first_row[i] + k, close_tok, boost });
@@ -2687,35 +2775,45 @@ int Engine::issue_think_exit_rows(Rank& r) {
     const SamplerConfig& scfg = r.sampler.config();
     const int64_t width = scfg.n_vocab_local;
     const int64_t voff  = scfg.vocab_off;
-    char* const logits  = static_cast<char*>(r.ctx.buf_ptr(r.program.logits_buf));
+    float* const logits = static_cast<float*>(r.ctx.buf_ptr(r.program.logits_buf));
     if (!logits || width <= 0) return RAD_E_STATE;
 
-    std::vector<size_t> active;
-    active.reserve(think_exit_rows_.size());
+    std::vector<int32_t> rows;
+    std::vector<int32_t> cols;
+    std::vector<float>   boosts;
+    rows.reserve(think_exit_rows_.size());
+    cols.reserve(think_exit_rows_.size());
+    boosts.reserve(think_exit_rows_.size());
     for (size_t i = 0; i < think_exit_rows_.size(); ++i) {
-        const int64_t tok = think_exit_rows_[i].tok;
-        if (tok >= voff && tok < voff + width && think_exit_rows_[i].boost > 0.0f)
-            active.push_back(i);
+        const ThinkExitRow& tr = think_exit_rows_[i];
+        const int64_t tok = tr.tok;
+        if (tok >= voff && tok < voff + width && tr.boost > 0.0f && std::isfinite(tr.boost)) {
+            rows.push_back(tr.row);
+            cols.push_back((int32_t)(tok - voff));
+            boosts.push_back(tr.boost);
+        }
     }
-    if (active.empty()) return RAD_OK;
+    if (rows.empty()) return RAD_OK;
 
     const RadStream st = r.ctx.stream();
-    std::vector<float> vals(active.size(), 0.0f);
-    for (size_t j = 0; j < active.size(); ++j) {
-        const ThinkExitRow& tr = think_exit_rows_[active[j]];
-        const int64_t elem = (int64_t) tr.row * width + ((int64_t) tr.tok - voff);
-        RAD_TRY(rad_memcpy_async(&vals[j], logits + elem * (int64_t) sizeof(float),
-                                 sizeof(float), st));
+    if (think_exit_bias_fn_) {
+        return think_exit_bias_fn_(logits, width, rows.data(), cols.data(), boosts.data(),
+                                   (int32_t)rows.size(), st);
+    }
+
+    /* Host fallback only when no GPU plugin exports r4d_cast_think_exit_bias (e.g. CPU/libref). */
+    std::vector<float> vals(rows.size(), 0.0f);
+    for (size_t j = 0; j < rows.size(); ++j) {
+        const int64_t elem = (int64_t)rows[j] * width + (int64_t)cols[j];
+        RAD_TRY(rad_memcpy_async(&vals[j], logits + elem, sizeof(float), st));
     }
     RAD_TRY(rad_stream_sync(st));
     bool wrote = false;
-    for (size_t j = 0; j < active.size(); ++j) {
-        const ThinkExitRow& tr = think_exit_rows_[active[j]];
+    for (size_t j = 0; j < rows.size(); ++j) {
         if (!std::isfinite(vals[j])) continue;
-        vals[j] += tr.boost;
-        const int64_t elem = (int64_t) tr.row * width + ((int64_t) tr.tok - voff);
-        RAD_TRY(rad_memcpy_async(logits + elem * (int64_t) sizeof(float), &vals[j],
-                                 sizeof(float), st));
+        vals[j] += boosts[j];
+        const int64_t elem = (int64_t)rows[j] * width + (int64_t)cols[j];
+        RAD_TRY(rad_memcpy_async(logits + elem, &vals[j], sizeof(float), st));
         wrote = true;
     }
     if (wrote) RAD_TRY(rad_stream_sync(st));

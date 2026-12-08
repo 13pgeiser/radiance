@@ -144,14 +144,14 @@ static bool cvec_cast_token_active(const Request* r, int64_t pos, const CvecCast
     return st.has_router ? (pos >= prompt_len - 1) : (pos >= prompt_len);
 }
 
-static int32_t cvec_cast_phase(const Request* r, int64_t pos, const CvecCastState& st) {
+int32_t cvec_cast_phase(const Request* r, int64_t pos, const CvecCastState& st) {
     if (!cvec_cast_token_active(r, pos, st)) return 0;
     const int64_t prompt_len = (int64_t) r->prompt.size();
     if (pos == prompt_len - 1) return st.has_router ? 1 : 0;
-    if (!r->sp.reasoning.known()) return 4;
+    if (!r->sp.reasoning.known()) return r->has_tools ? 0 : 4;
     int64_t body = 0;
     const int64_t max_out = std::max<int64_t>(0, pos - prompt_len + 1);
-    if (cvec_think_state(r, &body, max_out) == ReasoningCount::Done) return 4;
+    if (cvec_think_state(r, &body, max_out) == ReasoningCount::Done) return r->has_tools ? 0 : 4;
     const int64_t committed_last = prompt_len + (int64_t) r->output.size() - 1;
     const int64_t extra = std::max<int64_t>(0, pos - committed_last);
     return ((body + extra) < st.think_after) ? 2 : 3;
@@ -187,8 +187,9 @@ void cvec_fill_init(const StepEntry& e, const CvecCastState& st, AdvCvecInit* ou
         rc.push(r->sp.reasoning, r->output[(size_t)j]);
         if (rc.st == ReasoningCount::Done) break;
     }
-    out->rc_st   = (int32_t)rc.st;
-    out->rc_body = (int32_t)rc.body;
+    out->rc_st       = (int32_t)rc.st;
+    out->rc_body     = (int32_t)rc.body;
+    out->skip_answer = r->has_tools ? 1 : 0;
 }
 
 static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
@@ -236,7 +237,7 @@ static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap
                                 ++rc.body;
                             }
                         }
-                        f = (rc.st == ReasoningCount::Done) ? 4
+                        f = (rc.st == ReasoningCount::Done) ? (e.req->has_tools ? 0 : 4)
                           : (rc.body < st.think_after ? 2 : 3);
                     }
                 } else {

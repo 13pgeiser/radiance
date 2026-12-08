@@ -15,6 +15,8 @@
 
 #include "cvec.h"
 #include "rad_core.h"
+#include "sched/advance_impl.h"
+#include "sched/derive.h"
 
 #include <atomic>
 #include <chrono>
@@ -1281,5 +1283,154 @@ TEST(cast_v3_single_stream_hc1_and_think_exit) {
     CHECK(rad::cast_think_exit_apply_logit(logits, 4, 10, 12, 5.0f));
     CHECK_NEAR(logits[2], 7.0f, 1e-6);
 }
+
+TEST(cast_think_exit_pid_and_hard_close_reserve) {
+    rad::CastThinkExitConfig cfg;
+    cfg.enabled               = true;
+    cfg.min_think_tokens      = 512;
+    cfg.pid_gate_index        = 0;
+    cfg.pid_threshold         = 0.20f;
+    cfg.pid_full              = 1.00f;
+    cfg.max_think_tokens      = 2048;
+    cfg.reserve_output_tokens = 256;
+    cfg.ramp_tokens           = 256;
+    cfg.bias_start            = 2.0f;
+    cfg.bias_max              = 15.0f;
+    cfg.sanitize();
+
+    /* Below min_think_tokens with ample remaining budget: never fires, even with high pid_u. */
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg, true, 100, 1.0f, 1.0f, 100, 4096), 0.0f, 1e-6);
+
+    /* Past min_think_tokens: live pid_u triggers proportional ramp between bias_start and bias_max. */
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg, true, 600, 0.10f, 1.0f, 600, 4096), 0.0f, 1e-6);
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg, true, 600, 0.20f, 1.0f, 600, 4096), 2.0f, 1e-5);
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg, true, 600, 0.60f, 1.0f, 600, 4096), 8.5f, 1e-5);
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg, true, 600, 1.00f, 1.0f, 600, 4096), 15.0f, 1e-5);
+
+    /* Soft ramp approaches reserve_output_tokens before hard close. */
+    /* req_max_tokens=4096, reserve=256, ramp=256 => rstart=3584, hard-close at 3840. */
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg, true, 1000, 0.0f, 1.0f, 3583, 4096), 0.0f, 1e-6);
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg, true, 1000, 0.0f, 1.0f, 3584, 4096), 2.0f, 1e-5);
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg, true, 1000, 0.0f, 1.0f, 3712, 4096), 8.5f, 1e-5);
+
+    /* Hard-close fallback at remaining == reserve_output_tokens (gen >= 3840). */
+    const float hc = rad::cast_think_exit_boost(cfg, true, 1000, 0.0f, 1.0f, 3840, 4096);
+    CHECK(hc >= rad::kCastThinkExitHardCloseBias);
+
+    /* Hard-close also protects small max_tokens (< min_think_tokens) from empty-answer exhaustion. */
+    const float hc_small = rad::cast_think_exit_boost(cfg, true, 300, 0.0f, 1.0f, 768, 1024);
+    CHECK(hc_small >= rad::kCastThinkExitHardCloseBias);
+
+    /* Clamped eff_reserve = min(reserve_output_tokens, max(1, req_max_tokens / 2)) removes
+     * discontinuity around req_max_tokens <= reserve_output_tokens (e.g. reserve=1024). */
+    rad::CastThinkExitConfig cfg_big_res = cfg;
+    cfg_big_res.reserve_output_tokens = 1024;
+    cfg_big_res.min_think_tokens      = 0;
+    CHECK(rad::cast_think_exit_boost(cfg_big_res, true, 255, 0.0f, 1.0f, 255, 512) < rad::kCastThinkExitHardCloseBias);
+    CHECK(rad::cast_think_exit_boost(cfg_big_res, true, 256, 0.0f, 1.0f, 256, 512) >= rad::kCastThinkExitHardCloseBias);
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg_big_res, true, 255, 0.0f, 1.0f, 255, 1024), 0.0f, 1e-6);
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg_big_res, true, 256, 0.0f, 1.0f, 256, 1024), 2.0f, 1e-5);
+    CHECK(rad::cast_think_exit_boost(cfg_big_res, true, 511, 0.0f, 1.0f, 511, 1024) < rad::kCastThinkExitHardCloseBias);
+    CHECK(rad::cast_think_exit_boost(cfg_big_res, true, 512, 0.0f, 1.0f, 512, 1024) >= rad::kCastThinkExitHardCloseBias);
+    CHECK(rad::cast_think_exit_boost(cfg_big_res, true, 512, 0.0f, 1.0f, 512, 1025) < rad::kCastThinkExitHardCloseBias);
+    CHECK(rad::cast_think_exit_boost(cfg_big_res, true, 513, 0.0f, 1.0f, 513, 1025) >= rad::kCastThinkExitHardCloseBias);
+
+    /* Never fires once out of think. */
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg, false, 1000, 1.0f, 1.0f, 3900, 4096), 0.0f, 1e-6);
+}
+
+TEST(per_request_reasoning_effort_and_tools_answer_bypass) {
+    /* 1. Per-request reasoning_effort selects matching think_exit_by_effort entry,
+     * including xhigh/max -> high and minimal -> low aliases, falling back when unset. */
+    rad::ControlVector cv;
+    cv.n_layers = 4;
+    cv.n_embd   = 16;
+    cv.cast_think_exit.enabled          = true;
+    cv.cast_think_exit.min_think_tokens = 2048;
+    cv.cast_think_exit.max_think_tokens = 4096;
+
+    rad::CastThinkExitConfig low_cfg = cv.cast_think_exit;
+    low_cfg.min_think_tokens = 256;
+    low_cfg.max_think_tokens = 512;
+    cv.cast_think_exit_by_effort["low"] = low_cfg;
+
+    rad::CastThinkExitConfig high_cfg = cv.cast_think_exit;
+    high_cfg.min_think_tokens = 4096;
+    high_cfg.max_think_tokens = 8192;
+    cv.cast_think_exit_by_effort["high"] = high_cfg;
+
+    rad::Request req;
+    const std::string server_effort = "high";
+    const std::string& eff_fallback = !req.reasoning_effort.empty() ? req.reasoning_effort : server_effort;
+    CHECK_EQ(cv.think_exit_for_effort(eff_fallback).max_think_tokens, 8192);
+    req.reasoning_effort = "LOW";
+    const std::string& eff_req = !req.reasoning_effort.empty() ? req.reasoning_effort : server_effort;
+    CHECK_EQ(cv.think_exit_for_effort(eff_req).max_think_tokens, 512);
+    CHECK_EQ(cv.think_exit_for_effort(eff_req).min_think_tokens, 256);
+    CHECK_EQ(cv.think_exit_for_effort("xhigh").max_think_tokens, 8192);
+    CHECK_EQ(cv.think_exit_for_effort("max").max_think_tokens, 8192);
+    CHECK_EQ(cv.think_exit_for_effort("minimal").max_think_tokens, 512);
+
+    /* 2. tools-present Answer-phase bypass: phase 1 (router) and phase 2/3 (<think>) stay active,
+     * while phase 4 (Answer) returns 0 on both host-derived and card-advance paths. */
+    rad::CvecCastState st;
+    rad::cvec_set_cast_mode(&st, true, 2, true, false);
+
+    rad::Request r;
+    r.sp.use_control_vector = true;
+    r.sp.reasoning.open     = 100;
+    r.sp.reasoning.close    = 101;
+    r.sp.reasoning.starts_open = false;
+    r.prompt = { 1, 2, 3, 4 };
+    r.output = { 100, 10, 11, 12, 101, 20, 21 };
+
+    r.has_tools = false;
+    CHECK_EQ(rad::cvec_cast_phase(&r, 3, st), 1);
+    CHECK_EQ(rad::cvec_cast_phase(&r, 5, st), 2);
+    CHECK_EQ(rad::cvec_cast_phase(&r, 6, st), 3);
+    CHECK_EQ(rad::cvec_cast_phase(&r, 8, st), 4);
+    CHECK_EQ(rad::cvec_cast_phase(&r, 9, st), 4);
+
+    r.has_tools = true;
+    CHECK_EQ(rad::cvec_cast_phase(&r, 3, st), 1);
+    CHECK_EQ(rad::cvec_cast_phase(&r, 5, st), 2);
+    CHECK_EQ(rad::cvec_cast_phase(&r, 6, st), 3);
+    CHECK_EQ(rad::cvec_cast_phase(&r, 8, st), 0);
+    CHECK_EQ(rad::cvec_cast_phase(&r, 9, st), 0);
+
+    rad::Request r_nothink = r;
+    r_nothink.sp.reasoning.open  = -1;
+    r_nothink.sp.reasoning.close = -1;
+    CHECK_EQ(rad::cvec_cast_phase(&r_nothink, 3, st), 1);
+    CHECK_EQ(rad::cvec_cast_phase(&r_nothink, 4, st), 0);
+    r_nothink.has_tools = false;
+    CHECK_EQ(rad::cvec_cast_phase(&r_nothink, 4, st), 4);
+
+    rad::StepEntry e{};
+    e.req = &r;
+    e.card = 7;
+    e.ctx_len = 4;
+    e.n_tokens = 1;
+    rad::AdvCvecInit init{};
+    rad::cvec_fill_init(e, st, &init);
+    CHECK_EQ(init.skip_answer, 1);
+
+    rad::StepSlot S{};
+    S.cvec_active      = init.active;
+    S.cvec_slot        = init.slot;
+    S.cvec_prompt_len  = init.prompt_len;
+    S.cvec_think_after = init.think_after;
+    S.cvec_open        = init.open;
+    S.cvec_close       = init.close;
+    S.cvec_known       = init.known;
+    S.cvec_skip_answer = init.skip_answer;
+
+    CHECK_EQ(rad::adv_cvec_flag(S, 5, 1 /* Think */, 1) & 0xF, 2);
+    CHECK_EQ(rad::adv_cvec_flag(S, 6, 1 /* Think */, 2) & 0xF, 3);
+    CHECK_EQ(rad::adv_cvec_flag(S, 8, 2 /* Done */,  3), 0);
+    S.cvec_skip_answer = 0;
+    CHECK_EQ(rad::adv_cvec_flag(S, 8, 2 /* Done */,  3) & 0xF, 4);
+}
+
 
 RAD_TEST_MAIN()

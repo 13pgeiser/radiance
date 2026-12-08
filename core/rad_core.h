@@ -833,6 +833,12 @@ struct Request {
     int32_t              cvec_offset2 = 0;
     bool                 cvec_add2 = false;
     std::shared_ptr<void> cvec_hold2;
+    /* Per-request reasoning_effort (e.g. "low", "medium", "high") for think_exit_by_effort;
+     * empty falls back to server-global Config::reasoning_effort. */
+    std::string          reasoning_effort;
+    /* True when the request supplied non-empty `tools`; used by CAST to bypass Answer-phase
+     * (phase 4) expert steering while keeping <think>-phase (phase 2/3) steering active. */
+    bool                 has_tools = false;
     std::vector<int32_t> prompt;
     std::vector<int32_t> output;
     SamplingParams       sp;
