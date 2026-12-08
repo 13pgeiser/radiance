@@ -965,6 +965,11 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                   [](const gen::Image& a, const gen::Image& b) { return a.index < b.index; });
         json out;
         out["created"] = created;
+        /* The model that made them, spelled as chat's `model` is: the name the request reached
+         * this server by (a pool's member, §8.5), else the server's own. */
+        const auto named = body.find("model");
+        out["model"] = named != body.end() && named->is_string() && *named != ""
+                           ? named->get<std::string>() : opt_.model_id;
         json data = json::array();
         for (gen::Image& im : done) {
             std::string b64, why;

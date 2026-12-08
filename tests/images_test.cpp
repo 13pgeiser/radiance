@@ -127,6 +127,7 @@ TEST(the_generator_gets_rounded_sizes_quality_steps_and_a_readable_seed) {
     CHECK_EQ(s.last().steps, 10);
     CHECK_EQ(s.last().seed, (uint64_t)5);
     CHECK_EQ(a.value("size", ""), std::string("288x192"));
+    CHECK_EQ(a.value("model", ""), std::string("test-model"));   /* the model that made them */
     REQUIRE(a["data"].size() == 2);
     CHECK_EQ(a["data"][1]["seed"].get<uint64_t>(), (uint64_t)6);
     std::vector<uint8_t> file;
