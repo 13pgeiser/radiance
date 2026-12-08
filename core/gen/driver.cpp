@@ -96,6 +96,13 @@ int64_t carve_image(const Sizes& z, int64_t pixel_ch, int64_t (*bytes)[2], int n
 
 }  /* namespace */
 
+int64_t refs_within(const RadGeneratorDecl& d, int64_t max_ctx) {
+    if (d.layout == RAD_GEN_LAYOUT_JOINT_STEP) return d.max_refs;
+    const bool guided = d.cfg_original ? d.default_cfg > 0 : d.default_cfg > 1;
+    const int64_t rows = 2 * max_ctx / (guided ? 2 : 1) - 1024;
+    return std::clamp<int64_t>(rows / ref_tokens_max(d), 0, d.max_refs);
+}
+
 int64_t Driver::device_bytes(const Program& prog) {
     if (!prog.is_generator()) return 0;
     const bool joint = prog.generator.layout == RAD_GEN_LAYOUT_JOINT_STEP;

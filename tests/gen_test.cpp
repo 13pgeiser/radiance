@@ -460,6 +460,25 @@ TEST(the_generator_refuses_a_request_that_can_never_run_by_field) {
     CHECK_EQ(f.drv.queued(), (int64_t)1);
 }
 
+/* The reference pictures a request brings are what its context holds, as Qwen-Image 2.1 sizes them
+ * (1024 x 1024 at most, 4569 rows each with slack): unguided, one branch takes both --max-model-len
+ * sequences of the cache, so 8192 holds 3 and 20480 holds 8 of the 10 declared; guided, each of
+ * two branches holds one. The joint layout keeps no cache and its declared count stands. */
+TEST(an_image_models_reference_count_is_what_its_context_holds) {
+    RadGeneratorDecl d = decl_base();
+    d.max_refs = 10;
+    d.ref_area = 1024 * 1024;
+    d.default_cfg = 1.0;
+    CHECK_EQ(gen::refs_within(d, 8192), (int64_t)3);
+    CHECK_EQ(gen::refs_within(d, 20480), (int64_t)8);
+    CHECK_EQ(gen::refs_within(d, 65536), (int64_t)10);
+    d.default_cfg = 4.0;
+    CHECK_EQ(gen::refs_within(d, 8192), (int64_t)1);
+    CHECK_EQ(gen::refs_within(d, 20480), (int64_t)4);
+    d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+    CHECK_EQ(gen::refs_within(d, 8192), (int64_t)10);
+}
+
 /* A request's passes in order: its conditioning, then denoise steps over both images at once, a
  * preview of each image at the step its partial image falls on (decoded before the next step
  * overwrites the preview latent), then each final image, which ends the ticket and frees the

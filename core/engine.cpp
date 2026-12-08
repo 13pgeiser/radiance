@@ -6522,7 +6522,7 @@ int Engine::run_server() {
         // unless vit_ref_area selects dual-resolution independent reference sizing (Qwen-Image-Edit).
         in.refs_fit_output = gd.layout == RAD_GEN_LAYOUT_JOINT_STEP && !in.refs_encoder_only &&
                              gd.vit_ref_area <= 0;
-        in.max_refs = mm_proc || in.refs_encoder_only ? gd.max_refs : 0;
+        in.max_refs = mm_proc || in.refs_encoder_only ? gen::refs_within(gd, o.max_ctx) : 0;
         in.ref_shrink_only = gd.ref_shrink_only != 0;
         in.ref_area = gd.ref_area;
         in.vit_ref_area = gd.vit_ref_area;
