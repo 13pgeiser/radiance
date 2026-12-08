@@ -52,6 +52,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -94,10 +95,13 @@ public:
      * `required` models must be open for /health to answer 200 (pinned and preloaded ones).
      * Non-empty `members` instead makes the name a virtual id (docs/MULTIMODEL.md §8.5): it
      * configures no engine and is never open, loaded or leased itself. Requests naming it route
-     * to whichever member is open, in the order listed -- or, with `balance`, to the open member
-     * with the fewest responses in flight, the earlier listed on a tie; while none is, they join
-     * a member already loading, or ask the first member that failure is not holding to load, and
-     * wait, exactly as if that member had been named. Its card in /v1/models reports the member it
+     * among the members that would accept them (fit), then to whichever is open, in the order
+     * listed -- or, with `balance`, to the open member with the fewest responses in flight, the
+     * earlier listed on a tie; while none is, they join a member already loading, or ask the
+     * first member with room (set_room), else the first that failure is not holding, to load,
+     * and wait, exactly as if that member had been named; a request with a negative `priority`
+     * never asks by room nor spills (set_spill). Its card in /v1/models lists the pool and
+     * reports the member it
      * currently routes to. Members are looked up when a request routes, so they may be added
      * after the virtual name; the list may also clear again (a reload that turned the name back
      * into a model passes empty members), in the same lock hold as the registration.
@@ -112,6 +116,25 @@ public:
     bool is_virtual(const std::string& name) const;
     /* The members a virtual name routes among, in order; empty for a name that is not virtual. */
     std::vector<std::string> virtual_members(const std::string& name) const;
+    /* The fleet's verdict that a model not open could come onto its cards now without
+     * displacing a busy model: what a virtual id's routing prefers among its members. */
+    void set_room(const std::string& name, bool room);
+    /* A virtual name's `pool-spill`: an open member holding `spill` requests or more sends new
+     * ones to another member that is open below it, loading, or has room. 0 never spills. */
+    void set_spill(const std::string& name, int64_t spill);
+    /* What a request asks of a virtual id's members (read_ask), for the routing's fit and
+     * priority rules. Zero or false is not asked. */
+    struct Ask {
+        int64_t width = 0, height = 0;   /* the output picture or frame */
+        int64_t refs = 0;                /* pictures sent with it */
+        double  seconds = 0;             /* a video's length */
+        bool    loras = false;
+        bool    low = false;             /* `priority` below 0 */
+    };
+    static Ask read_ask(const HttpRequest& q);
+    /* Whether a model would accept `a`, by the limits its card (`caps`, capabilities()) states;
+     * a limit not stated, or a card not known yet, accepts. */
+    static bool fits(const std::string& caps, const Ask& a);
     /* Forgets a model (hot reload removed it): requests for it are 404 from now on. Waits for its
      * leases like detach(). */
     void remove(const std::string& name);
@@ -245,6 +268,8 @@ private:
          * server, state or lease of its own -- routing reads the members. */
         std::vector<std::string> members;
         bool                     balance = false;   /* virtual: open members share by load */
+        int64_t                  spill = 0;         /* virtual: set_spill */
+        bool                     room = false;      /* set_room */
         std::string              why;               /* State::Failed: the reason */
         std::string              caps;              /* what it does, from when it last opened */
         uint64_t                 retry_ns = 0;      /* State::Failed: when a request may ask again */
@@ -276,10 +301,10 @@ private:
 
     /* The entry `model` resolves to (a name, an alias, or `base` of base:adapter), under mu_. */
     Entry* resolve(const std::string& model);
-    /* The member a virtual entry currently routes to (caller holds mu_): the first of its
-     * members that is Open, else one already Loading (to join its load), else the preferred
-     * member. Null when the pool names nothing the Front can serve. `e` itself when ordinary. */
-    Entry* routed_locked(Entry* e) const;
+    /* The member a virtual entry currently routes to (caller holds mu_), by add's rules for
+     * `ask` (none: a request that asks nothing). Null when the pool names nothing the Front can
+     * serve. `e` itself when ordinary. */
+    Entry* routed_locked(Entry* e, const Ask* ask = nullptr) const;
     /* Makes a leased request name the server it reached: `base:adapter` becomes the adapter's
      * own name and a virtual id (§8.5) becomes the member's name (its adapter tail kept).
      * `via_virtual` is the lease's verdict, taken under the lock, that the name the request
@@ -300,12 +325,13 @@ private:
     Got lease(const std::string& model, const std::string& path, int64_t wait_ms,
               uint64_t* until_ns, Entry** out, std::shared_ptr<void>* held, HttpResponse* refusal,
               bool operator_ok, bool* via_virtual = nullptr,
-              const std::function<bool()>& peer_gone = {});
+              const std::function<bool()>& peer_gone = {}, const Ask* ask = nullptr);
     /* `adapter` is the tail of the requested name after the colon, empty when the request named
      * the model itself: the lease then marks no adapter. */
     std::shared_ptr<void> lease_entry(Entry* e, const std::string& adapter = "");
     std::shared_ptr<void> lease_quiet(Entry* e);
-    HttpResponse forward_waiting(HttpRequest q, const std::string& model);
+    HttpResponse forward_waiting(HttpRequest q, const std::string& model,
+                                 const std::optional<Ask>& ask);
     void         forward_socket(const HttpRequest& q, WsConn& c);
     HttpResponse models(const HttpRequest& q);
     HttpResponse health(const HttpRequest& q);

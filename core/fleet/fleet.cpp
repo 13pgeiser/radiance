@@ -499,6 +499,11 @@ private:
     void   promote_tick();
     /* An idle model makes way for a busy tiered model's experts (§6.7). */
     void   xflex_tick();
+    /* Tells the Front which pool members have room (§8.5): room_beside_busy for each. */
+    void   pool_tick();
+    /* Whether `m`, not serving, could come onto its cards now without a busy model leaving: the
+     * plan its load would make with every busy model kept, and no busy exclusive partner. */
+    bool   room_beside_busy(Model& m);
     void   yield_op(Model& m);
     int    grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why);
     bool   flex_grow(const std::vector<int>& cards, int64_t bytes);
@@ -678,6 +683,7 @@ private:
     std::string             warming_;     /* the one loading now, under mu_ */
     std::atomic<uint64_t>   fill_wait_ns_{ 0 };   /* no host fill before this (rad_mono_ns) */
     uint64_t                xflex_ns_ = 0;        /* xflex_tick's last pass */
+    uint64_t                pool_ns_ = 0;         /* pool_tick's last pass */
     int64_t                 warm_unloads_ = -1;   /* unloads when the warm-up began */
     int64_t           host_budget_ = 0;    /* memory.host-mib, or 75% of the host: all pinned memory */
     std::atomic<int64_t> host_reserve_{0}; /* host memory loads in flight will pin */
@@ -2879,6 +2885,54 @@ void Fleet::xflex_tick() {
     }
 }
 
+void Fleet::pool_tick() {
+    const uint64_t now = rad_mono_ns();
+    if (fc_.virtuals.empty() || now - pool_ns_ < 500ull * 1000 * 1000) return;
+    pool_ns_ = now;
+    for (const VirtualEntry& v : fc_.virtuals)
+        for (const std::string& n : v.members)
+            if (Model* m = find(n)) front_.set_room(n, room_beside_busy(*m));
+}
+
+bool Fleet::room_beside_busy(Model& m) {
+    int64_t claim = 0;
+    std::vector<int> last;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if ((m.engine && !m.parked) || m.op.load() != kIdle) return false;
+        claim = m.claim;
+        last = m.last_cards;
+    }
+    const int tp = std::max(m.entry.cfg.tp, 1);
+    std::vector<Resident> res = residents(&m);
+    for (Resident& r : res) r.keep = r.keep || r.busy;
+    keep_partners(m, &res);
+    /* An exclusive partner leaves whatever happens: there is no room while one is busy, or at
+     * work of its own (absent from the residents). */
+    const std::vector<size_t> forced = exclusive_victims(m);
+    for (size_t id : forced) {
+        bool idle = false;
+        for (const Resident& r : res) {
+            const std::vector<size_t> ids = unit_ids(r);
+            if (std::find(ids.begin(), ids.end(), id) != ids.end()) idle = !r.busy;
+        }
+        if (!idle) return false;
+    }
+    const int64_t guess = first_guess(claim, m.entry.cfg);
+    const std::vector<CardRoom> all = rooms();
+    for (const std::vector<int>& grp : group_by_arch(cards_of(m))) {
+        std::vector<CardRoom> open;
+        for (const CardRoom& c : all)
+            if (std::find(grp.begin(), grp.end(), c.card) != grp.end()) open.push_back(c);
+        RoomPlan plan;
+        std::string why;
+        if ((int)open.size() >= tp && plan_room(open, res, tp, guess, m.entry.priority, forced,
+                                                last, nullptr, &plan, &why))
+            return true;
+    }
+    return false;
+}
+
 void Fleet::yield_op(Model& m) {
     std::map<int, int64_t> want;
     std::string who;
@@ -3057,8 +3111,10 @@ std::string Fleet::reload() {
                       e.cfg.control_vector_slots > 0, e.cfg.max_ctx);
     }
     /* Virtual ids follow the file: (re)register the ones it names, drop the ones it does not. */
-    for (const VirtualEntry& v : nf.virtuals)
+    for (const VirtualEntry& v : nf.virtuals) {
         front_.add(v.name, v.aliases, nf.load_timeout_ms, false, v.members, false, 0, v.balance);
+        front_.set_spill(v.name, v.spill);
+    }
     for (const VirtualEntry& v : fc_.virtuals)
         if (!std::any_of(nf.virtuals.begin(), nf.virtuals.end(),
                          [&](const VirtualEntry& w) { return w.name == v.name; }) &&
@@ -3620,6 +3676,7 @@ void Fleet::loop() {
         fill_tick();
         promote_tick();
         xflex_tick();
+        pool_tick();
     }
 }
 
@@ -3761,8 +3818,10 @@ int Fleet::run() {
     }
     /* Virtual ids (docs/MULTIMODEL.md §8.5) join after the models: their members must be entries
      * too, and a virtual name of its own loads nothing until a request routes through it. */
-    for (const VirtualEntry& v : fc_.virtuals)
+    for (const VirtualEntry& v : fc_.virtuals) {
         front_.add(v.name, v.aliases, fc_.load_timeout_ms, false, v.members, false, 0, v.balance);
+        front_.set_spill(v.name, v.spill);
+    }
     front_.set_demand([this](const std::string& n) { demand(n); });
     /* The guarded routes wake models only for callers their own handlers would admit: the same
      * operator_ok predicate add_routes' guard reads, keyed deployments always. */

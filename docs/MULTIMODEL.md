@@ -67,6 +67,10 @@ models:
     pool: [qwen-27b, minicpm]  # prefers warm member, else in order
     aliases: [assist]
 
+  klein:                       # one model in two placements, chosen per request
+    pool: [klein-fast, klein-1card]
+    pool-spill: 2              # a member holding 2 requests sends new ones on (default 0: never)
+
 groups:
   pair:
     together: [qwen-27b, minicpm]     # load and park together
@@ -88,6 +92,17 @@ groups:
 - **Swap Hold (`scheduler.swap-hold`):** Prevents thrashing under mixed traffic by holding a model resident for at least `swap-hold` after serving a request before evicting it for another model.
 - **Live Concurrency Caps (`max-in-flight`):** Set globally under `scheduler.max-in-flight` (`1..4096`; omit for unlimited), or updated live at runtime via `POST /admin/max-in-flight` (global; `0` clears the cap) and `POST /admin/models/:name/max-in-flight` (per-model).
 - **Two Models on One Card:** Possible whenever the sum of fixed footprints fits in VRAM (`gpu-headroom-mib` respected) and `flex: true` is enabled so KV pools share the remaining card memory.
+
+### Pool Routing
+
+A request naming a virtual id reaches a member by these rules, in order:
+
+1. **Fit:** only members whose card would accept the request are considered: the output size against `image_max_output_pixels`, pictures against `image_edit` and `image_max_ref_images`, adapters against `loras`, and a video's `seconds` against `video_max_frames`. A limit the card does not state, or a member never loaded, accepts. When no member fits, all are considered and the chosen one refuses the request as it would by its own name.
+2. **Priority:** a request with a negative `priority` rides the first resident member, else one loading, else the first member, and never spills.
+3. **Placement:** a resident member answers, the first listed winning among several. When none is resident or loading, the first member that fits beside busy work loads rather than simply the first: its load's own plan, with every busy model, pin, swap-hold, higher priority and busy `exclusive` partner kept in place (idle models may still give way). When none fits that way, the first member loads.
+4. **Spill (`pool-spill: N`, default 0: off):** when the resident member holds N or more requests, in flight or queued, new ones go to another member that is resident below N, loading, or fits beside busy work as in rule 3. Requests already on a member stay there, and new ones return to the first member once it is below N.
+
+Once a waiting request's member is chosen it moves only to a member that opens or starts loading first. Naming a member directly still forces it. The virtual id's card in `GET /v1/models` lists the members as `pool` and names the member a request would reach now as `routes_to`; a response names the member that served it in `model`. A pool of one model's `tp: 2` and `tp: 1` entries (`klein` above) serves it across both cards when they are free and on one card when the other is busy.
 
 ---
 
