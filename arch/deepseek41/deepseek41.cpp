@@ -556,6 +556,21 @@ static const char* ckpt_name(const char* declared) {
     return declared;
 }
 
+/* Set while a tailed source (ratio > 1) declares the compressor's per-row ops
+ * (pool, norm, angles, the index key's and the latent's norm/rope/round trip and stores): their
+ * declared row range is pinned at m.work, so each keeps the kernel that m.work selects while step()
+ * issues them over ceil(T / ratio) + sequences rows, the most work items qsa_work can fill. A row's
+ * bytes then don't depend on how many rows run. The index key GEMM is declared unpinned: its split
+ * rule follows its rows, so it stays at m.work. */
+static thread_local bool t_pin_rows = false;
+static int64_t m_lo(int64_t rows) { return t_pin_rows ? rows : 1; }
+struct PinRows {
+    explicit PinRows(bool on) { t_pin_rows = on; }
+    ~PinRows() { t_pin_rows = false; }
+    PinRows(const PinRows&) = delete;
+    PinRows& operator=(const PinRows&) = delete;
+};
+
 static rad_op op(RadBuilder* b, const char* name, std::vector<RadParam> ps,
                  std::vector<rad_weight> ws, std::initializer_list<rad_buf> rd,
                  std::initializer_list<rad_buf> wr) {
@@ -736,14 +751,14 @@ static void lin_issue(RadCtx* x, Model& m, rad_op h, int64_t rows, RadOperand a,
 static rad_op rmsnorm(RadBuilder* b, const Model& m, int64_t rows, rad_weight w, int64_t n,
                       rad_buf x, rad_buf y) {
     return op(b, "rmsnorm",
-              { RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_F64("eps", m.c.eps),
+              { RAD_RANGE("M", m_lo(rows), rows), RAD_INT("n", n), RAD_F64("eps", m.c.eps),
                 RAD_STR("dtype", "bf16") },
               { w }, { x }, { y });
 }
 static rad_op rope_rows(RadBuilder* b, const Model& m, int64_t rows, int64_t heads, int64_t hd,
                         int inverse, rad_buf x, rad_buf cs) {
     return op(b, "ds41_rope_rows",
-              { RAD_RANGE("M", 1, rows), RAD_INT("n_head", heads), RAD_INT("head_dim", hd),
+              { RAD_RANGE("M", m_lo(rows), rows), RAD_INT("n_head", heads), RAD_INT("head_dim", hd),
                 RAD_INT("rot", m.c.rope), RAD_INT("off", hd - m.c.rope), RAD_STR("mode", "gptj"),
                 RAD_INT("inverse", inverse), RAD_STR("dtype", "bf16") },
               {}, { x, cs }, { x });
@@ -751,13 +766,13 @@ static rad_op rope_rows(RadBuilder* b, const Model& m, int64_t rows, int64_t hea
 static rad_op roundtrip(RadBuilder* b, int64_t rows, int64_t n, int64_t block, const char* fmt,
                         const char* scale, rad_buf x) {
     return op(b, "quant_roundtrip",
-              { RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_INT("block", block),
+              { RAD_RANGE("M", m_lo(rows), rows), RAD_INT("n", n), RAD_INT("block", block),
                 RAD_STR("format", fmt), RAD_STR("scale", scale), RAD_STR("dtype", "bf16") },
               {}, { x }, { x });
 }
 static rad_op entry_store(RadBuilder* b, int64_t rows, int64_t n, int64_t bs, rad_buf x,
                           rad_buf page, const char* format) {
-    std::vector<RadParam> ps = { RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_INT("block_size", bs),
+    std::vector<RadParam> ps = { RAD_RANGE("M", m_lo(rows), rows), RAD_INT("n", n), RAD_INT("block_size", bs),
                                  RAD_STR("dtype", "bf16") };
     if (format) ps.push_back(RAD_STR("format", format));
     return op(b, "entry_store", ps, {}, { x, page }, {});
@@ -783,7 +798,7 @@ static rad_op norm_rope_rt(RadBuilder* b, const Model& m, int64_t rows, rad_weig
                            int64_t block, const char* fmt, const char* scale, rad_buf x, rad_buf y,
                            rad_buf cs) {
     return fused(b, "rmsnorm_rope_roundtrip",
-                 { RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_F64("eps", m.c.eps),
+                 { RAD_RANGE("M", m_lo(rows), rows), RAD_INT("n", n), RAD_F64("eps", m.c.eps),
                    RAD_INT("n_head", 1), RAD_INT("head_dim", n), RAD_INT("rot", m.c.rope),
                    RAD_INT("off", n - m.c.rope), RAD_STR("mode", "gptj"), RAD_INT("inverse", 0),
                    RAD_INT("block", block), RAD_STR("format", fmt), RAD_STR("scale", scale),
@@ -795,7 +810,7 @@ static rad_op rope_rt(RadBuilder* b, const Model& m, int64_t rows, int64_t heads
                       int inverse, int64_t block, const char* fmt, const char* scale, rad_buf x,
                       rad_buf cs) {
     return fused(b, "rope_rows_roundtrip",
-                 { RAD_RANGE("M", 1, rows), RAD_INT("n_head", heads), RAD_INT("head_dim", hd),
+                 { RAD_RANGE("M", m_lo(rows), rows), RAD_INT("n_head", heads), RAD_INT("head_dim", hd),
                    RAD_INT("rot", m.c.rope), RAD_INT("off", hd - m.c.rope), RAD_STR("mode", "gptj"),
                    RAD_INT("inverse", inverse), RAD_INT("block", block), RAD_STR("format", fmt),
                    RAD_STR("scale", scale), RAD_STR("dtype", "bf16") },
@@ -1335,6 +1350,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         const int64_t r = L.r;
         if (L.src) {
             const int64_t rows = r > 1 ? W : T;
+            PinRows pin(r > 1);
             if (r > 1) {
                 if (!m.tail.count(r) && !(m.tail[r] = tail_group(b, m, r))) return RAD_E_INVAL;
                 /* Per-sequence state is kept on every rank (only paged groups zero): this rank's
@@ -1393,6 +1409,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         const int64_t r = L.r;
         if (L.src) {
             const int64_t rows = r > 1 ? W : T;
+            PinRows pin(r > 1);
             L.comp_norm = w("blk.%d.attn_compressor_norm.weight", RAD_F32, { hd });
             if (r > 1) {
                 const char* cn = nm.f("blk.%d.attn_compressor_kvg.weight", l);
@@ -1412,7 +1429,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                                 RAD_INT("work", W), RAD_STR("dtype", "f32") },
                               {}, { m.kvs }, { m.stage, m.page, m.bpos, m.nc });
                 L.c_pool = op(b, "softmax_pool",
-                              { RAD_RANGE("M", 1, W), RAD_INT("n", hd), RAD_INT("ratio", r),
+                              { RAD_RANGE("M", m_lo(W), W), RAD_INT("n", hd), RAD_INT("ratio", r),
                                 RAD_STR("dtype", "bf16") },
                               {}, { m.stage, m.page }, { m.pooled });
                 L.c_norm = rmsnorm(b, m, W, L.comp_norm, hd, m.pooled, m.lat);
@@ -1423,7 +1440,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             }
             /* The compressed rows' angles, at each entry's first-token position. */
             L.c_tab = op(b, "rope_table",
-                         { RAD_RANGE("M", 1, rows), RAD_INT("rot", c.rope), RAD_F64("theta", c.comp_theta),
+                         { RAD_RANGE("M", m_lo(rows), rows), RAD_INT("rot", c.rope), RAD_F64("theta", c.comp_theta),
                            RAD_F64("scale", 1.0), RAD_STR("dtype", "f32"),
                            RAD_F64("yarn_factor", c.yarn_factor > 1.0 ? c.yarn_factor : 0.0),
                            RAD_F64("yarn_low", c.yarn_low), RAD_F64("yarn_high", c.yarn_high),
@@ -1432,7 +1449,9 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
             /* Index keys from the unrotated latent, then the latent itself rotated and quantised. */
             L.ik_w = lw(b, m, nm.f("blk.%d.indexer.attn_k.weight", l), c.idim, hd, grp);
             L.ik_norm = w("blk.%d.indexer.k_norm.weight", RAD_F32, { c.idim });
+            t_pin_rows = false;
             L.k_gemm = linear(b, m, rows, L.ik_w, c.idim, hd, m.lat, m.ik);
+            t_pin_rows = r > 1;
             L.k_f = norm_rope_rt(b, m, rows, L.ik_norm, c.idim, 32, "fp4_e2m1", "ue8m0", m.ik, m.ikn,
                                  m.cs_b);
             if (!L.k_f) {
@@ -2683,7 +2702,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                         return;
                     }
                     tpitch = tb->state_index_pitch > 0 ? tb->state_index_pitch : 1;
-                    rows = m.work;
+                    rows = std::min<int64_t>(m.work, (T + r - 1) / r + S);   /* the most work items */
                     page = brows(m.page, rows);
                     bpos = brows(m.bpos, rows);
                 }
@@ -2743,7 +2762,10 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 if (L.src) RAD_ISSUE_N(x, L.c_tab, rows, bpos, brows(m.cs_b, g.max_ctx));
             };
             const auto k_gemm = [&] {
-                if (L.src) lin_issue(x, m, L.k_gemm, rows, brows(m.lat, rows), L.ik_w, brows(m.ik, rows));
+                /* At m.work: the GEMM's split rule follows its rows. Rows past the work-item bound hold no
+                 * work item, and nothing bounded reads their keys. */
+                const int64_t kr = ctail ? m.work : rows;
+                if (L.src) lin_issue(x, m, L.k_gemm, kr, brows(m.lat, kr), L.ik_w, brows(m.ik, kr));
             };
             /* The index key's norm, rope and round trip (k_f where declared); the latent's rope and
              * round trip (l_f where declared); the index query's (i_f where declared). Each part
