@@ -360,7 +360,7 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
             "negative_prompt", "decoder", "loras", "lora", "guide_frame",
             "guidance_scale", "stg_scale", "modality_scale", "guidance_rescale",
             "audio_guidance_scale", "audio_stg_scale", "audio_modality_scale",
-            "audio_guidance_rescale" }, "/v1/videos", &verr))
+            "audio_guidance_rescale", "priority" }, "/v1/videos", &verr))
         return error_response(verr, req.peer);
     auto bad = [&](const char* k, const std::string& why) { return error_response(err_bad(k, why), req.peer); };
     auto has = [](const json& o, const char* k) { return has_nonnull(o, k); };
@@ -746,6 +746,12 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
         /* 53 bits, as the other generators choose one: JavaScript reads a number as a double. */
         std::random_device rd;
         r->seed = (((uint64_t)rd() << 32) ^ rd()) & (((uint64_t)1 << 53) - 1);
+    }
+    if (has(body, "priority")) {
+        double v = 0;
+        if (!number(body["priority"], &v) || v != std::floor(v) || v < INT32_MIN || v > INT32_MAX)
+            return bad("priority", "expected a 32-bit signed integer");
+        r->priority = (int32_t)v;
     }
     r->refs = std::move(refs);
     /* The keyframes after the references, the first before the last. */

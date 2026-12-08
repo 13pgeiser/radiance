@@ -1048,6 +1048,11 @@ decision per step, producing one `RadBatch` (§8). `sched-policy` selects admiss
 priority band (`latency` FIFO by default, or `throughput` least-remaining-prefill first, bounded by
 `sched-max-wait-ms`).
 
+A request's `priority` (a 32-bit integer, default 0) sets its band: higher is admitted first, and
+preemption takes the lowest first. Chat, completions, image and video requests take it; the image
+and video generators admit their waiting requests in priority then arrival order, never ahead of
+one already admitted, and do not preempt.
+
 The scheduler owns chunk boundaries. Chunks split at linear-state checkpoint intervals (§7.3), and
 the chunk quantum is the least common multiple of the attention block size and the linear-state
 scan tile, both from the resolved kernels (`core/sched/geometry.h`, `RAD_PROLE_SEQ_CHUNK`). A

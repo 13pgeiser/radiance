@@ -63,6 +63,7 @@ struct ImgReq {
     int32_t     sampler = 0, scheduler = 0;
     bool        seed_given = false;
     uint64_t    seed = 0;
+    int32_t     priority = 0;
     std::string background = "auto", format = "png", quality = "auto";
     int32_t     compression = -1;
     bool        stream = false;
@@ -75,7 +76,7 @@ struct ImgReq {
 /* A multipart field's text as the JSON value the same field takes in a JSON body. */
 json form_value(const std::string& key, const std::string& v) {
     static const char* ints[] = { "n", "seed", "num_inference_steps", "partial_images",
-                                  "output_compression", "width", "height" };
+                                  "output_compression", "width", "height", "priority" };
     for (const char* k : ints) if (key == k) return form_to_int(v);
     if (key == "true_cfg_scale" || key == "guidance_scale" || key == "ref_boost")
         return form_to_double(v);
@@ -212,7 +213,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             "output_compression", "response_format", "stream", "partial_images", "moderation",
             "style", "user", "input_fidelity", "seed", "negative_prompt", "true_cfg_scale",
             "guidance_scale", "num_inference_steps", "width", "height", "loras", "lora",
-            "sampler", "scheduler", "rebalance", "ref_boost", "outfill" }, ep, &verr))
+            "sampler", "scheduler", "rebalance", "ref_boost", "outfill", "priority" }, ep, &verr))
         return error_response(verr, req.peer);
     auto str = [&](const char* k, std::string* out) -> int { return opt_media_str(body, k, out); };
     auto num = [&](const char* k, int64_t lo, int64_t hi, int64_t* out) -> int {
@@ -353,6 +354,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         r.seed = (uint64_t)body["seed"].get<int64_t>();
         r.seed_given = body["seed"].is_number_unsigned() || body["seed"].get<int64_t>() != -1;
     }
+    v = 0;
+    if (num("priority", INT32_MIN, INT32_MAX, &v) < 0)
+        return error_response(err_bad("priority", "expected a 32-bit signed integer"), req.peer);
+    r.priority = (int32_t)v;
     /* The conditioning at the plugin's fixed rebalance gains (Krea 2: its text taps). true or
      * "legacy" ConditioningKrea2Rebalance's defaults; "balanced", "detail", "subtle" the
      * comfyui-krea2-conditioning presets at the taps' RMS, on a model that declares presets
@@ -528,6 +533,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     g->sampler = r.sampler;
     g->scheduler = r.scheduler;
     g->seed = r.seed;
+    g->priority = r.priority;
     g->previews = r.previews;
     g->cond_opts = r.rebalance;
     if (body.contains("ref_boost")) {

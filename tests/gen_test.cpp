@@ -537,6 +537,26 @@ TEST(the_generator_admits_in_order_and_shutdown_answers_every_ticket) {
     CHECK(f.drv.next(1) == nullptr);
 }
 
+/* A higher `priority` goes ahead of the requests waiting before it, as in the chat scheduler's
+ * waiting queue, but never ahead of one already admitted: C, at priority 1, takes the lane B (two
+ * images, priority 0) waits behind A for. */
+TEST(the_generator_admits_a_higher_priority_ahead_of_the_waiting_ones) {
+    GenFixture f;
+    f.build();
+    CHECK_OK(f.start());
+    std::string why;
+    CHECK_OK(f.drv.submit(f.req(64, 64, 3), &why));
+    CHECK(f.drv.next(0) != nullptr);                  /* A holds 3 of 4 lanes */
+    auto b = f.req(64, 64, 2), c = f.req(64, 64, 1);
+    c->priority = 1;
+    CHECK_OK(f.drv.submit(std::move(b), &why));
+    CHECK_OK(f.drv.submit(std::move(c), &why));
+    CHECK_OK(f.drv.done());
+    CHECK(f.drv.next(1) != nullptr);
+    CHECK_EQ(f.drv.running(), (int64_t)2);            /* A and C */
+    CHECK_EQ(f.drv.queued(), (int64_t)1);             /* B */
+}
+
 /* The joint layout (RAD_GEN_LAYOUT_JOINT_STEP): no KV group; the conditioning's prompt padded to
  * the declared multiple (padding at position 1, valid_cu bounding the prompt), the reference
  * picture's tokens after it with its own l and scaled positions, and stored for every lane of the

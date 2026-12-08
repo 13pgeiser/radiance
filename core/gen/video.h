@@ -103,6 +103,7 @@ struct VideoRequest {
     double   upscale = 0.0;
     int32_t  refine = 0;
     uint64_t seed = 0;
+    int32_t  priority = 0;              /* higher is admitted first, as a chat request's */
     /* The reference media and keyframes, sorted by (kind, index). */
     std::vector<VideoRefMedia> refs;
     /* The pictures the prompt shows the text encoder's vision tower, placed in `tokens`; null for
