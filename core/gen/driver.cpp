@@ -358,13 +358,13 @@ int Driver::admit_locked() {
         if (j.failed) continue;
         if (!ok) {
             /* KV is short: release what this request took and wait, unless nothing is running
-             * that would free any. */
+             * that would free any, which makes it a request this deployment cannot serve. */
             release_kv_locked(j);
             bool running = false;
             for (const auto& o : jobs_) running = running || o->admitted;
             if (running) break;
-            fail_locked(j, RAD_E_FULL, "the KV cache cannot hold this prompt, and nothing is running "
-                                       "that would free it; try a shorter prompt");
+            fail_locked(j, RAD_E_INVAL, "the KV cache cannot hold this prompt, and nothing is running "
+                                        "that would free it; try a shorter prompt");
             continue;
         }
         if (discrete()) {

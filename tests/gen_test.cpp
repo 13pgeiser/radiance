@@ -537,6 +537,25 @@ TEST(the_generator_admits_in_order_and_shutdown_answers_every_ticket) {
     CHECK(f.drv.next(1) == nullptr);
 }
 
+/* A request whose conditioning the KV cache cannot hold with nothing else running is refused as
+ * a request this deployment cannot serve (RAD_E_INVAL, which the server answers with a 400): here
+ * each guidance branch (4 rows and 1) fits the empty cache, but not both at once. */
+TEST(the_generator_refuses_a_request_the_idle_kv_cache_cannot_hold) {
+    GenFixture f;
+    f.build(/*max_tok=*/2048, /*kv_blocks=*/4);
+    CHECK_OK(f.start());
+    std::string why;
+    auto r = f.req(64, 64);
+    r->has_neg = true;
+    r->neg.tokens = { 1 };
+    auto t = r->ticket;
+    CHECK_OK(f.drv.submit(std::move(r), &why));
+    CHECK(f.drv.next(0) == nullptr);
+    CHECK(t->finished());
+    CHECK_EQ(t->status(), (int)RAD_E_INVAL);
+    CHECK(has(t->why(), "the KV cache cannot hold this prompt"));
+}
+
 /* The joint layout (RAD_GEN_LAYOUT_JOINT_STEP): no KV group; the conditioning's prompt padded to
  * the declared multiple (padding at position 1, valid_cu bounding the prompt), the reference
  * picture's tokens after it with its own l and scaled positions, and stored for every lane of the
