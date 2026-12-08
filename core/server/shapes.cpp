@@ -345,6 +345,13 @@ HttpResponse Server::handle_shape_send(const HttpRequest& req) {
     return HttpResponse::json_body(200, json_dump(o));
 }
 
+bool Server::holds_shape(const std::string& uid) {
+    std::lock_guard<std::mutex> lk(shapes_m_);
+    for (const auto& j : shapes_)
+        if (j->uid == uid) return true;
+    return false;
+}
+
 HttpResponse Server::handle_shape_status(const HttpRequest& req) {
     if (!deps_.shapes)
         return error_response(err_not_implemented(

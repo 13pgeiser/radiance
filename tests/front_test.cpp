@@ -305,6 +305,27 @@ TEST(a_finished_job_is_answered_by_its_id_with_no_model) {
     CHECK(f.kept_job(q) == nullptr);
 }
 
+/* A job id with no model is asked only of the model holding it: any other would refuse it, and
+ * log and count the refusal, on every poll. */
+TEST(a_job_id_is_asked_only_of_the_model_holding_it) {
+    Fixture model;
+    Front f(TransportOptions{}, 0);
+    f.add("test-model", {}, 100, false);
+    f.attach("test-model", {}, model.srv.get());
+    const auto refusals = [&] {
+        const std::string m = model.get("/metrics").body;
+        const size_t at = m.find("class=\"5xx\"} ");
+        return m.substr(at, m.find('\n', at) - at);
+    };
+    const std::string before = refusals();
+    HttpRequest q;
+    q.method = "GET";
+    q.path = "/v1/videos/video_a";
+    CHECK_EQ(f.forward(q).status, 404);
+    CHECK_EQ(refusals(), before);
+    CHECK(f.detach("test-model", 1000));
+}
+
 TEST(kept_jobs_expire_and_the_oldest_go_past_the_count) {
     Front f(TransportOptions{}, 0);
     const int64_t now = (int64_t)std::time(nullptr);

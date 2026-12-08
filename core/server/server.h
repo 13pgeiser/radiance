@@ -344,6 +344,10 @@ public:
     int  port() const { return transport_.port(); }   /* 0 until run() is accepting */
 
     int64_t  in_flight() const { return in_flight_.load(std::memory_order_relaxed); }
+    /* Whether this server holds the video or shape job `id`, for the front asking without a
+     * model: a server that does not would refuse the request and log it. */
+    bool holds_video(const std::string& id);
+    bool holds_shape(const std::string& uid);
     /* What this model does, as /server_info reports it, in JSON. */
     std::string capabilities_json() const;
     /* The admission ceiling as resolved: ServerOptions::queue_depth, or 8 x max_seqs for 0. */

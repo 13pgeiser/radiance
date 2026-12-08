@@ -886,7 +886,10 @@ HttpResponse Front::forward(HttpRequest q) {
     }
     if (model.empty() && names_job) {
         /* The default model is irrelevant to a job id. Polling must never start a cold model. */
+        const std::string id = route_id(q.path);
+        const bool shape = q.path.starts_with("/status/");
         for (auto& [entry, hold] : hold_open(/*include_draining_jobs=*/true)) {
+            if (!(shape ? entry->server->holds_shape(id) : entry->server->holds_video(id))) continue;
             HttpResponse response = entry->server->router().dispatch(q);
             if (response.status == 404 || response.status == 501) continue;
             hold_until_close(response, hold);

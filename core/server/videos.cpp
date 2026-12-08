@@ -1322,6 +1322,13 @@ HttpResponse Server::handle_video_get(const HttpRequest& req) {
                           req.peer);
 }
 
+bool Server::holds_video(const std::string& id) {
+    std::lock_guard<std::mutex> lk(videos_m_);
+    for (const auto& j : videos_)
+        if (j->id == id && !j->deleted.load()) return true;
+    return false;
+}
+
 HttpResponse Server::handle_video_list(const HttpRequest& req) {
     if (!deps_.videos)
         return error_response(err_not_implemented("/v1/videos requires a video generation model"),
