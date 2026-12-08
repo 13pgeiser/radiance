@@ -614,6 +614,13 @@ if(TARGET spark25_recipe_test)
     RAD_SPARK25_RECIPE_DIR="${CMAKE_SOURCE_DIR}/data/recipes")
 endif()
 
+# readout_d3_test compares the template's prompts with the fixture recorded from d3_format.py's
+# reference implementation (tests/data/d3/prompts.json).
+if(TARGET readout_d3_test)
+  target_compile_definitions(readout_d3_test PRIVATE
+    RAD_D3_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/data/d3/prompts.json")
+endif()
+
 # ================================================================== whole models on the CPU
 #
 # engine_e2e_test runs the radiance binary on tiny synthetic checkpoints (tests/tiny_model.h) on

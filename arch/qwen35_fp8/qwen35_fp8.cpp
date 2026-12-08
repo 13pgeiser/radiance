@@ -155,6 +155,11 @@ struct Model {
     GdnQ::Config gcfg{};
     int64_t        n_rot  = 0;
     int64_t        n_main = 0;
+    /* A readout container's own layer schedule, from `layer_types`: 1 for full attention, 0 for the
+     * gated delta net. Empty when the container states none, and then full_attention_interval
+     * decides. Readout releases need not follow the interval (d3-edge's last four layers are all
+     * full attention), so their list is read as written rather than checked against it. */
+    std::vector<int> layer_kind;
 
     rad_kvgroup kv_full = 0, kv_state = 0, kv_conv = 0;
 
@@ -265,6 +270,14 @@ struct Model {
 };
 
 static Model g_model[MAX_SLOTS];
+
+/* Full attention for layer `l`: the container's own schedule where a readout container stated one,
+ * the interval rule otherwise. Every per-layer choice in this file goes through this. */
+static bool layer_is_full(const Model& m, int64_t l, int64_t interval) {
+    if (!m.layer_kind.empty() && (size_t)l < m.layer_kind.size())
+        return m.layer_kind[(size_t)l] != 0;
+    return is_full_attention(l, interval);
+}
 
 #if !QWEN35_MOE
 /* The narrowest step the pipelined prefill takes, and its first piece: half the step rounded up
@@ -428,8 +441,27 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
                 (long long)interval, (long long)nextn, (long long)g.n_layer);
         return RAD_E_INVAL;
     }
-    RAD_ARCH_TRY(check_layer_schedule("qwen35", meta_text_gets(meta, "layer_types", nullptr),
-                                      g.n_layer, interval, {"full_attention"}));
+    /* A readout container may state a schedule the interval rule cannot express. The container's
+     * `decision.type=readout` is how its plugin identifies it (ReadoutHead::present), and only the
+     * readout plugins serve one, so that is the flag this trunk reads here. Every other container
+     * keeps the interval rule and its check. */
+    const char* decision_type = rad_meta_gets(meta, "decision.type", "");
+    const bool readout = decision_type && !std::strcmp(decision_type, "readout");
+    if (readout) {
+        const char* kinds = meta_text_gets(meta, "layer_types", nullptr);
+        if (kinds && *kinds) {
+            RAD_ARCH_TRY(parse_layer_kinds("qwen35", kinds, {"full_attention"},
+                                           "linear_attention", &m.layer_kind));
+            if ((int64_t)m.layer_kind.size() < g.n_layer) {
+                fprintf(stderr, "radiance: qwen35: layer_types names %zu layers and the model has "
+                                "%lld\n", m.layer_kind.size(), (long long)g.n_layer);
+                return RAD_E_UNSUPPORTED;
+            }
+        }
+    } else {
+        RAD_ARCH_TRY(check_layer_schedule("qwen35", meta_text_gets(meta, "layer_types", nullptr),
+                                          g.n_layer, interval, {"full_attention"}));
+    }
     /* Every declared layer is a trunk layer: `mtp_num_hidden_layers` is not part of
      * `num_hidden_layers` in this family. Qwen3.8-27B-FP8 ships layers 0..63 under
      * `model.language_model.layers.N` and its MTP block separately under `mtp.`; subtracting it
@@ -586,7 +618,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
      * before the layer loop keeps the layers sized here. */
     m.layers.resize((size_t)m.n_main);
     for (int64_t l = 0; l < m.n_main; ++l) {
-        if (is_full_attention(l, interval)) continue;
+        if (layer_is_full(m, l, interval)) continue;
         const char* pre = "model.language_model.layers";
         RAD_ARCH_TRY(m.layers[(size_t)l].gdn.in.probe(
             b, nm, g, nm.f("blk.%lld.ssm_inz", (long long)l),
@@ -993,7 +1025,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
     m.layers.resize((size_t)m.n_main);
     for (int64_t l = 0; l < m.n_main; ++l) {
         Layer& lay = m.layers[(size_t)l];
-        lay.full = is_full_attention(l, interval) ? 1 : 0;
+        lay.full = layer_is_full(m, l, interval) ? 1 : 0;
         lay.attn.bf16_pack = lay.gdn.bf16_pack = lay.mlp.bf16_pack = true;
         /* The drafter's taps and the plugin's whole-`x` layers (TrunkOptions) both end a fold. */
         int fold_at[Model::MAX_TAPS + 8];
@@ -1229,7 +1261,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
     bool first_gdn_done = false;
     for (int64_t l = 0; l < m.n_main; ++l) {
         Layer& lay = m.layers[(size_t)l];
-        lay.full = is_full_attention(l, interval) ? 1 : 0;
+        lay.full = layer_is_full(m, l, interval) ? 1 : 0;
 #if !QWEN35_MOE
         /* The pipelined prefill runs every block's all-reduce beside the other piece's work, so
          * each declares its collective a second time at `overlap` 1, a launch that leaves the CUs
@@ -1541,10 +1573,12 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
                      (long long)nextn);
     }
 
+    int64_t n_full = 0;
+    for (int64_t l = 0; l < m.n_main; ++l) n_full += m.layers[(size_t)l].full ? 1 : 0;
     rad_note(b, "rank %d/%d: %lld trunk layers, %lld full attention + %lld gated delta net, "
                 "n_head=%lld n_head_kv=%lld head_dim=%lld n_ff=%lld vocab=[%lld,%lld)",
              g.rank, g.world, (long long)m.n_main,
-             (long long)(m.n_main / interval), (long long)(m.n_main - m.n_main / interval),
+             (long long)n_full, (long long)(m.n_main - n_full),
              (long long)g.n_head, (long long)g.n_head_kv, (long long)g.head_dim,
              (long long)g.n_ff, (long long)g.vocab_off, (long long)(g.vocab_off + g.n_vocab));
     rad_note(b, "weights are block-scaled fp8: E4M3 [N,K] with a bf16 [N/%d,K/%d] scale plane, "
@@ -1566,7 +1600,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
                 "so a GGUF's ssm_a = -exp(A_log) must be converted back");
     rad_note(b, "rope: %s over %lld of %lld head dims%s%s", g.rope_mode, (long long)m.n_rot,
              (long long)g.head_dim, g.rope_mc ? ", sections " : "", g.rope_sections);
-    if (!have_interval)
+    if (!have_interval && m.layer_kind.empty())
         rad_note(b, "the container did not state full_attention_interval; assuming %lld, which "
                     "makes layers 3,7,... full attention", (long long)interval);
     if (m.have_mtp)

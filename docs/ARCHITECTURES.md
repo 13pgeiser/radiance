@@ -38,11 +38,14 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 
 ### Decision readout templates
 
-`rad-convert <release> --arch readout --set decision.type=readout` (IQ8R: add `--recipe data/recipes/qwen35-readout-iq8r.recipe --set quantization_config.quant_method=w8a8 --set quantization_config.fmt=fwht128`) reads `decision_config.json` and adds `readout.safetensors`. `decision.readout.template` picks the release's prompt and answer form (`core/server/readout_<template>.cpp`): set from GLiDE's `prompt_format`, else given with `--set decision.readout.template=<template>`.
+`rad-convert <release> --arch readout --set decision.type=readout` (IQ8R: add `--recipe data/recipes/qwen35-readout-iq8r.recipe --set quantization_config.quant_method=w8a8 --set quantization_config.fmt=fwht128`) reads `decision_config.json` and adds `readout.safetensors`. `decision.readout.template` picks the release's prompt and answer form (`core/server/readout_<template>.cpp`): set from GLiDE's `prompt_format` and d3's `format_id` (`d3-code-readout-v1`), else given with `--set decision.readout.template=<template>`.
+
+A readout container's `layer_types` is read as its layer schedule exactly as written, so a release whose full-attention layers do not follow `full_attention_interval` (d3-edge has full attention at layers 2, 5, 8, 9, 10 and 11 with interval 4) is served. Every other qwen35 container keeps the interval rule and is refused when `layer_types` disagrees with it.
 
 | Template | Releases |
 |---|---|
 | `meteor` | chiranko PKU-KCL-Meteor-v1.5-0.8B / 2B / 4B / 9B / 27B (f32 readout, text only) |
+| `d3` | vLLM-SR Decision 3.0 (d3-edge: Qwen3.5 0.8B trunk, f32 readout, text only; `format_id` `d3-code-readout-v1`) |
 | `glide` | fastino GLiDE-0.8B / 2B; pictures as image parts of the state (27B ships the tower) |
 | `adjudex` | newsbang Adjudex (4B v7, 9B v5, 27B v5), up to four pictures in `images`; 0.8B v7 (`attention_mode: block_bidirectional`) is refused at convert |
 | `glide` | fastino GLiDE-9B / 27B, with the `midloop` recurrent depth |

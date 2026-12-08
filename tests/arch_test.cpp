@@ -12283,6 +12283,70 @@ int w8a8_declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx
 
 }  /* namespace */
 
+/* A readout container states its own layer schedule in `layer_types`; it need not follow
+ * full_attention_interval. d3-edge is twelve layers at interval 4 with full attention at 2, 5, 8,
+ * 9, 10 and 11 (the last four all full). The readout trunk reads the list as written, builds each
+ * layer by it, and still refuses one shorter than the trunk. A container that is not a readout
+ * keeps the interval check and is refused when the two disagree. */
+TEST(a_readout_container_reads_an_irregular_layer_schedule) {
+    const char* kinds = "linear_attention linear_attention full_attention linear_attention "
+                        "linear_attention full_attention linear_attention linear_attention "
+                        "full_attention full_attention full_attention full_attention";
+    const char* shrt  = "linear_attention linear_attention full_attention linear_attention "
+                        "linear_attention full_attention linear_attention linear_attention";
+    const int n = 12;
+    auto want_full = [](int l) {
+        for (int f : { 2, 5, 8, 9, 10, 11 })
+            if (l == f) return true;
+        return false;
+    };
+    auto check_built = [&](const RadBuilder& b) {
+        for (int l = 0; l < n; ++l) {
+            const std::string attn = "blk." + std::to_string(l) + ".attn_qg.weight";
+            const std::string lin  = "blk." + std::to_string(l) + ".ssm_in.weight";
+            const std::string lz   = "blk." + std::to_string(l) + ".ssm_inz.weight";
+            CHECK_EQ(find_w(b, attn) != nullptr, want_full(l));
+            CHECK_EQ(find_w(b, lin) != nullptr || find_w(b, lz) != nullptr, !want_full(l));
+        }
+        CHECK_EQ(count_op(b, "attn_paged"), 6);
+        CHECK_EQ(count_op(b, "gdn_chunk_scan"), 6);
+    };
+    {
+        MetaKV mk(qwen35_meta());
+        mk.m.n_layers = n;
+        mk.set("layer_types", kinds).set("decision.type", "readout");
+        RadBuilder b;
+        if (declare_ok(qwen35_bf16::declare, b, mk.meta()) < 0) return;
+        check_built(b);
+    }
+    {
+        MetaKV mk(q35w8a8_meta());
+        mk.m.n_layers = n;
+        mk.set("layer_types", kinds).set("decision.type", "readout");
+        RadBuilder b;
+        if (declare_ok(w8a8_declare, b, mk.meta()) < 0) return;
+        check_built(b);
+    }
+    {
+        MetaKV mk(qwen35_meta());
+        mk.m.n_layers = n;
+        mk.set("layer_types", shrt).set("decision.type", "readout");
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        CHECK_EQ(stderr_of_rc([&] { return qwen35_bf16::declare(&b, mk.meta(), &ctx); }),
+                 RAD_E_UNSUPPORTED);
+    }
+    {
+        MetaKV mk(qwen35_meta());
+        mk.m.n_layers = n;
+        mk.set("layer_types", kinds);
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        CHECK_EQ(stderr_of_rc([&] { return qwen35_bf16::declare(&b, mk.meta(), &ctx); }),
+                 RAD_E_UNSUPPORTED);
+    }
+}
+
 /* The `_had_quant_i8g` producers and the ops that write those codes in their epilogue (the
  * attention gate's, the delta net's decode conv fold's), which libr4d serves and libref does not. */
 const char* const kW8a8Fused[] = { "rmsnorm_had_quant_i8g", "ar_rmsnorm_had_quant_i8g",

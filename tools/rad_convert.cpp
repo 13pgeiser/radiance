@@ -215,7 +215,7 @@ int clef_metadata(const std::string& in, const std::string& config_dir, const Ch
 }
 
 /* readout (decision.type=readout): the 255-code decision readout models (GLiDE, PKU-KCL-Meteor,
- * Adjudex, pplx-decider; arch/common/rad_block_readout.h). decision_config.json beside the
+ * Adjudex, pplx-decider, d3; arch/common/rad_block_readout.h). decision_config.json beside the
  * checkpoint gives the answer codes, the temperature, how the readout is computed and GLiDE's
  * recurrent depth; readout.safetensors' `weight` is added to the checkpoint when --add has not.
  * The prompt is the server's, by `decision.readout.template` (core/server/readout.h): set it with
@@ -300,11 +300,15 @@ int readout_metadata(const std::string& in, const std::string& config_dir, Check
         meta.set("decision.readout.midloop.blocks", bs);
         meta.set("decision.readout.midloop.passes", std::to_string(ml.value("passes", 1)));
     }
-    /* GLiDE names its prompt; another release's template is given with --set. */
+    /* GLiDE names its prompt in `prompt_format` and d3 its release in `format_id` (or `prompt`
+     * `d3`); another release's template is given with --set. */
     if (!meta.get("decision.readout.template")) {
         const std::string pf = c.value("prompt_format", std::string());
         if (pf == "glide-v1" || pf.rfind("quick-empty-think", 0) == 0)
             meta.set("decision.readout.template", "glide");
+        else if (c.value("format_id", std::string()) == "d3-code-readout-v1" ||
+                 c.value("prompt", std::string()) == "d3")
+            meta.set("decision.readout.template", "d3");
         else
             return bad("names no prompt this converter knows: --set decision.readout.template=NAME, "
                        "a template the server has (core/server/readout_NAME.cpp)");
