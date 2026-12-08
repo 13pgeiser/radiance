@@ -334,12 +334,15 @@ ApiError template_refusal(const ChatRenderOptions& opt, const OaiLimits& lim, in
  * takes any value. */
 bool sampler_value_ok(const char* field, double v, std::string* why);
 
+class DocReader;   /* documents.h */
+
 struct OaiDeps {
     ITokenizer*       tok = nullptr;
     IChatTemplate*    chat = nullptr;
     IGrammarCompiler* grammar = nullptr;
     IMultimodal*      mm = nullptr;
     IEmbedder*        embed = nullptr;
+    DocReader*        docs = nullptr;   /* file parts; null refuses them */
 };
 
 /* The request-key policy (oai.cpp, key vetting) as lists, so a test can cover every key. */

@@ -24,6 +24,7 @@
 #include "liveview.h"
 #include "metrics.h"
 #include "oai.h"
+#include "documents.h"
 #include "sink.h"
 
 #include <atomic>
@@ -218,6 +219,8 @@ struct ServerOptions {
     bool        allow_image = false;
     bool        allow_video = false;
     bool        allow_audio = false;
+    /* --documents and its settings: files in a chat message (documents.h). */
+    DocOptions  docs;
 
     /* What /server_info and /version report about the engine. `engine_info` is a JSON object as
      * text, spliced in verbatim under "engine": the server knows nothing of the device layer,
@@ -580,6 +583,7 @@ private:
     Deps           deps_;
     ServerOptions  opt_;
     OaiLimits      lim_;
+    std::unique_ptr<DocReader> docs_;   /* with --documents; odeps_.docs */
     OaiDeps        odeps_;
     Router         router_;
     Metrics        metrics_;

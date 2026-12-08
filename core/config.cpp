@@ -1484,6 +1484,28 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    states, and do nothing for a model that takes no media",
                 &Config::max_source_pixels, 1, INT64_MAX, "67108864"),
 
+        opt_flag("--documents", "read PDF and text files sent as file parts (OpenAI's \"file\" and\n"
+                "                                    \"input_file\", Anthropic's \"document\"): each page becomes its text\n"
+                "                                    and, for a model that takes images, a picture of it. Needs rad-pdf",
+                &Config::documents),
+        opt_str_enum("--document-layers", "MODE",
+                "both (default): each page's picture and text. image: the picture alone.\n"
+                "                                    text: the text alone (a model without vision always gets this)",
+                &Config::document_layers, { "both", "image", "text" }, "both, image or text"),
+        opt_int("--document-max-pages", "N", "the most pages a request's files may have together (default 100)",
+                &Config::document_max_pages, 1, 100000),
+        opt_int("--document-max-mib", "N", "the largest file, decoded (default 50)",
+                &Config::document_max_mib, 1, (int64_t)1 << 20),
+        opt_int("--document-page-tokens", "N",
+                "the image tokens a page's picture may cost at `detail: auto` (default 1568;\n"
+                "                                    low is 512, high twice N)",
+                &Config::document_page_tokens, 64, 65536),
+        opt_int_s("--document-timeout", "S", "seconds to read one PDF before giving up on it (default 60)",
+                &Config::document_timeout_s, 1, 3600),
+        opt_int("--document-cache-mib", "N",
+                "read files kept for the next turn, which sends them again (default 512; 0 off)",
+                &Config::document_cache_mib, 0, (int64_t)1 << 20),
+
         opt_str("--kld-record", "DIR",
                 "instead of serving, run --kld-corpus through prefill and write this\n"
                 "                                    model's log-probabilities at every scored position to DIR: the\n"

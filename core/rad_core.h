@@ -1560,6 +1560,16 @@ struct Config {
                max_source_pixels || image_tokens;
     }
 
+    /* ---------------- FILES IN A CHAT MESSAGE ----------------
+     * See DocOptions (server/documents.h). Off by default: a file part is refused. */
+    bool        documents = false;
+    std::string document_layers = "both";    /* both | image | text */
+    int64_t     document_max_pages = 100;
+    int64_t     document_max_mib = 50;
+    int32_t     document_page_tokens = 1568;
+    int32_t     document_timeout_s = 60;
+    int64_t     document_cache_mib = 512;
+
     /* An operator-supplied generation_config.json, overriding the search described above. */
     std::string generation_config;
     /* --override-chat-template: a Jinja file replacing the template the container (or checkpoint

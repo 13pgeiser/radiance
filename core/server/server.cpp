@@ -57,6 +57,22 @@ Server::Server(const Deps& d, const ServerOptions& o)
     odeps_.grammar = deps_.grammar;
     odeps_.mm = deps_.mm;
     odeps_.embed = deps_.embed;
+    if (opt_.docs.enabled) {
+        docs_ = std::make_unique<DocReader>(opt_.docs);
+        odeps_.docs = docs_.get();
+        if (docs_->available())
+            RAD_INFO("documents: PDF and text files read through %s, %s, at most %lld pages a "
+                     "request", docs_->reader_path().c_str(),
+                     opt_.docs.layers == DocOptions::Layers::Text ? "as text"
+                     : lim_.allow_image ? (opt_.docs.layers == DocOptions::Layers::Image
+                                               ? "each page as a picture"
+                                               : "each page as a picture and its text")
+                                        : "as text (this model takes no images)",
+                     (long long)opt_.docs.max_pages);
+        else
+            RAD_WARN("documents: no rad-pdf beside this executable, so text files are read and "
+                     "every PDF is refused; build with RAD_PDFIUM_DIR");
+    }
 
     queue_depth_ = opt_.queue_depth > 0 ? opt_.queue_depth : opt_.max_seqs * 8;
     started_at_ = unix_now();

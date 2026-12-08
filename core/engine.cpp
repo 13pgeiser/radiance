@@ -6022,6 +6022,28 @@ int Engine::run_server() {
         }
     }
 
+    /* Files in a chat message (--documents). A page is drawn on the vision processor's own grid
+     * and within its band, so the processor's resize leaves it as drawn. */
+    if (cfg_.documents) {
+        server::DocOptions& dc = o.docs;
+        dc.enabled = true;
+        dc.layers = cfg_.document_layers == "image" ? server::DocOptions::Layers::Image
+                  : cfg_.document_layers == "text"  ? server::DocOptions::Layers::Text
+                                                    : server::DocOptions::Layers::Both;
+        dc.max_pages = cfg_.document_max_pages;
+        dc.max_bytes = cfg_.document_max_mib << 20;
+        dc.page_tokens = cfg_.document_page_tokens;
+        dc.timeout_s = cfg_.document_timeout_s;
+        dc.cache_bytes = cfg_.document_cache_mib << 20;
+        if (mm_proc && o.allow_image && mm_proc->config().patch > 0) {
+            const auto& pc = mm_proc->config();
+            dc.step = pc.patch * std::max(pc.merge, 1);
+            dc.token_pixels = (int64_t)dc.step * dc.step;
+            dc.min_pixels = pc.image_min_pixels;
+            dc.max_pixels = pc.image_max_pixels;
+        }
+    }
+
     /* An image generator's endpoints: the driver's queue, the declared prompts and sizes, and the
      * processor that prepares a reference picture for the conditioning network. */
     struct ImageBridge final : server::IImageGen {

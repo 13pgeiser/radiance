@@ -1373,6 +1373,15 @@ arrive as `image_url` / `video_url` chat parts (`input_image` / `input_video` in
 API) and audio as `input_audio` / `audio_url`, as `data:` URLs only: fetching a caller's URL would
 make the server an SSRF proxy.
 
+**Files** (`--documents`, off by default) arrive inline as OpenAI's `file` part, the Responses
+API's `input_file` or Anthropic's `document` block. `core/server/documents.cpp` lowers a PDF before
+the chat template into a header text part, a picture part and a text part for each page, so the
+processor, the encoder and the prefix cache take a page as any picture; a text file becomes one
+text part. `tools/rad-pdf` (pdfium, built only with `RAD_PDFIUM_DIR`) reads each PDF in a process of
+its own under memory, CPU and wall-clock limits, and draws a page to a token budget on the
+processor's grid (`--document-page-tokens`), so the processor's resize leaves it as drawn. Reads
+are cached by content, since a chat client sends the file again every turn.
+
 **The processor is `core/mm/`.** One decoder (libavformat/libavcodec) reads every image and video
 format from a memory buffer, with an empty protocol whitelist, and converts at the frame's own
 colour matrix and range. The family comes from the container (`core/mm/processor.h` defines ten

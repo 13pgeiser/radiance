@@ -310,6 +310,26 @@ if(NOT RAD_WITH_FFMPEG STREQUAL "OFF")
   endif()
 endif()
 
+# ---------------------------------------------------------------- PDF documents
+# A PDF in a chat message (core/server/documents.h) is read by tools/rad-pdf, a process of its own
+# built on pdfium; the engine itself links none of it. -DRAD_PDFIUM_DIR names a pdfium build with
+# include/fpdfview.h and lib/libpdfium.so, such as github.com/bblanchon/pdfium-binaries' plain
+# (no V8, no XFA) build. Without it rad-pdf is not built and PDF parts are refused.
+set(RAD_PDFIUM_DIR "" CACHE PATH "a pdfium build (include/, lib/libpdfium.so) for rad-pdf")
+set(RAD_PDFIUM_FOUND OFF)
+if(RAD_PDFIUM_DIR)
+  find_path(RAD_PDFIUM_INCLUDE fpdfview.h PATHS ${RAD_PDFIUM_DIR}/include NO_DEFAULT_PATH)
+  find_library(RAD_PDFIUM_LIB pdfium PATHS ${RAD_PDFIUM_DIR}/lib NO_DEFAULT_PATH)
+  if(RAD_PDFIUM_INCLUDE AND RAD_PDFIUM_LIB)
+    set(RAD_PDFIUM_FOUND ON)
+    message(STATUS "radiance: PDF documents via pdfium in ${RAD_PDFIUM_DIR}")
+  else()
+    message(FATAL_ERROR "RAD_PDFIUM_DIR=${RAD_PDFIUM_DIR} holds no include/fpdfview.h and lib/libpdfium.so")
+  endif()
+else()
+  message(STATUS "radiance: no RAD_PDFIUM_DIR -- PDF document parts will be refused")
+endif()
+
 add_subdirectory(vendor)
 add_subdirectory(core)
 # Kernel plugins, one root directory each. Each holds its kernels, row table and layouts and links

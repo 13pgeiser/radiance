@@ -88,6 +88,25 @@ if(RAD_BUILD_TESTS)
   set_target_properties(rad-gbnf-check PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()
 
+# rad-pdf reads one PDF for the server's document parts, in a process of its own
+# (core/server/documents.h). It links pdfium and nothing of the engine; without RAD_PDFIUM_DIR it
+# is not built and the server refuses PDF parts. The installed copy finds the libpdfium.so
+# installed beside it, whose licence files go with it.
+if(RAD_PDFIUM_FOUND)
+  add_executable(rad-pdf rad_pdf.cpp)
+  target_include_directories(rad-pdf PRIVATE ${RAD_PDFIUM_INCLUDE})
+  target_link_libraries(rad-pdf PRIVATE ${RAD_PDFIUM_LIB})
+  get_filename_component(rad_pdfium_libdir ${RAD_PDFIUM_LIB} DIRECTORY)
+  set_target_properties(rad-pdf PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+                                           BUILD_RPATH ${rad_pdfium_libdir}
+                                           INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+  install(TARGETS rad-pdf RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  install(FILES ${RAD_PDFIUM_LIB} DESTINATION ${CMAKE_INSTALL_LIBDIR})
+  if(EXISTS ${RAD_PDFIUM_DIR}/licenses)
+    install(DIRECTORY ${RAD_PDFIUM_DIR}/licenses/ DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/radiance/pdfium)
+  endif()
+endif()
+
 # rad-schemas matters most in an installed prefix: it needs only the four exports every kernel
 # plugin has, so it can debug an out-of-tree plugin the engine cannot load.
 install(TARGETS rad-info rad-convert rad-sidecar rad-kbench rad-tune rad-schemas rad-tokcheck rad-yaml

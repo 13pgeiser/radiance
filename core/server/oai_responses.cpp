@@ -38,6 +38,11 @@ int responses_part(const json& p, json* out, ApiError* err) {
         *out = json{ { "type", "image_url" }, { "image_url", { { "url", url } } } };
         return RAD_OK;
     }
+    /* A file goes on as it is; the chat path reads it (documents.h). */
+    if (type == "input_file") {
+        *out = p;
+        return RAD_OK;
+    }
     *err = err_unsupported("input[].content[].type",
                            "a content part of type \"" + type + "\" is not served");
     return RAD_E_UNSUPPORTED;

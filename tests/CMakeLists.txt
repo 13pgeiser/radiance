@@ -219,7 +219,8 @@ foreach(t ${RAD_TESTS})
                                  ${CMAKE_SOURCE_DIR}/core/mm/item.cpp
                                  ${CMAKE_SOURCE_DIR}/core/mm/media.cpp
                                  ${CMAKE_SOURCE_DIR}/core/server/nemotron35.cpp
-                                 ${CMAKE_SOURCE_DIR}/core/server/oai.cpp)
+                                 ${CMAKE_SOURCE_DIR}/core/server/oai.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/server/documents.cpp)
       # Exercise the actual request parser without pulling the unrelated core runtime into the
       # recording-builder test. Unused completion/response helpers are discarded at link time.
       target_compile_options(${n} PRIVATE -ffunction-sections -fdata-sections)
@@ -400,6 +401,12 @@ foreach(t ${RAD_TESTS})
            "rad_perf_entry(${n} [==[${t}]==] [==[${CMAKE_BINARY_DIR}/tests/${n}]==])\n")
   endif()
 endforeach()
+
+# documents_test runs the real rad-pdf on the PDFs it writes when the build has one.
+if(TARGET documents_test AND RAD_PDFIUM_FOUND)
+  target_compile_definitions(documents_test PRIVATE RAD_PDF_EXE="${CMAKE_BINARY_DIR}/bin/rad-pdf")
+  add_dependencies(documents_test rad-pdf)
+endif()
 
 # quant_ggml_test holds the reader's IQ2 tables (core/format/ggml_iq2_tables.h) to libquant's. The
 # test loads libquant as a plugin, which exports no tables, so it compiles libquant's table source.

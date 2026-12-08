@@ -1,4 +1,5 @@
 #include "oai_priv.h"
+#include "documents.h"
 #include "http.h"
 #include "json_partial.h"
 #include "rad_internal.h"
@@ -1654,6 +1655,11 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
     if (!messages.is_array()) { *err = err_bad("messages", "expected an array"); return RAD_E_INVAL; }
     if (messages.empty()) { *err = err_bad("messages", "must not be empty"); return RAD_E_INVAL; }
 
+    /* Files (documents.h): a page's picture goes in only where a picture part would. */
+    const bool doc_pictures = lim.allow_image && d.mm && d.mm->accepts(MediaKind::Image);
+    int64_t doc_pages_left = d.docs ? d.docs->options().max_pages : 0;
+    int n_docs = 0;
+
     for (auto& msg : messages) {
         if (!msg.is_object()) { *err = err_bad("messages[]", "expected an object"); return RAD_E_INVAL; }
         std::string role;
@@ -1684,7 +1690,11 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
             return RAD_E_INVAL;
         }
 
-        for (auto& part : *cit) {
+        /* A file part becomes several parts (documents.h); they are spliced in after the walk, so
+         * its indices stay put, and its pictures' bytes join `media` in order as it goes. */
+        std::vector<std::pair<size_t, json>> docs;
+        for (size_t pi = 0; pi < cit->size(); ++pi) {
+            json& part = cit->at(pi);
             std::string type;
             auto tit = part.find("type");
             if (tit == part.end() || !tit->is_string()) {
@@ -1692,6 +1702,14 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
                 return RAD_E_INVAL;
             }
             type = tit->get<std::string>();
+
+            if (is_document_part(type)) {
+                json rep = json::array();
+                RAD_TRY(expand_document(part, type, "messages[].content[]", d.docs, doc_pictures,
+                                        &doc_pages_left, &n_docs, &rep, media, err));
+                docs.emplace_back(pi, std::move(rep));
+                continue;
+            }
 
             if (type == "text" || type == "input_text" || type == "output_text") {
                 if (!part.contains("text") || !part.at("text").is_string()) {
@@ -1732,6 +1750,19 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
             *err = err_bad("messages[].content[].type",
                            "unsupported content part type \"" + type + "\"");
             return RAD_E_INVAL;
+        }
+        if (!docs.empty()) {
+            json spliced = json::array();
+            size_t next = 0;
+            for (size_t pi = 0; pi < cit->size(); ++pi) {
+                if (next < docs.size() && docs[next].first == pi) {
+                    for (const json& p : docs[next].second) spliced.push_back(p);
+                    ++next;
+                } else {
+                    spliced.push_back(cit->at(pi));
+                }
+            }
+            *cit = std::move(spliced);
         }
     }
     /* Beside media, text that spells the marker would be taken for a media part's place in the
