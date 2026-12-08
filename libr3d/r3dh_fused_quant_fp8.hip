@@ -43,6 +43,8 @@
 #include "r3dh_common.h"   // r3dh_act_threads: the workgroup width, shared with the int8 path
 #include "r3dh_fwht.h"     // the in-register rotation the `_had_` forms put before the absmax
 #include "r3dh_q8.h"       // the 8-bit codes: E4M3, or int8 for an int8 trunk linear
+#include <algorithm>   // std::min in the gate emit
+#include <cstring>     // std::strcmp in act_mode
 
 namespace {
 
@@ -552,6 +554,211 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     }
 }
 
+/* ============================================================================
+ * gate . x -> quant section (gate_quant_fp8): ported from
+ * libhalo/halo_fused_quant_fp8.hip verbatim but for the halo_ -> r3dh_ rename
+ * (sections: the kernel + its comment, the emit helper + its macros, act_mode,
+ * tq_pitch, rad_gate_quant, and the extern entries). The chain tags keep their
+ * libhalo/libr4d spelling (r4dchain / HaloUnchained) because r3dh_chain.h --
+ * itself that rename port -- defines them that way and the engine matches the
+ * chained form on the kernel name holding "r4dchain". The throw-free return
+ * codes and the prose are libhalo's; "libr4d's rule/form" wording in the
+ * comments names the lineage, per the batch-7/8/10 fidelity precedent.
+ * ============================================================================ */
+// -------------------------------------------------- gate . x -> quant, two source buffers
+//
+// The same epilogue with the gate in a separate buffer. For gated attention, `x` is the attention
+// output [T, n_head * head_dim] and the gate is a column slice of the [q|gate] projection,
+// [T * n_head, 2 * head_dim] with the gate half at `g_off`. A row is a (token, head) pair: `x` is
+// then contiguous, the gate a fixed stride apart, and the scale plane [T * n_head, head_dim / 128]
+// is byte-identical to the [T, n_head * head_dim / 128] the out projection reads. Replaces three
+// launches (sigmoid, multiply, quantise) per attention layer.
+//
+// ROT (with I8: gate_had_quant_i8g) puts the width-128 Hadamard between the bf16-rounded product
+// and the absmax, as gated_quant_fp8_kernel's ROT, for an out projection stored rotated: the codes
+// are had_quant_act_i8g's over `y`. SUB 2 (rotated int8 only) is IQ8R's 256-wide group, as in
+// norm_quant_row; a row (one head) is then whole 256s. libr4d's form, by the rename transform.
+template <int ACT, bool I8 = false, bool ROT = false, uint32_t SUB = 1, class CH = HaloUnchained>
+__global__ __launch_bounds__(1024) void gate_quant_fp8_kernel(
+    const uint16_t* __restrict__ g, const uint16_t* __restrict__ x, uint16_t* __restrict__ y,
+    uint8_t* __restrict__ q, float* __restrict__ s, uint32_t n, uint32_t nkb, uint32_t g_ld,
+    uint32_t x_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld) {
+    if constexpr (CH::on) r3dh_chain_wait();
+    const uint32_t row = blockIdx.x;
+    const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
+    const uint16_t* __restrict__ gr = g + (size_t)row * g_ld;
+    const uint16_t* __restrict__ xr = x + (size_t)row * x_ld;
+    uint16_t* __restrict__ yr = y ? y + (size_t)row * y_ld : nullptr;
+    uint8_t*  __restrict__ qr = q + (size_t)row * q_ld;
+
+    for (uint32_t kb = wave; kb < nkb; kb += blockDim.x / kWave) {
+        float v[SUB][4];
+        uint32_t c0[SUB];
+#pragma unroll
+        for (uint32_t b = 0; b < SUB; ++b) {
+            c0[b] = (kb * SUB + b) * kGroup + lane * 4u;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) v[b][j] = 0.0f;
+            // One branch for all four columns; see norm_quant_row.
+            if (c0[b] < n) {
+                uint16_t gb[4], xb[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    gb[j] = gr[c0[b] + j];
+                    xb[j] = xr[c0[b] + j];
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float gv = bf2f(gb[j]);
+                    // The activation is rounded to bf16 before the multiply, unlike
+                    // gated_quant_fp8: the unfused reference here is `sigmoid` then `mul` with a
+                    // bf16 buffer between them (silu_mul_bf16 keeps f32). Skipping the round trip
+                    // changes the output.
+                    const uint16_t ab =
+                        f2bf(ACT == 0 ? gv / (1.0f + expf(-gv)) : 1.0f / (1.0f + expf(-gv)));
+                    const uint16_t h = f2bf(bf2f(ab) * bf2f(xb[j]));
+                    if (yr) yr[c0[b] + j] = h;
+                    v[b][j] = bf2f(h);
+                }
+            }
+            // The rotated launcher requires n % 128 == 0, so no rotated group contains padding.
+            if constexpr (ROT) r3dh_fwht_wave<(int)kGroup>(v[b], (int)lane);
+        }
+        quant_groups<I8, SUB>(v, s, qr, (size_t)row * s_ld + kb, c0, n, lane);
+    }
+    if constexpr (CH::on) r3dh_chain_done();
+}
+
+// act . x with the gate and x in separate buffers; see the kernel for why a row is a (token, head)
+// pair and why the activation is rounded to bf16 before the product. `mode` as in
+// r3dh_gated_quant_fp8.
+//
+//   g  [M][.]              bf16, `g_ld` elements a row; the gate starts at element 0 of the row,
+//                          so a caller with a [q|gate] projection passes g already offset
+//   x  [M][n]              bf16, `x_ld` elements a row (0 = n)
+//   y  [M][n]              bf16, `y_ld` elements a row (0 = n), optional
+//   q  [M][n]              E4M3 (int8 when `i8`), `q_ld` bytes a row (0 = n), rounded up to 4
+//   s  [M][ceil(n/128)]    f32,  `s_ld` elements a row (0 = ceil(n/128))
+//
+// `rot` (int8 only): gate_had_quant_i8g, the 128-wide Hadamard before the absmax, n % 128 == 0;
+// `wide` (with rot): IQ8R's scale per 256 columns, n % 256 == 0.
+static int gate_quant_fp8_emit(long g, long x, long y, long q, long s, int M, int n, int mode,
+                               int g_ld, int x_ld, int y_ld, int q_ld, int s_ld,
+                               RadStream stream, bool i8 = false, bool rot = false,
+                               bool wide = false, bool chain = false) {
+    int emit_rc = RAD_OK;
+    if (!g || !x || !q || !s) return -1;
+    if (M <= 0 || n <= 0) return -2;
+    if (n % 4) return -3;
+    if (rot && (!i8 || n % (int)kGroup)) return -3;
+    if (wide && (!rot || n % (2 * (int)kGroup))) return -3;
+    if (mode != 0 && mode != 1) return -5;
+    if (!g_ld) g_ld = n;
+    if (!x_ld) x_ld = n;
+    if (!y_ld) y_ld = n;
+    if (!q_ld) q_ld = n;
+    const int grp = wide ? 2 * (int)kGroup : (int)kGroup;
+    const int nkb = (n + grp - 1) / grp;
+    if (!s_ld) s_ld = nkb;
+    // A wave a group, capped at r3dh_act_threads' width, as gated_quant_fp8 above.
+    const int thr = std::min(nkb, r3dh_act_threads(M, n) / (int)kWave) * (int)kWave;
+    /* A row is a (token, head) pair: decode heights are 64 tokens of up to 32 heads. The chained
+     * form for the rotated forms only (libr4d's rule). */
+    const bool ch = chain && rot && M <= 64 * 32;
+#define R3DH_GTQ_I(a, I) R3DH_GTQ_K(a, I, false, 1u)
+#define R3DH_GTQ_K(a, I, R, SUB)                                                                 \
+    do { if (ch) R3DH_GTQ_KC(a, I, R, SUB, r4dchain);                                           \
+         else    R3DH_GTQ_KC(a, I, R, SUB, HaloUnchained); } while (0)
+#define R3DH_GTQ_KC(a, I, R, SUB, CH_)                                                           \
+    emit_rc = R3DH_EMIT(stream, (gate_quant_fp8_kernel<a, I, R, SUB, CH_>), dim3((uint32_t)M),   \
+                       dim3(thr), 0, \
+                       (const uint16_t*)g, (const uint16_t*)x,                                 \
+                       (uint16_t*)y, (uint8_t*)q, (float*)s, (uint32_t)n, (uint32_t)nkb,        \
+                       (uint32_t)g_ld, (uint32_t)x_ld, (uint32_t)y_ld, (uint32_t)q_ld,          \
+                       (uint32_t)s_ld)
+#define R3DH_GTQ(a)                                                                              \
+    do { if (wide) R3DH_GTQ_K(a, true, true, 2u);                                                \
+         else if (rot) R3DH_GTQ_K(a, true, true, 1u);                                            \
+         else if (i8) R3DH_GTQ_I(a, true);                                                       \
+         else R3DH_GTQ_I(a, false); } while (0)
+    if (mode == 0) R3DH_GTQ(0);
+    else           R3DH_GTQ(1);
+#undef R3DH_GTQ
+#undef R3DH_GTQ_I
+#undef R3DH_GTQ_K
+#undef R3DH_GTQ_KC
+    if (emit_rc != RAD_OK) return -4;
+    return (hipGetLastError() != hipSuccess) ? -4 : 0;
+}
+
+static int act_mode(const RadArgs* a, int dflt) {
+    const char* act = r3dh_gets(a, "act");
+    if (!act) return (int)r3dh_geti_or(a, "mode", dflt);
+    if (!std::strcmp(act, "silu")) return 0;
+    if (!std::strcmp(act, "sigmoid")) return 1;
+    return -1;
+}
+/* Elements between consecutive `width`-wide rows, as r3dh_gdn.cpp's gn_row_pitch: a
+ * [.., heads, width] operand steps by the stride of the second-to-last axis; a flattened one is
+ * contiguous and steps by `width`. This reads a column view of an interleaved projection (a gated
+ * attention's gate). */
+static long long tq_pitch(const RadTensor* t, long long width) {
+    if (!t || t->rank < 1) return -1;
+    if (t->shape[t->rank - 1] != width) return r3dh_contig(t) ? width : -1;
+    if (t->stride[t->rank - 1] != 1) return -1;
+    if (t->rank == 1) return width;
+    /* Rows must also be uniformly spaced: a [T, n_head, head_dim] column view flattens to
+     * T * n_head rows only if T's stride is n_head of them, which fails if an outer axis was also
+     * sliced. Refuse otherwise; a wrong pitch would read the next head's gate. */
+    for (int i = (int)t->rank - 2; i >= 1; --i)
+        if (t->stride[i - 1] != t->shape[i] * t->stride[i]) return -1;
+    return t->stride[t->rank - 2];
+}
+
+/* Two-operand form of gated_quant_fp8 for gated attention: `x` is the attention output and the
+ * gate a column view of the [q|gate] projection. The gate offset comes from the view, so there is
+ * no `gate_offset` parameter. */
+static int rad_gate_quant(const RadArgs* a, RadStream stream, bool rot) {
+    /* The schema carries x_groups for kernel_schema_sync (libr4d's multi-plane form); this kernel
+     * is single-plane, so any other value is refused rather than silently ignored. */
+    if (r3dh_geti_or(a, "x_groups", 1) != 1) return R3DH_NO(RAD_E_UNSUPPORTED);
+    const RadTensor* g  = r3dh_opt(a, TQ_G);
+    const RadTensor* x  = r3dh_opt(a, TQ_X);
+    const RadTensor* q  = r3dh_opt(a, TQ_Q);
+    const RadTensor* sc = r3dh_opt(a, TQ_S);
+    const RadTensor* y  = r3dh_opt(a, TQ_Y);
+    if (!g || !x || !q || !sc) return R3DH_NO(RAD_E_INVAL);
+    if (q->dtype != RAD_F8E4M3 && q->dtype != RAD_I8) return R3DH_NO(RAD_E_DTYPE);
+    if (rot && q->dtype != RAD_I8) return R3DH_NO(RAD_E_DTYPE);
+    /* M is numel(x) / n. The `M` parameter is the band's declared maximum, not this issue's, and
+     * shape[0] counts tokens while a row here is a (token, head) pair. */
+    const long long K = r3dh_geti_or(a, "n", 0);
+    /* 128, or IQ8R's 256 for the rotated form. */
+    const long long g0 = r3dh_quant_act_fp8_group();
+    const long long grp = r3dh_geti_or(a, "group", g0);
+    const bool wide = rot && grp == R3DH_I8_GROUP_WIDE;
+    if (grp != g0 && !wide) return R3DH_NO(RAD_E_SHAPE);
+    if (K <= 0 || r3dh_numel(x) % K) return R3DH_NO(RAD_E_SHAPE);
+    const long long M = r3dh_numel(x) / K;
+    if (M <= 0) return R3DH_NO(RAD_E_SHAPE);
+    const long long nkb = (K + grp - 1) / grp;
+    if (r3dh_numel(g) < M * K) return R3DH_NO(RAD_E_SHAPE);
+    if (r3dh_numel(q) < M * K || r3dh_numel(sc) < M * nkb) return R3DH_NO(RAD_E_SHAPE);
+    if (y && r3dh_numel(y) < M * K) return R3DH_NO(RAD_E_SHAPE);
+    const long long gp = tq_pitch(g, K), xp = tq_pitch(x, K);
+    const long long qp = tq_pitch(q, K), sp = tq_pitch(sc, nkb);
+    const long long yp = y ? tq_pitch(y, K) : 0;
+    if (gp < 0 || xp < 0 || qp < 0 || sp < 0 || yp < 0) return R3DH_NO(RAD_E_STRIDE);
+    const int mode = act_mode(a, 1);                 /* sigmoid: gated attention */
+    if (mode < 0) return R3DH_NO(RAD_E_UNSUPPORTED);
+    const int e = gate_quant_fp8_emit(r3dh_addr(g), r3dh_addr(x), y ? r3dh_addr(y) : 0,
+                                      r3dh_addr(q), r3dh_addr(sc), (int)M, (int)K, mode,
+                                      (int)gp, (int)xp, (int)yp, (int)qp, (int)sp, stream,
+                                      q->dtype == RAD_I8, rot, wide,
+                                      r3dh_geti_or(a, "chain", 0) != 0 && M <= 64);   /* decode heights */
+    return e == 0 ? RAD_OK : RAD_E_SHAPE;
+}
+
 }  // namespace
 
 
@@ -669,5 +876,25 @@ extern "C" int r3dh_ar_rmsnorm_had_quant_i8g(long peer_scratch, long my_scratch,
                                    r_ld, y_ld, q_ld, s_ld, stream, nblocks, nthreads, drain, acq,
                                    wire, loc_pack, loc_scale_off, 0, true,
                                    group == 2 * (int)kGroup);
+}
+
+
+/* The gate_quant_fp8 extern entries (libhalo's, renamed). r3dh_gate_quant_fp8 is the raw
+ * launcher; r3dh_rad_gate_quant_fp8 is the row's entry; r3dh_rad_gate_had_quant_i8g stays
+ * dead in r3d -- the gate_had_quant rows are not in this ledger -- ported with the section
+ * for fidelity. */
+extern "C" int r3dh_gate_quant_fp8(long g, long x, long y, long q, long s, int M, int n, int mode,
+                                  int g_ld, int x_ld, int y_ld, int q_ld, int s_ld, long stream) {
+    return gate_quant_fp8_emit(g, x, y, q, s, M, n, mode, g_ld, x_ld, y_ld, q_ld, s_ld,
+                               (RadStream)(uintptr_t)stream);
+}
+
+extern "C" int r3dh_rad_gate_quant_fp8(const RadArgs* a, RadStream stream) {
+    return rad_gate_quant(a, stream, false);
+}
+
+/* gate_quant_fp8 at had_quant_act_i8g's codes, for an out projection stored rotated (i8a8h). */
+extern "C" int r3dh_rad_gate_had_quant_i8g(const RadArgs* a, RadStream stream) {
+    return rad_gate_quant(a, stream, true);
 }
 
