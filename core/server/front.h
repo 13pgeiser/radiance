@@ -103,10 +103,13 @@ public:
      * after the virtual name; the list may also clear again (a reload that turned the name back
      * into a model passes empty members), in the same lock hold as the registration.
      * `cvec_names`: it has control-vector slots, so a request waking it may name one.
-     * `lora`: its adapter configuration, so GET /v1/loras answers while it is not open. */
+     * `lora`: its adapter configuration, so GET /v1/loras answers while it is not open.
+     * `metadata`: a JSON object as text, or empty; every card of the name and its aliases carries
+     * it as `metadata`, whatever the model's state. */
     void add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
              bool required, const std::vector<std::string>& members = {}, bool cvec_names = false,
-             const std::string& declared_caps = {}, const LoraConfig& lora = {});
+             const std::string& declared_caps = {}, const LoraConfig& lora = {},
+             const std::string& metadata = {});
     /* True for a virtual name (which no fleet command -- load, park, unload, pin, unpin --
      * addresses). */
     bool is_virtual(const std::string& name) const;
@@ -115,10 +118,12 @@ public:
     /* Forgets a model (hot reload removed it): requests for it are 404 from now on. Waits for its
      * leases like detach(). */
     void remove(const std::string& name);
-    /* The model's aliases, wait, health requirement, slots and adapters change (hot reload). */
+    /* The model's aliases, wait, health requirement, slots, adapters and metadata change (hot
+     * reload). */
     void update(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
                 bool required, bool cvec_names = false, const std::string& declared_caps = {},
-                bool reconfigured = false, const LoraConfig& lora = {});
+                bool reconfigured = false, const LoraConfig& lora = {},
+                const std::string& metadata = {});
     /* Called when a request needs a Cold or Parked model, or a Failed one past its retry time, and
      * again on every wake-up while the request waits for it. It runs under the Front's lock, so it
      * must not block or call back into the Front; the fleet queues a load. */
@@ -265,6 +270,7 @@ private:
             return !caps.empty() ? caps : !declared_caps.empty() ? declared_caps : cached_caps;
         }
         LoraConfig               lora;              /* --lora, --lora-dir: listed while not open */
+        std::string              metadata;          /* add's metadata */
         uint64_t                 retry_ns = 0;      /* State::Failed: when a request may ask again */
         int64_t                  wait_ms = 0;
         bool                     required = false;

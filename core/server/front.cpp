@@ -264,7 +264,8 @@ void Front::route(const std::string& method, const std::string& path, Handler h)
 
 void Front::add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
                 bool required, const std::vector<std::string>& members, bool cvec_names,
-                const std::string& declared_caps, const LoraConfig& lora) {
+                const std::string& declared_caps, const LoraConfig& lora,
+                const std::string& metadata) {
     std::lock_guard<std::mutex> lk(mu_);
     /* A name served before (a virtual id that a reload turned into a model, or the reverse)
      * keeps its entry, and `members` restates what it is now: routing and registration land in
@@ -279,6 +280,7 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
             p->cvec_names = cvec_names;
             p->declared_caps = declared_caps;
             p->lora = lora;
+            p->metadata = metadata;
             changed_.notify_all();
             return;
         }
@@ -291,12 +293,14 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
     e->cvec_names = cvec_names;
     e->declared_caps = declared_caps;
     e->lora = lora;
+    e->metadata = metadata;
     entries_.push_back(std::move(e));
 }
 
 void Front::update(const std::string& name, const std::vector<std::string>& aliases,
                    int64_t wait_ms, bool required, bool cvec_names,
-                   const std::string& declared_caps, bool reconfigured, const LoraConfig& lora) {
+                   const std::string& declared_caps, bool reconfigured, const LoraConfig& lora,
+                   const std::string& metadata) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& p : entries_)
         if (p->name == name && !p->removed) {
@@ -306,6 +310,7 @@ void Front::update(const std::string& name, const std::vector<std::string>& alia
             p->cvec_names = cvec_names;
             p->declared_caps = declared_caps;
             p->lora = lora;
+            p->metadata = metadata;
             if (reconfigured) p->caps.clear();
         }
 }
@@ -1130,6 +1135,11 @@ void Front::forward_socket(const HttpRequest& q, WsConn& c) {
     (*h)(named, c);
 }
 
+/* The operator's metadata (add) on a card; nothing when there is none. */
+static void put_metadata(json* card, const std::string& metadata) {
+    if (!metadata.empty()) (*card)["metadata"] = json::parse(metadata, nullptr, false);
+}
+
 HttpResponse Front::models(const HttpRequest& q) {
     /* Discovery holds the server alive without marking it used: polling cards must not
      * restart the idle TTL or keep a warm-up model resident. */
@@ -1140,12 +1150,16 @@ HttpResponse Front::models(const HttpRequest& q) {
         Entry* e = nullptr;
         std::shared_ptr<void> l;
         bool isv = false;
+        /* An adapter's card (base:adapter) is another model's: the base's metadata stays off it. */
+        const size_t colon = id.find(':');
+        std::string metadata;
         {
             std::lock_guard<std::mutex> lk(mu_);
             Entry* r = resolve(id);
             if (!r)
                 return refuse(q.path, 404, "not_found_error", "no model '" + id + "' is served here");
             isv = !r->members.empty();
+            if (colon == std::string::npos) metadata = r->metadata;
             Entry* rt = routed_locked(r);
             if (!rt || rt->state != State::Open) {
                 /* A virtual card is addressed by the name asked, alias included (the open
@@ -1158,39 +1172,43 @@ HttpResponse Front::models(const HttpRequest& q) {
                     card["virtual"] = true;
                     if (rt) card["routes_to"] = rt->name;
                 }
+                put_metadata(&card, metadata);
                 return HttpResponse::json_body(200, card.dump());
             }
             e = rt;
             l = lease_quiet(rt);
         }
         HttpRequest one = q;
-        const size_t colon = id.find(':');
         /* `base:adapter` asks the adapter by its own name; a plain name asks the member that
          * answers, which for a virtual name is not the name that was used. */
         const std::string proxied = colon != std::string::npos ? id.substr(colon + 1) : e->name;
         one.path = "/v1/models/" + proxied;
         HttpResponse resp = e->server->router().dispatch(std::move(one));
-        if (isv && resp.status == 200) {
+        if ((isv || !metadata.empty()) && resp.status == 200) {
             /* The card stays addressed by the name that was asked, and keeps §8.5's markers
              * whether or not a member happened to be open when it was fetched. */
             json card = json::parse(resp.body, nullptr, false);
             if (!card.is_discarded() && card.is_object() && card.value("id", std::string()) == proxied) {
-                card["id"] = id;
-                card["virtual"] = true;
-                card["routes_to"] = e->name;
+                if (isv) {
+                    card["id"] = id;
+                    card["virtual"] = true;
+                    card["routes_to"] = e->name;
+                }
+                put_metadata(&card, metadata);
                 resp.body = card.dump();
             }
         }
         return resp;
     }
     struct Row { Entry* e; std::shared_ptr<void> hold; std::string name; std::vector<std::string> aliases;
-                 State st; bool virt = false; std::string routes, caps; };
+                 State st; bool virt = false; std::string routes, caps, metadata; };
     std::vector<Row> rows;
     {
         std::lock_guard<std::mutex> lk(mu_);
         for (auto& p : entries_) {
             if (p->removed) continue;
             Row r{p.get(), nullptr, p->name, p->aliases, p->state};
+            r.metadata = p->metadata;
             if (!p->members.empty()) {
                 /* A virtual name's card describes the member it currently routes to. */
                 r.virt = true;
@@ -1242,6 +1260,7 @@ HttpResponse Front::models(const HttpRequest& q) {
                     if (!row.routes.empty()) card["routes_to"] = row.routes;
                 }
                 for (const auto& [k, v] : extra.items()) card[k] = v;
+                put_metadata(&card, row.metadata);
             }
             data.push_back(card);
             if (own)

@@ -346,6 +346,32 @@ TEST(fleet_keys_on_a_model) {
     CHECK(refused("models:\n  q:\n    model: /m/q.rad\n    park: {restore: whole}\n"));
 }
 
+/* metadata: is the operator's, passed through as JSON: any YAML values under a mapping, on a
+ * model or a virtual id, outside the engine's flag list so a change to it reconfigures nothing. */
+TEST(metadata_is_carried_as_json) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  q:\n    model: /m/q.rad\n    metadata:\n      display_name: Qwen 27B\n"
+                   "      rank: 2\n      hidden: false\n      tags: [chat, coding]\n"
+                   "      speed: {tok_s: 1.5}\n      note: \"10\"\n"
+                   "  plain: {model: /m/p.rad, metadata: {}}\n"
+                   "  coding: {pool: [q, plain], metadata: {display_name: Coding}}\n", &fc), RAD_OK);
+    CHECK_EQ(fc.models[0].metadata, "{\"display_name\":\"Qwen 27B\",\"rank\":2,\"hidden\":false,"
+                                    "\"tags\":[\"chat\",\"coding\"],\"speed\":{\"tok_s\":1.5},\"note\":\"10\"}");
+    CHECK_EQ(fc.models[1].metadata, "");                        /* empty: no field on the card */
+    CHECK_EQ(fc.virtuals.size(), 1u);
+    if (!fc.virtuals.empty()) CHECK_EQ(fc.virtuals[0].metadata, "{\"display_name\":\"Coding\"}");
+
+    fleet::FleetConfig a, b;
+    CHECK_EQ(yload("models:\n  q: {model: /m/q.rad, metadata: {tier: fast}}\n", &a), RAD_OK);
+    CHECK_EQ(yload("models:\n  q: {model: /m/q.rad, metadata: {tier: slow}}\n", &b), RAD_OK);
+    CHECK(a.models[0].args == b.models[0].args);
+
+    CHECK(refused("models:\n  q: {model: /m/q.rad, metadata: fast}\n"));
+    CHECK(refused("models:\n  q: {model: /m/q.rad, metadata: [fast]}\n"));
+    CHECK(refused("models:\n  q:\n    model: /m/q.rad\n    metadata:\n      tier: a\n      tier: b\n"));
+    CHECK(refused("defaults: {metadata: {tier: fast}}\nmodels:\n  q: {model: /m/q.rad}\n"));
+}
+
 /* A model's own cards: a list among the fleet's, long enough for its ranks. They are not part of
  * the engine's flag list, so two entries that differ only in them configure the same engine. */
 TEST(a_model_names_the_cards_it_may_use) {

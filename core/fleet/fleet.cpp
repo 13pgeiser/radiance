@@ -371,6 +371,7 @@ public:
 private:
     friend struct FleetHostFillTestAccess;
     friend struct FleetMemoryTestAccess;
+    friend struct FleetReloadTestAccess;
     friend struct FleetSwapHoldTestAccess;
     struct Model;
 
@@ -2830,7 +2831,8 @@ std::string Fleet::reload() {
             /* Empty members: a name a reload turned back into a model loses its routing in the
              * same lock hold that registers it -- no request can see it registered but unrouted. */
             front_.add(e.name, e.aliases, nf.load_timeout_ms, required, {},
-                       e.cfg.control_vector_slots > 0, e.capabilities, e.cfg.lora);
+                       e.cfg.control_vector_slots > 0, e.capabilities, e.cfg.lora,
+                       e.metadata);
             front_.seed_caps(e.name, caps_cache_.recall(e));
             RAD_INFO("model %s: added", e.name.c_str());
             continue;
@@ -2848,12 +2850,14 @@ std::string Fleet::reload() {
             m->entry = e;
         }
         front_.update(e.name, e.aliases, nf.load_timeout_ms, required,
-                      e.cfg.control_vector_slots > 0, e.capabilities, reconfigured, e.cfg.lora);
+                      e.cfg.control_vector_slots > 0, e.capabilities, reconfigured, e.cfg.lora,
+                      e.metadata);
         front_.seed_caps(e.name, caps_cache_.recall(e));
     }
     /* Virtual ids follow the file: (re)register the ones it names, drop the ones it does not. */
     for (const VirtualEntry& v : nf.virtuals)
-        front_.add(v.name, v.aliases, nf.load_timeout_ms, false, v.members);
+        front_.add(v.name, v.aliases, nf.load_timeout_ms, false, v.members, false, {}, {},
+                   v.metadata);
     for (const VirtualEntry& v : fc_.virtuals)
         if (!std::any_of(nf.virtuals.begin(), nf.virtuals.end(),
                          [&](const VirtualEntry& w) { return w.name == v.name; }) &&
@@ -3543,14 +3547,16 @@ int Fleet::run() {
     for (const ModelEntry& e : fc_.models) {
         const bool required = e.pin || fc_.models.size() == 1;
         front_.add(e.name, e.aliases, fc_.load_timeout_ms, required, {},
-                   e.cfg.control_vector_slots > 0, e.capabilities, e.cfg.lora);
+                   e.cfg.control_vector_slots > 0, e.capabilities, e.cfg.lora,
+                   e.metadata);
         front_.seed_caps(e.name, caps_cache_.recall(e));
         if (required) preload.push_back(e.name);
     }
     /* Virtual ids (docs/MULTIMODEL.md §8.5) join after the models: their members must be entries
      * too, and a virtual name of its own loads nothing until a request routes through it. */
     for (const VirtualEntry& v : fc_.virtuals)
-        front_.add(v.name, v.aliases, fc_.load_timeout_ms, false, v.members);
+        front_.add(v.name, v.aliases, fc_.load_timeout_ms, false, v.members, false, {}, {},
+                   v.metadata);
     front_.set_demand([this](const std::string& n) { demand(n); });
     front_.set_caps_learnt([this](const std::string& n, const std::string& caps) {
         caps_cache_.remember(n, caps);

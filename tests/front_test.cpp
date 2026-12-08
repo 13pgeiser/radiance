@@ -632,6 +632,65 @@ TEST(a_virtual_id_routes_to_the_resident_member) {
     if (!demanded.empty()) CHECK_EQ(demanded.front_or_empty(), "flashnext");
 }
 
+/* metadata (add, update) rides every card of the name and its aliases, from the entry and not the
+ * engine, so cold and resident cards carry the same; a name without it has no field. */
+TEST(cards_carry_the_operator_metadata) {
+    Fixture qwen(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.model_id = "qwen"; }});
+    LoopbackFront lf;
+    Front& front = lf.front;
+    const std::string md = "{\"display_name\":\"Qwen\",\"tags\":[\"chat\"]}";
+    front.add("qwen", {"chat"}, 300, false, {}, false, {}, {}, md);
+    front.add("plain", {}, 300, false);
+    front.add("coding", {}, 300, false, {"qwen"}, false, {}, {}, "{\"display_name\":\"Coding\"}");
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(10);
+    const json want = json::parse(md);
+
+    auto check_cards = [&] {
+        const auto list = client.Get("/v1/models");
+        REQUIRE(list != nullptr);
+        const json data = json::parse(list->body)["data"];
+        for (const char* id : { "qwen", "chat" }) {
+            const json* c = find_card(data, id);
+            CHECK(c != nullptr);
+            if (c) CHECK_EQ((*c)["metadata"], want);
+        }
+        const json* coding = find_card(data, "coding");
+        CHECK(coding != nullptr);
+        if (coding) CHECK_EQ((*coding)["metadata"].value("display_name", ""), "Coding");
+        const json* plain = find_card(data, "plain");
+        CHECK(plain != nullptr);
+        if (plain) CHECK(!plain->contains("metadata"));
+        for (const char* path : { "/v1/models/qwen", "/v1/models/chat" }) {
+            const auto one = client.Get(path);
+            CHECK(one != nullptr);
+            if (!one) continue;
+            const json j = json::parse(one->body, nullptr, false);
+            CHECK_EQ(j.value("id", ""), "qwen");
+            CHECK_EQ(j["metadata"], want);
+        }
+        if (const auto one = client.Get("/v1/models/coding"))
+            CHECK_EQ(json::parse(one->body)["metadata"].value("display_name", ""), "Coding");
+        else CHECK(false);
+        if (const auto one = client.Get("/v1/models/plain"))
+            CHECK(!json::parse(one->body).contains("metadata"));
+        else CHECK(false);
+    };
+    check_cards();   /* cold */
+    front.attach("qwen", {"chat"}, qwen.srv.get());
+    check_cards();   /* resident */
+
+    /* A reload restates it: the new value from then on, and none once it is gone. */
+    front.update("qwen", {"chat"}, 300, false, false, {}, false, {}, "{\"tier\":\"fast\"}");
+    if (const auto one = client.Get("/v1/models/chat"))
+        CHECK_EQ(json::parse(one->body)["metadata"], json::parse("{\"tier\":\"fast\"}"));
+    else CHECK(false);
+    front.update("qwen", {"chat"}, 300, false);
+    if (const auto one = client.Get("/v1/models/qwen"))
+        CHECK(!json::parse(one->body).contains("metadata"));
+    else CHECK(false);
+}
+
 /* The pool is a preference order: its front answers among co-resident members, demand steps
  * over a failed preference whose retry is pending, and an all-failed pool refuses by its front. */
 TEST(a_virtual_id_follows_the_pool_preference_order) {

@@ -76,6 +76,9 @@ struct ModelEntry {
     std::string              capabilities;  /* cold model card, encoded as JSON */
     FlexSpec                 flex;
     ParkSpec                 park;
+    /* `metadata:`, a JSON object as text, or empty: the operator's own notes on the model, which
+     * its /v1/models card carries unchanged. Nothing in the process reads them. */
+    std::string              metadata;
 
     /* The flag list `cfg` was parsed from, without the program name, in a fixed order: server
      * keys, then the model's own and inherited keys sorted by name. Two entries with equal args
@@ -100,6 +103,7 @@ struct VirtualEntry {
     std::string              name;
     std::vector<std::string> aliases;
     std::vector<std::string> members;  /* the pool, in preference order: the front is preferred */
+    std::string              metadata; /* as ModelEntry::metadata */
 };
 
 struct FleetConfig {

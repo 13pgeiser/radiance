@@ -63,9 +63,9 @@ const Replaced kReplaced[] = {
 const char* const kRepeatable[] = { "lora", "allow-host", "trusted-proxy" };
 
 /* The fleet's own keys on a model. `defaults:` may carry every one but aliases, capabilities,
- * pool and cards (read_model_keys). */
+ * pool, cards and metadata (read_model_keys). */
 const char* const kModelFleetKeys[] = { "aliases", "capabilities", "pool", "priority", "pin",
-                                      "ttl", "flex", "park", "cards" };
+                                      "ttl", "flex", "park", "cards", "metadata" };
 
 const char* const kTopKeys[] = { "server", "cards", "memory", "scheduler", "defaults", "models", "groups" };
 
@@ -532,6 +532,8 @@ int Reader::read_model_keys(const Item& sec, bool is_defaults, std::vector<Item>
             if (is_defaults && k == "cards")
                 return fail(it.node, "cards under defaults would pin every model; the top-level "
                                      "cards: names the cards the fleet uses");
+            if (is_defaults && k == "metadata")
+                return fail(it.node, "metadata describes one model; it cannot be a default");
             continue;
         }
         std::string m = misplaced(k, "model");
@@ -555,6 +557,12 @@ int Reader::read_virtual(const Item& ent, const std::vector<Item>& own, FleetCon
             v.aliases = std::move(tmp.aliases);
             continue;
         }
+        if (o.key == "metadata") {
+            ModelEntry tmp;
+            if (int s = read_fleet_key(o, &tmp); s < 0) return s;
+            v.metadata = std::move(tmp.metadata);
+            continue;
+        }
         if (o.key == "pool") {
             if (!o.node.is_seq()) return fail(o.node, o.path + " takes a list of model ids");
             for (Node m : o.node.children()) {
@@ -570,7 +578,7 @@ int Reader::read_virtual(const Item& ent, const std::vector<Item>& own, FleetCon
             continue;
         }
         return fail(o.node, o.path + " belongs to a model; '" + ent.key + "' names a pool, so it "
-                                     "is a virtual id and takes only aliases: and pool:");
+                                     "is a virtual id and takes only aliases:, metadata: and pool:");
     }
     if (v.members.empty())
         return fail(ent.node, ent.path + ": a pooled entry names no pool to route among");
@@ -625,6 +633,13 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
         return RAD_OK;
     }
     if (k == "ttl") return duration(it, &e->ttl_ms);
+    if (k == "metadata") {
+        /* Passed through to the card as JSON, never read: only its shape is checked. */
+        std::vector<Item> keys;
+        if (int s = children(it.node, it.path, &keys); s < 0) return s;
+        e->metadata = keys.empty() ? "" : to_json(it.node).dump();
+        return RAD_OK;
+    }
     if (k == "flex") {
         if (scalar(it.node)) {
             bool on = false;
@@ -1067,10 +1082,14 @@ void print_reference(FILE* to) {
         "  NAME:                                the model id requests name\n"
         "    aliases: [NAME, ...]               more ids for this model\n"
         "    capabilities: {KEY: VALUE, ...}    what its card reports before it first opens\n"
+        "    metadata: {KEY: VALUE}             your own notes on the model, any YAML values;\n"
+        "                                       its /v1/models card carries them as JSON, and\n"
+        "                                       radiance never reads them\n"
         "    pool: [ID, ...]                    no model file: a virtual id. A request naming it\n"
         "                                       goes to whichever listed model is resident;\n"
         "                                       when none is, the list is a preference order\n"
-        "                                       for what to load. Takes only aliases: beside it\n"
+        "                                       for what to load. Takes only aliases: and\n"
+        "                                       metadata: beside it\n"
         "    priority: N                        higher keeps VRAM and takes flex from lower\n"
         "    pin: true|false                    never leaves VRAM\n"
         "    cards: all | [N, ...]              the cards this model may be placed on (all)\n"

@@ -54,6 +54,9 @@ models:
     flex: true            # allow KV pool to flex when sharing cards
     max-num-seqs: 16
     max-model-len: 131072
+    metadata:             # your own notes, on the model's card as-is
+      display_name: Qwen 3.8 27B
+      tags: [chat, coding]
 
   minicpm:
     model: /models/minicpm5-2b-iq8r.rad
@@ -84,6 +87,7 @@ A generator that is not open answers `GET /v1/loras` from its configuration with
 - **Swap Hold (`scheduler.swap-hold`):** Prevents thrashing under mixed traffic by holding a model resident for at least `swap-hold` after serving a request before evicting it for another model.
 - **Live Concurrency Caps (`max-in-flight`):** Set globally under `scheduler.max-in-flight` (`1..4096`; omit for unlimited), or updated live at runtime via `POST /admin/max-in-flight` (global; `0` clears the cap) and `POST /admin/models/:name/max-in-flight` (per-model).
 - **Two Models on One Card:** Possible whenever the sum of fixed footprints fits in VRAM (`gpu-headroom-mib` respected) and `flex: true` is enabled so KV pools share the remaining card memory.
+- **Model Metadata (`metadata:`):** A mapping of your own keys on a model or virtual id, with any YAML values (scalars, lists, mappings). Its `/v1/models` cards, and its aliases' cards, carry it as a top-level `metadata` object, cold, parked or resident alike, so a client can keep display names and hints in the fleet file. Radiance never reads it, a change applies on reload without touching the engine, and it cannot be a default.
 
 ---
 
