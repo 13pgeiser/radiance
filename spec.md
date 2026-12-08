@@ -1599,8 +1599,8 @@ The operational and admin set: `/health`, `/ping`, `/load`, `/version`, `/server
 `/diagnostics`, `/tokenize`, `/detokenize`, `/get_tokenizer_info`, `/reset_prefix_cache`,
 `/v1/loras` (plus `/v1/loras/validate`, `/v1/load_lora_adapter`, `/v1/unload_lora_adapter`),
 `/admin/prefix-cache/save`, `/admin/max-in-flight`, `/admin/control-vector[s]`,
-`DELETE /sessions[/:label]`, and fleet routes `/admin/fleet`, `/admin/reload` and
-`/admin/models/:name/:action`. Methods follow vLLM's:
+`DELETE /sessions[/:label]`, and fleet routes `/admin/fleet`, `/admin/reload`,
+`/admin/reload/check` and `/admin/models/:name/:action`. Methods follow vLLM's:
 `/tokenize` and `/detokenize` are POST (their input is a body), `/reset_prefix_cache` is POST (it
 changes state), and `/ping` takes GET and POST because load balancers differ. `/server_info`
 answers from the one route table.

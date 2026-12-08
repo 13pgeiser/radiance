@@ -192,7 +192,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | **3D Shapes** | `POST /generate`, `POST /send`, `GET /status/:uid` |
 | **Tokenizer & LoRA** | `POST /tokenize`, `POST /detokenize`, `GET /get_tokenizer_info`, `GET /v1/loras`, `POST /v1/load_lora_adapter`, `POST /v1/unload_lora_adapter`, `POST /v1/loras/validate` |
 | **Health & Metrics** | `GET /health`, `GET\|POST /ping`, `GET /load`, `GET /version`, `GET /server_info`, `GET /metrics` (Prometheus), `GET /` (`/dashboard`), `GET /stats`, `GET /graph`, `GET /sessions`, `GET /history` |
-| **Admin & Fleet** | `GET /diagnostics`, `POST /reset_prefix_cache`, `POST /admin/prefix-cache/save`, `POST /admin/max-in-flight`, `GET\|POST /admin/control-vector[s]`, `DELETE /sessions[/:label]`, `GET /admin/fleet`, `POST /admin/reload`, `POST /admin/models/:name/:action` |
+| **Admin & Fleet** | `GET /diagnostics`, `POST /reset_prefix_cache`, `POST /admin/prefix-cache/save`, `POST /admin/max-in-flight`, `GET\|POST /admin/control-vector[s]`, `DELETE /sessions[/:label]`, `GET /admin/fleet`, `POST /admin/reload`, `POST /admin/reload/check`, `POST /admin/models/:name/:action` |
 
 *(Chat, embeddings, images, models, rerank, audio and responses routes are also available without the `/v1` prefix.)*
 

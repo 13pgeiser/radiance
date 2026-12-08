@@ -89,6 +89,7 @@ All fleet admin endpoints require loopback access or a valid API key. The per-mo
 |---|---|
 | `GET /admin/fleet` | Inspect fleet state, resident/parked models, card ledger and queue depths |
 | `POST /admin/reload` | Hot-reload `radiance.yaml` (same as `SIGHUP`) |
+| `POST /admin/reload/check` | Validate a candidate `radiance.yaml`, sent as the request body, with reload's checks against the running fleet; writes nothing and changes nothing. `200 {"models": [ids], "virtual": [names]}`, or `400` with the reason reload would refuse it. Like `--check`, it does not open model files |
 | `POST /admin/max-in-flight` | Set live global concurrency cap (`{"max_in_flight": N}`, `0` clears) |
 | `POST /admin/prefix-cache/save` | Dump resident prefix cache and checkpoints to disk on demand |
 | `POST /admin/models/:name/load` | Explicitly load a model |

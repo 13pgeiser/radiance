@@ -24,6 +24,7 @@
 #include <set>
 #include <condition_variable>
 #include <csignal>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -368,6 +369,7 @@ public:
     int run();
 
 private:
+    friend struct FleetConfigCheckTestAccess;
     friend struct FleetHostFillTestAccess;
     friend struct FleetMemoryTestAccess;
     friend struct FleetSwapHoldTestAccess;
@@ -615,6 +617,10 @@ private:
     std::vector<Resident> residents(const Model* except);
     void   reap();
     void   ttl_tick();
+    /* Why reload would refuse `text` as the fleet's file, or empty with it parsed into *out;
+     * `origin` names the text in messages. Changes nothing: reload acts on it and
+     * POST /admin/reload/check answers with it. */
+    std::string check(const std::string& text, const std::string& origin, FleetConfig* out);
     std::string reload();
     void   stop_all();
     void   add_routes();
@@ -2752,9 +2758,13 @@ void Fleet::ttl_tick() {
     }
 }
 
-std::string Fleet::reload() {
-    FleetConfig nf;
-    if (fleet::load(fc_.path, &nf) != RAD_OK) return "the file does not load (see the log)";
+std::string Fleet::check(const std::string& text, const std::string& origin, FleetConfig* out) {
+    FleetConfig& nf = *out;
+    {
+        LogErrors errors;
+        if (fleet::parse(text, origin, &nf) != RAD_OK)
+            return "the file does not load: " + errors.text();
+    }
     if (const std::string u = unsupported(nf); !u.empty())
         return "this build does not act on " + u + " yet";
     const Config& a = fc_.models.front().cfg;
@@ -2794,6 +2804,15 @@ std::string Fleet::reload() {
         if (std::find(cards_.begin(), cards_.end(), c) == cards_.end())
             return "memory.card-headroom-mib names card " + std::to_string(c) +
                    ", which is not a card this fleet uses";
+    return {};
+}
+
+std::string Fleet::reload() {
+    std::string text;
+    if (!read_file_bytes(fc_.path, &text))
+        return fc_.path + ": cannot read the configuration: " + std::strerror(errno);
+    FleetConfig nf;
+    if (std::string r = check(text, fc_.path, &nf); !r.empty()) return r;
     if (nf.log_set) log_set_level(nf.log);
     /* Work in flight finishes first. */
     for (auto& m : models_) {
@@ -3348,6 +3367,24 @@ void Fleet::add_routes() {
         const auto r = run_cmd([this] { return reload(); }, 3600000);
         if (!r.second.empty()) return bad(q, 400, "reload refused: " + r.second);
         return ok({ { "reloaded", view().path } });
+    });
+    /* What reload would make of the body as the file, without writing it or touching the fleet:
+     * the models and virtual names it would serve, or reload's refusal. The body is the YAML
+     * itself. */
+    front_.route("POST", "/admin/reload/check", [this, guard, ok, bad, run_cmd](const server::HttpRequest& q) {
+        if (auto g = guard(q)) return *g;
+        auto out = std::make_shared<json>(json{ { "models", json::array() }, { "virtual", json::array() } });
+        const auto r = run_cmd([this, out, text = q.body] {
+            FleetConfig nf;
+            const std::string why = check(text, "<request body>", &nf);
+            if (why.empty()) {
+                for (const ModelEntry& e : nf.models) (*out)["models"].push_back(e.name);
+                for (const VirtualEntry& v : nf.virtuals) (*out)["virtual"].push_back(v.name);
+            }
+            return why;
+        }, 600000);
+        if (!r.second.empty()) return bad(q, 400, "reload refused: " + r.second);
+        return ok(*out);
     });
 }
 

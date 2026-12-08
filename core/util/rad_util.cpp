@@ -83,6 +83,10 @@ EngineScope::~EngineScope() {
     g_model = prev_model_;
 }
 
+static thread_local std::string* g_errors = nullptr;
+LogErrors::LogErrors() : prev_(g_errors) { g_errors = &text_; }
+LogErrors::~LogErrors() { g_errors = prev_; }
+
 static std::atomic<uint64_t> g_last_line_ns{0};
 uint64_t log_last_line_ns() { return g_last_line_ns.load(std::memory_order_relaxed); }
 
@@ -151,6 +155,10 @@ void log_emit(Log l, const char* file, int line, const char* fmt, ...) {
     else
         fprintf(stderr, "%s%s%s%s %s\n", col, level_tag(l), rank, rst, msg);
     g_last_line_ns.store(rad_mono_ns(), std::memory_order_relaxed);
+    if (l == Log::Error && g_errors) {
+        if (!g_errors->empty()) *g_errors += "; ";
+        *g_errors += msg;
+    }
 }
 
 void fatal(const char* fmt, ...) {

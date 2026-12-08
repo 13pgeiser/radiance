@@ -94,6 +94,20 @@ private:
     const char* prev_model_;
 };
 
+/* The Error lines this thread logs while one lives, joined by "; ", for a caller that answers
+ * with the reason as well as logging it (a fleet reload refused over HTTP). */
+class LogErrors {
+public:
+    LogErrors();
+    ~LogErrors();
+    LogErrors(const LogErrors&) = delete;
+    LogErrors& operator=(const LogErrors&) = delete;
+    const std::string& text() const { return text_; }
+private:
+    std::string  text_;
+    std::string* prev_;
+};
+
 #define RAD_LOG(lvl, ...)                                                        \
     do { if ((int)::rad::Log::lvl <= (int)::rad::log_level())                     \
              ::rad::log_emit(::rad::Log::lvl, __FILE__, __LINE__, __VA_ARGS__); } while (0)
