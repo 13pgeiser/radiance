@@ -792,13 +792,12 @@ std::optional<HttpResponse> Front::cold_loras(const std::string& model) {
         if (!generator) return std::nullopt;
         lora = r->lora;
     }
-    /* What Engine::gen_lora_names answers after a fresh load: the files under --lora-dir and the
+    /* What Engine::gen_loras answers after a fresh load: the files under --lora-dir and the
      * adapters --lora names. Runtime loads and unloads (/v1/load_lora_adapter) are not seen. */
-    std::set<std::string> names = lora::discovered_adapters(lora.dir);
-    for (const auto& [name, path] : lora.adapters) names.insert(name);
-    json data = json::array();
-    for (const std::string& n : names) data.push_back({{"id", n}, {"object", "lora"}});
-    return HttpResponse::json_body(200, json{{"object", "list"}, {"data", std::move(data)}}.dump());
+    std::map<std::string, std::string> adapters = lora::discovered_adapters(lora.dir);
+    for (const auto& [name, path] : lora.adapters) adapters[name] = path;
+    return HttpResponse::json_body(
+        200, json{{"object", "list"}, {"data", lora::listing(adapters)}}.dump());
 }
 
 /* A re-tune or deletion of a control vector. Uploads die with the model, so a model that is not

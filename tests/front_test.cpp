@@ -184,11 +184,16 @@ TEST(a_generator_lists_its_adapter_files_without_waking) {
     std::filesystem::create_directories(dir + "/style");
     for (const char* f : {"/detail.safetensors", "/style/ink.safetensors", "/notes.txt"})
         std::ofstream(dir + f) << "x";
+    /* Each adapter's own facts beside it: one well formed, one not, and `named` without. */
+    std::ofstream(dir + "/detail.metadata.json") << R"({"model_name":"Detail","base_model":"SDXL 1.0","notes":"x"})";
+    std::ofstream(dir + "/style/ink.metadata.json") << "{not json";
     LoraConfig lora;
     lora.dir = dir;
     lora.adapters = {{"named", "/elsewhere/named.safetensors"}};
-    Fixture model(Fixture::Tweak{[](ServerOptions& options, Deps&) {
-        options.gen_lora_names = [] { return std::vector<std::string>{"open"}; };
+    Fixture model(Fixture::Tweak{[dir](ServerOptions& options, Deps&) {
+        options.gen_loras = [dir] {
+            return std::map<std::string, std::string>{{"open", dir + "/detail.safetensors"}};
+        };
     }});
     Front front(TransportOptions{}, 0);
     front.add("painter", {}, 20, false, {}, false, R"({"image_generation":true})", lora);
@@ -212,6 +217,10 @@ TEST(a_generator_lists_its_adapter_files_without_waking) {
         CHECK_EQ(data[1]["id"], "named");
         CHECK_EQ(data[2]["id"], "style/ink");
         CHECK_EQ(data[0]["object"], "lora");
+        CHECK_EQ(data[0]["metadata"].dump(),
+                 R"({"model_name":"Detail","base_model":"SDXL 1.0","notes":"x"})");
+        CHECK(!data[1].contains("metadata"));
+        CHECK(!data[2].contains("metadata"));
     }
     CHECK_EQ(demanded, 0);
     /* A model not known to generate is asked, as a loaded one would answer for itself. */
@@ -221,7 +230,9 @@ TEST(a_generator_lists_its_adapter_files_without_waking) {
     front.attach("painter", {}, model.srv.get());
     const auto open = list("painter");
     REQUIRE_EQ(open.status, 200);
-    CHECK_EQ(json::parse(open.body)["data"][0]["id"], "open");
+    const json opened = json::parse(open.body)["data"][0];
+    CHECK_EQ(opened["id"], "open");
+    CHECK_EQ(opened["metadata"]["model_name"], "Detail");
 }
 
 TEST(slot_changes_do_not_bring_a_model_back_but_an_upload_does) {

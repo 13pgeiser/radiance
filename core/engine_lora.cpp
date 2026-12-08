@@ -450,7 +450,10 @@ int Engine::lora_unload(const std::string& name, std::string* err, int* in_fligh
 }
 
 std::vector<std::string> Engine::lora_names() const {
-    return lora_gen_ ? gen_lora_names() : lora_table_.names();
+    if (!lora_gen_) return lora_table_.names();
+    std::vector<std::string> names;
+    for (const auto& [name, path] : gen_loras()) names.push_back(name);
+    return names;
 }
 
 /* ================================================================== generator adapters */
@@ -536,7 +539,7 @@ int Engine::gen_lora_start() {
         }
     }
     if (!cfg_.lora.dir.empty())
-        RAD_INFO("lora: requests may name the %zu adapter files under %s", gen_lora_names().size(),
+        RAD_INFO("lora: requests may name the %zu adapter files under %s", gen_loras().size(),
                  cfg_.lora.dir.c_str());
     return RAD_OK;
 }
@@ -630,13 +633,13 @@ int Engine::snapshot_gen_adapter(const std::string& path,
     return RAD_OK;
 }
 
-std::vector<std::string> Engine::gen_lora_names() const {
+std::map<std::string, std::string> Engine::gen_loras() const {
     auto n = lora::discovered_adapters(cfg_.lora.dir);
     const std::lock_guard lock(lora_lib_mu_);
     for (const auto& [name, entry] : lora_lib_)
-        if (!entry.revision) n.insert(name);
+        if (!entry.revision) n[name] = entry.path;
     for (const auto& name : unloaded_gen_adapters_) n.erase(name);
-    return std::vector<std::string>(n.begin(), n.end());
+    return n;
 }
 
 int Engine::gen_lora_acquire(const std::vector<LoraUse>& uses_in, int32_t* slot,

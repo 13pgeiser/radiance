@@ -6,6 +6,7 @@
 #include "clef.h"
 #include "front.h"
 #include "laya.h"
+#include "lora/library.h"
 #include "mica.h"
 #include "rad_laya.h"
 #include "json_partial.h"
@@ -2624,16 +2625,15 @@ HttpResponse Server::handle_validate_loras(const HttpRequest& req) {
 
 /* A generator's adapter files: what `loras` and <lora:...> tags may name. */
 HttpResponse Server::handle_loras(const HttpRequest& req) {
-    if (!opt_.gen_lora_names) {
+    if (!opt_.gen_loras) {
         return error_response(
             err_not_found("", "this server takes no adapters in image or video requests (--lora, "
                               "--lora-dir)"),
             req.peer);
     }
-    json data = json::array();
-    for (const std::string& n : opt_.gen_lora_names()) data.push_back({ { "id", n }, { "object", "lora" } });
     metrics_.observe_http(200);
-    return HttpResponse::json_body(200, json_dump(json{ { "object", "list" }, { "data", std::move(data) } }));
+    return HttpResponse::json_body(
+        200, json_dump(json{ { "object", "list" }, { "data", lora::listing(opt_.gen_loras()) } }));
 }
 
 /* Runtime LoRA admin, vLLM's routes and bodies: {"lora_name", "lora_path"} to load, {"lora_name"}

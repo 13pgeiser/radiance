@@ -1,9 +1,12 @@
 /* lora/library.cpp -- see library.h. */
 #include "lora/library.h"
+#include "rad_internal.h"
 
 #include <cctype>
 #include <dirent.h>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <sys/stat.h>
 #include <vector>
 
@@ -32,8 +35,8 @@ std::string discovered_path(const std::string& dir, const std::string& name) {
     return file.string();
 }
 
-std::set<std::string> discovered_adapters(const std::string& directory) {
-    std::set<std::string> n;
+std::map<std::string, std::string> discovered_adapters(const std::string& directory) {
+    std::map<std::string, std::string> n;
     if (!directory.empty()) {
         /* Two levels: the directory and its subdirectories, as a UI's lora folder is laid out. */
         std::vector<std::string> dirs{ "" };
@@ -51,13 +54,47 @@ std::set<std::string> discovered_adapters(const std::string& directory) {
                 const size_t k = fn.size();
                 if (k > 12 && fn.compare(k - 12, 12, ".safetensors") == 0) {
                     const std::string stem = p.substr(0, p.size() - 12);
-                    if (!discovered_path(directory, stem).empty()) n.insert(stem);
+                    std::string path = discovered_path(directory, stem);
+                    if (!path.empty()) n.emplace(stem, std::move(path));
                 }
             }
             closedir(d);
         }
     }
     return n;
+}
+
+/* Read on every listing, as the directory is. */
+static Json sidecar(const std::string& adapter) {
+    constexpr uintmax_t max_bytes = 1 << 20;
+    std::filesystem::path p(adapter);
+    if (p.extension() != ".safetensors") return {};
+    p.replace_extension(".metadata.json");
+    std::error_code ec;
+    const uintmax_t bytes = std::filesystem::file_size(p, ec);
+    if (ec) return {};
+    if (bytes > max_bytes) {
+        RAD_WARN("lora: %s is over %ju bytes; listed without its metadata", p.c_str(), max_bytes);
+        return {};
+    }
+    std::ostringstream text;
+    text << std::ifstream(p).rdbuf();
+    Json j = Json::parse(text.str(), nullptr, false);
+    if (!j.is_object()) {
+        RAD_WARN("lora: %s is not a JSON object; listed without its metadata", p.c_str());
+        return {};
+    }
+    return j;
+}
+
+Json listing(const std::map<std::string, std::string>& adapters) {
+    Json data = Json::array();
+    for (const auto& [name, path] : adapters) {
+        Json entry = { { "id", name }, { "object", "lora" } };
+        if (Json metadata = sidecar(path); !metadata.is_null()) entry["metadata"] = std::move(metadata);
+        data.push_back(std::move(entry));
+    }
+    return data;
 }
 
 }  /* namespace lora */

@@ -512,7 +512,7 @@ public:
      * a structural rank bound above capacity fail; an uncached acquire may wait for its CPU work. */
     int gen_lora_validate(const std::vector<LoraUse>& uses, std::string* err);
     /* The adapter files a generator request may name: --lora's and those under --lora-dir. */
-    std::vector<std::string> gen_lora_names() const;
+    std::map<std::string, std::string> gen_loras() const; // Adapter name to file.
     /* Test hook: advance the step-loop epoch when serve() is not running so slot cooling completes. */
     void test_advance_lora_epoch(uint64_t n = lora::kSlotCoolRounds) {
         lora_epoch_.fetch_add(n, std::memory_order_acq_rel);

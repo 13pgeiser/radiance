@@ -5685,7 +5685,7 @@ int Engine::run_server() {
             for (const auto& [name, weight] : choices) uses.push_back({name, weight});
             return gen_lora_validate(uses, err);
         };
-        o.gen_lora_names = [this] { return gen_lora_names(); };
+        o.gen_loras = [this] { return gen_loras(); };
         o.lora_load = [this](const std::string& n, const std::string& d, std::string* e) {
             return lora_load(n, d, e);
         };

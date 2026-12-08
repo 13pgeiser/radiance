@@ -255,10 +255,10 @@ struct ServerOptions {
     std::string control_vector_variant;
     /* A generator's adapters (Engine::gen_lora_acquire): the images and videos endpoints' `loras`
      * and <lora:...> tags get a slot holding that combination, a hold on it and a note on what was
-     * left out; `gen_lora_names` is GET /v1/loras. Unset without adapters. */
+     * left out; `gen_loras` (name to file) is GET /v1/loras. Unset without adapters. */
     std::function<int(const std::vector<std::pair<std::string, double>>&, int32_t*,
                       std::shared_ptr<void>*, std::string*, std::string*)> gen_lora_acquire;
-    std::function<std::vector<std::string>()> gen_lora_names;
+    std::function<std::map<std::string, std::string>()> gen_loras;
     std::function<int(const std::vector<std::pair<std::string, double>>&, std::string*)> gen_lora_validate;
 
     std::string api_key;
