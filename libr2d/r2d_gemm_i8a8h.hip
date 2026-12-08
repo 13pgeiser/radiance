@@ -61,8 +61,12 @@
 namespace {
 
 /* IQ8R's scale group along K: one fold a 256 of K, and the bound that makes a group's int32 sum an
- * f32 libref can hold exactly. */
+ * f32 libref can hold exactly. The narrow form is the same arithmetic a 128 of K at a time, which is
+ * what the retrieval FFNs store (`codes=i8 group=128 scale=bf16 transform=fwht128`, one bf16 level
+ * instead of the joined u8/bf16 pair): a group's 128 int8 products still sum inside an i32, so the
+ * fold is libref's either way and only the number of groups changes. */
 constexpr int kIQ8RGroup = 256;
+constexpr int kIQ8RGroupNarrow = 128;
 
 /* libref's fold, one group of one output. `sub` is the group's int32 dot sum. */
 __device__ __forceinline__ float iq8r_fold(float acc, int32_t sub, float sa, float sb) {
@@ -111,7 +115,7 @@ __device__ __forceinline__ void ld16_i8(const int8_t* __restrict__ p, uint32_t* 
  * activation rows come from LDS, so the weight dword is reused MT times, and a block covers
  * (NTHR/32) * (32/KL) weight rows.
  */
-template <int MT, int KL, int NTHR, bool ALIGN16>
+template <int GRP, int MT, int KL, int NTHR, bool ALIGN16>
 __global__ __launch_bounds__(NTHR) void gemm_i8_decode_kernel(
     const int8_t* __restrict__ A, const float* __restrict__ AS, const int8_t* __restrict__ B,
     const uint16_t* __restrict__ BS, uint16_t* __restrict__ Y, int M, int N, int K, int a_ld,
@@ -119,9 +123,9 @@ __global__ __launch_bounds__(NTHR) void gemm_i8_decode_kernel(
     constexpr int kWaves    = NTHR / kWave;
     constexpr int kRowsWave = kWave / KL;
     constexpr int kRowsBlk  = kWaves * kRowsWave;
-    constexpr int kSteps    = kIQ8RGroup / (KL * 16);      /* 2 */
-    constexpr int kRowW     = kIQ8RGroup / 4;              /* dwords of a staged activation row */
-    constexpr int kUnits    = kIQ8RGroup / 16;             /* 16-code units a row */
+    constexpr int kSteps    = GRP / (KL * 16);             /* a group's 16-code steps a lane */
+    constexpr int kRowW     = GRP / 4;                     /* dwords of a staged activation row */
+    constexpr int kUnits    = GRP / 16;                    /* 16-code units a row */
 
     __shared__ __align__(16) uint32_t sA[MT][kRowW];
 
@@ -140,7 +144,7 @@ __global__ __launch_bounds__(NTHR) void gemm_i8_decode_kernel(
 #pragma unroll
     for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
 
-    const int ngrp = K / kIQ8RGroup;
+    const int ngrp = K / GRP;
 
     /* At one token the arm is the weight stream and nothing else, so it keeps the next group's lane
      * slice in flight while the current one's dots retire: the stream is 128 B a group a row, too
@@ -149,8 +153,8 @@ __global__ __launch_bounds__(NTHR) void gemm_i8_decode_kernel(
 #define R2D_IQ8R_SLICE(gg, bw_, aw_)                                                       \
     _Pragma("unroll") for (int s_ = 0; s_ < kSteps; ++s_) {                                 \
         const int k_ = s_ * (KL * 16) + kl * 16;                                            \
-        ld16_i8<ALIGN16>(b_row + (size_t)(gg) * kIQ8RGroup + k_, bw_[s_]);                   \
-        ld16_i8<ALIGN16>(A + (size_t)(gg) * kIQ8RGroup + k_, aw_[s_]);                        \
+        ld16_i8<ALIGN16>(b_row + (size_t)(gg) * GRP + k_, bw_[s_]);                         \
+        ld16_i8<ALIGN16>(A + (size_t)(gg) * GRP + k_, aw_[s_]);                             \
     }
     uint32_t bw[kSteps][4], aw[kSteps][4];
     if constexpr (MT == 1) {
@@ -192,7 +196,7 @@ __global__ __launch_bounds__(NTHR) void gemm_i8_decode_kernel(
             const int c  = idx % kUnits;
             const int rr = (r < M) ? r : (M - 1);
             uint32_t d[4];
-            ld16_i8<ALIGN16>(A + (size_t)rr * a_ld + g * kIQ8RGroup + c * 16, d);
+            ld16_i8<ALIGN16>(A + (size_t)rr * a_ld + g * GRP + c * 16, d);
             *(r2d_u32x4*)(&sA[r][c * 4]) = r2d_u32x4{ d[0], d[1], d[2], d[3] };
         }
         __syncthreads();
@@ -204,7 +208,7 @@ __global__ __launch_bounds__(NTHR) void gemm_i8_decode_kernel(
             for (int s = 0; s < kSteps; ++s) {
                 const int k = s * (KL * 16) + kl * 16;
                 uint32_t bw[4];
-                ld16_i8<ALIGN16>(b_row + g * kIQ8RGroup + k, bw);
+                ld16_i8<ALIGN16>(b_row + g * GRP + k, bw);
 #pragma unroll
                 for (int m = 0; m < MT; ++m) {
                     const r2d_u32x4 aw = *(const r2d_u32x4*)(&sA[m][k / 4]);
@@ -251,7 +255,7 @@ constexpr int kTileStageK = 128;                              /* codes a stage *
 constexpr int kTileStageW = kTileStageK / 4 + 4;              /* dwords a row, padded */
 constexpr int kTileUnits  = kTileStageK / 16;                 /* 16-code units a row */
 
-template <bool ALIGN16, class Ep>
+template <int GRP, bool ALIGN16, class Ep>
 __global__ __launch_bounds__(r2d::kTileThreads) R2D_WAVES(2) void gemm_i8_tile_kernel(
     const int8_t* __restrict__ A, const float* __restrict__ AS, const int8_t* __restrict__ B,
     const uint16_t* __restrict__ BS, uint16_t* __restrict__ Y, int M, int N, int K, int a_ld,
@@ -279,15 +283,15 @@ __global__ __launch_bounds__(r2d::kTileThreads) R2D_WAVES(2) void gemm_i8_tile_k
 #pragma unroll
         for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
 
-    const int ngrp = K / kIQ8RGroup;
+    const int ngrp = K / GRP;
     for (int g = 0; g < ngrp; ++g) {
 #pragma unroll
         for (int i = 0; i < 4; ++i)
 #pragma unroll
             for (int j = 0; j < 8; ++j) iacc[i][j] = 0;
 
-        for (int s = 0; s < kIQ8RGroup / kTileStageK; ++s) {
-            const int k0 = g * kIQ8RGroup + s * kTileStageK;
+        for (int s = 0; s < GRP / kTileStageK; ++s) {
+            const int k0 = g * GRP + s * kTileStageK;
             for (int idx = tid; idx < r2d::kTileTM * kTileUnits; idx += r2d::kTileThreads) {
                 const int r = idx / kTileUnits;
                 const int c = idx % kTileUnits;
@@ -379,14 +383,19 @@ static inline long long r2d_scale_pitch(const RadTensor* s, long long group) {
 
 }  /* namespace */
 
-/* gemm_nt_q's schema: [a, a_scale, b, b_scale, y] (a_sum and b_ref absent). */
-extern "C" int r2d_rad_gemm_i8a8h(const RadArgs* a, RadStream stream) {
+/* gemm_nt_q's schema: [a, a_scale, b, b_scale, y] (a_sum and b_ref absent). One body, two rows: the
+ * wide group (256, IQ8R's trunk form) and the narrow one (128, the retrieval FFNs' single bf16
+ * level). Both arms are the same arithmetic a group at a time, so GRP is a template parameter and
+ * nothing else differs. */
+template <int GRP>
+static int gemm_i8a8h_apply(const RadArgs* a, RadStream stream) {
     if (!a) return R2D_NO(RAD_E_INVAL);
     const char* dt = r2d_gets(a, "dtype");
     if (!dt || std::strcmp(dt, "i8a8h") != 0) return R2D_NO(RAD_E_DTYPE);
     /* The group is part of the arithmetic (one fold a group, and the bound that keeps a group's sum
-     * an f32), so it is not a parameter this row can vary. */
-    if (r2d_geti_or(a, "group", 0) != kIQ8RGroup) return R2D_NO(RAD_E_UNSUPPORTED);
+     * an f32), so it is not a parameter a row can vary: each row answers its own and refuses the
+     * other. */
+    if (r2d_geti_or(a, "group", 0) != GRP) return R2D_NO(RAD_E_UNSUPPORTED);
     /* The unclaimed bands: a stored form of several parts, a scale grid over rows, a trellis. */
     if (r2d_geti_or(a, "pb1", 0) || r2d_geti_or(a, "pb2", 0) || r2d_geti_or(a, "w_rb", 0) ||
         r2d_geti_or(a, "split_n", 0))
@@ -410,8 +419,8 @@ extern "C" int r2d_rad_gemm_i8a8h(const RadArgs* a, RadStream stream) {
     const long long N = r2d_geti_or(a, "N", B->rank >= 2 ? r2d_dim(B, (int)B->rank - 2) : 0);
     const long long K = r2d_geti_or(a, "K", B->rank >= 2 ? r2d_dim(B, (int)B->rank - 1) : 0);
     if (N < 1 || K < 1 || N > 0x7fffffffLL || K > 0x7fffffffLL) return R2D_NO(RAD_E_SHAPE);
-    if ((K % kIQ8RGroup) != 0) return R2D_NO(RAD_E_SHAPE);
-    const long long ng = K / kIQ8RGroup;
+    if ((K % GRP) != 0) return R2D_NO(RAD_E_SHAPE);
+    const long long ng = K / GRP;
 
     const long long ynel = r2d_numel(Y);
     if (ynel < N || (ynel % N) != 0) return R2D_NO(RAD_E_SHAPE);
@@ -456,11 +465,11 @@ extern "C" int r2d_rad_gemm_i8a8h(const RadArgs* a, RadStream stream) {
             const dim3 grid((unsigned)((iN + kRows - 1) / kRows));                               \
             const dim3 block((unsigned)(NTHR));                                                  \
             if (aligned16) {                                                                     \
-                gemm_i8_decode_kernel<MTV, kDecKL, NTHR, true><<<grid, block, 0, st>>>(           \
+                gemm_i8_decode_kernel<GRP, MTV, kDecKL, NTHR, true><<<grid, block, 0, st>>>(      \
                     Ap, Sp, Bp, Bq, Yp, iM, iN, iK, (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld,  \
                     (int)bs_ld);                                                                 \
             } else {                                                                             \
-                gemm_i8_decode_kernel<MTV, kDecKL, NTHR, false><<<grid, block, 0, st>>>(          \
+                gemm_i8_decode_kernel<GRP, MTV, kDecKL, NTHR, false><<<grid, block, 0, st>>>(     \
                     Ap, Sp, Bp, Bq, Yp, iM, iN, iK, (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld,  \
                     (int)bs_ld);                                                                 \
             }                                                                                    \
@@ -479,15 +488,25 @@ extern "C" int r2d_rad_gemm_i8a8h(const RadArgs* a, RadStream stream) {
                         (unsigned)((M + r2d::kTileTM - 1) / r2d::kTileTM));
         const dim3 block((unsigned)r2d::kTileThreads);
         if (aligned16) {
-            gemm_i8_tile_kernel<true, r2d::StorePlain><<<grid, block, 0, st>>>(
+            gemm_i8_tile_kernel<GRP, true, r2d::StorePlain><<<grid, block, 0, st>>>(
                 Ap, Sp, Bp, Bq, Yp, iM, iN, iK, (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld,
                 (int)bs_ld, r2d::StorePlain{});
         } else {
-            gemm_i8_tile_kernel<false, r2d::StorePlain><<<grid, block, 0, st>>>(
+            gemm_i8_tile_kernel<GRP, false, r2d::StorePlain><<<grid, block, 0, st>>>(
                 Ap, Sp, Bp, Bq, Yp, iM, iN, iK, (int)a_ld, (int)b_ld, (int)y_ld, (int)as_ld,
                 (int)bs_ld, r2d::StorePlain{});
         }
     }
 
     return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
+}
+
+/* IQ8R's trunk form: one u8 and one bf16 scale a 256 of K, joined by r2d_layout.cpp. */
+extern "C" int r2d_rad_gemm_i8a8h(const RadArgs* a, RadStream stream) {
+    return gemm_i8a8h_apply<kIQ8RGroup>(a, stream);
+}
+
+/* The retrieval FFNs' form: one bf16 scale a 128 of K and a 128-wide rotation. */
+extern "C" int r2d_rad_gemm_i8a8h_g128(const RadArgs* a, RadStream stream) {
+    return gemm_i8a8h_apply<kIQ8RGroupNarrow>(a, stream);
 }

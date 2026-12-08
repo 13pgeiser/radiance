@@ -52,6 +52,20 @@ static const RadConstraint cGemmIq8r[] = {
     C_GE("M", 1), C_GE("N", 1),
 };
 
+/* gemm_nt_q at dtype i8a8h, group 128: the retrieval FFNs' narrow form, one bf16 scale a (row, 128
+ * of K) and a 128-wide rotation (libquant `codes=i8 group=128 scale=bf16 transform=fwht128`, which
+ * is what Qwen3-Embedding's FFN recipe states). One level instead of IQ8R's joined u8/bf16 pair, so
+ * no layout adapter is needed: the stored plane is already the bf16 the kernel reads. A group's 128
+ * int8 products still sum inside an i32, so the fold is libref's and only the count of folds
+ * changes. Nothing else implements this op band on RDNA2 -- libgeneric has no gemm_nt_q row -- so a
+ * container stored this way has no fallback. */
+static const RadConstraint cGemmIq8r128[] = {
+    C_IN("dtype", "i8a8h"),
+    C_EQ("group", 128),
+    C_DIV("K", 128),
+    C_GE("M", 1), C_GE("N", 1),
+};
+
 /* gemm_nt_bias, the op a vision tower is made of: the same tile with the bias, the activation and
  * the residual in the store. Both activations the schema names are instantiated, and the bias
  * stream may be the checkpoint's bf16 or a converted container's f32, so nothing about the op is
@@ -299,6 +313,17 @@ static const RadKernelInfo kKernels[] = {
                    "256 of K) -> bf16 y; libref's bytes in both arms",
                    R2D_PRIO, cGemmIq8r,
                    r2d_rad_gemm_i8a8h, nullptr, r2d_rad_layout_iq8r, r2d_rad_relayout_iq8r,
+                   r2d_shape_gemm_i8a8h, nullptr),
+
+    ROW_DEV_NOTUNE("r2d_gemm_i8a8h_g128", "gemm_nt_q", "gemm",
+                   "RDNA2 wave32 w8a8 retrieval GEMM at group 128: int8 codes both sides, one "
+                   "v_dot4_i32_i8 sub-sum per 128 of K folded once with the activation's f32 and "
+                   "the weight's bf16 scale; the same two arms as the IQ8R row",
+                   "dtype=i8a8h, group=128, K a multiple of 128, any M and N",
+                   "i8 a and i8 b codes, f32 a_scale per (row, 128 of K), bf16 b_scale per (row, "
+                   "128 of K) -> bf16 y; libref's bytes in both arms",
+                   R2D_PRIO, cGemmIq8r128,
+                   r2d_rad_gemm_i8a8h_g128, nullptr, nullptr, nullptr,
                    r2d_shape_gemm_i8a8h, nullptr),
 
     ROW_DEV_NOTUNE("r2d_gemm_bias_bf16", "gemm_nt_bias", "gemm",

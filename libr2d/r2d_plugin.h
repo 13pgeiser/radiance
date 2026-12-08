@@ -14,6 +14,7 @@ int r2d_shape_gemm_bf16(const RadParam*, int, int, RadOpdDesc*);
 
 /* --- the w8a8 trunk GEMM (r2d_gemm_i8a8h.hip, r2d_layout.cpp) --- */
 int r2d_rad_gemm_i8a8h(const RadArgs*, RadStream);
+int r2d_rad_gemm_i8a8h_g128(const RadArgs*, RadStream);
 int r2d_shape_gemm_i8a8h(const RadParam*, int, int, RadOpdDesc*);
 int r2d_rad_layout_iq8r(const RadParam*, int, int, const RadEncoding*, const int*,
                         const RadTensor*, int, RadLayout*);

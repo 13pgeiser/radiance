@@ -34,6 +34,7 @@ tile is loaded by the lanes that read it, behind a barrier.
 |---|---|---|
 | `gemm_nt` | `r2d_gemm_bf16` | `dtype=bf16`, any `M`, `N`, `K` |
 | `gemm_nt_q` | `r2d_gemm_i8a8h` | `dtype=i8a8h`, `group=256`, `K % 256 == 0`, any `M`, `N`; int8 codes both sides, one f32 scale per (row, 256) for the activation and one bf16 a row for the weight |
+| `gemm_nt_q` | `r2d_gemm_i8a8h_g128` | the same two arms at `group=128`, `K % 128 == 0`: the retrieval FFNs' form, one f32 activation scale and one bf16 weight scale per (row, 128 of K) and no second scale level to join |
 | `gemm_nt_bias` | `r2d_gemm_bias_bf16` | `dtype=bf16`, `act` none/`gelu`/`gelu_tanh`, bf16 or f32 bias, any `M`, `N`, `K`, `res` may be `y` |
 | `attn_paged` | `r2d_attn_paged_h64` / `_h128` / `_h256` | `q_dtype=bf16`, `kv_dtype=bf16`, head 64/128/256, any `gqa`, `block_size`, `q_len`; causal, sliding window, ragged `cu_seqlens` |
 | `attn_paged` | `r2d_attn_paged_i8` | the same over the int8 cache: `kv_dtype=i8`, head 64/128/256, the key's codes widened by the scale its own row carries |
@@ -71,6 +72,15 @@ a prefill chunk:
   32-element K stage with a 20-dword stride, whose rows land on banks 20 apart -- distinct in their
   low five bits for the 8 rows a lane group reads -- so neither fetch replays. One lane does 256
   MACs for 48 LDS dwords.
+
+`r2d_gemm_i8a8h_g128` is `r2d_gemm_i8a8h` with `GRP` = 128: the group is a template parameter, so
+the tile stages one 128-code group and folds between stages instead of two, and the decode arm's lane
+slice is a single 16-code step. A group's 128 int8 products still sum inside an i32, so the fold is
+libref's to the bit -- `rad-kbench` measures 0.000e+00 over every `M` a Qwen3-Embedding container
+declares. It is what serves `w8a8_ffn_fwht128` (`codes=i8 group=128 scale=bf16 transform=fwht128`),
+the FFN-only quantisation Qwen3-Embedding, Qwen3-Reranker and Nemotron-3.5-Embed ship recipes for;
+nothing else implements `gemm_nt_q` on RDNA2 -- libgeneric has no row for the op -- so without this
+one such a container cannot start at all.
 
 `r2d_gemm_bias_bf16` is the same tile over a different store, and it is what a vision tower is
 made of: every linear of a Qwen-VL block is `gemm_nt_bias`, and the residual is usually the
