@@ -105,6 +105,14 @@ int chain_asks(void* stream, const void* src, void* dst, uint64_t bytes, unsigne
  * launch finds there skips on it (tests/device_test.cpp). */
 int chains(void* stream);
 
+/* Whether RADIANCE_AQL_CHAIN=0 disabled chained launches at the AQL stream layer while keeping
+ * kernel arguments in VRAM and leaving rad_dev_chain_enabled() intact for lane-0 prefetching. */
+bool chain_env_off();
+
+/* Whether the AQL backend keeps kernel arguments in pinned host memory on every device without
+ * RADIANCE_AQL_HOST_CHAIN=1, preventing streams from chaining even if the engine asks for it. */
+bool host_kargs_blocks_chain();
+
 }  // namespace aql
 }  // namespace rad
 

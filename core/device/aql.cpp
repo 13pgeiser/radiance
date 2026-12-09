@@ -2049,7 +2049,7 @@ int a_stream_create(RadStream* out, int high_priority) {
     *reinterpret_cast<volatile uint64_t*>(s->chain_ctr) = 0;
     {
         const char* hc = std::getenv("RADIANCE_AQL_HOST_CHAIN");
-        s->chain_ok = !d.host_kargs || (hc && hc[0] == '1');
+        s->chain_ok = !aql::chain_env_off() && (!d.host_kargs || (hc && hc[0] == '1'));
     }
     _mm_sfence();
     void* bb = nullptr;
@@ -5157,6 +5157,23 @@ int chains(void* stream) {
     return s && rad_dev_chain_enabled() && s->chain_ctr && s->chain_ok;
 }
 
+bool chain_env_off() {
+    static const bool off = [] {
+        const char* e = std::getenv("RADIANCE_AQL_CHAIN");
+        return e && e[0] == '0' && e[1] == '\0';
+    }();
+    return off;
+}
+
+bool host_kargs_blocks_chain() {
+    if (!G().ok || G().dev.empty()) return false;
+    const char* hc = std::getenv("RADIANCE_AQL_HOST_CHAIN");
+    if (hc && hc[0] == '1') return false;
+    for (const Dev& d : G().dev)
+        if (!d.host_kargs) return false;
+    return true;
+}
+
 int chain_asks(void* stream, const void* src, void* dst, uint64_t bytes, unsigned* seen, unsigned n) {
     Stream* s = ours(stream);
     if (!s || !src || !dst || !seen || !s->chain_ctr || bytes == 0 || (bytes & 15)) return RAD_E_INVAL;
@@ -5532,6 +5549,8 @@ int64_t signals_made() { return 0; }
 int chain_probe(void*, unsigned*, unsigned*, unsigned, unsigned) { return RAD_E_UNSUPPORTED; }
 int chain_marks(void*, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }
 int chain_asks(void*, const void*, void*, uint64_t, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }
+bool chain_env_off() { return false; }
+bool host_kargs_blocks_chain() { return false; }
 }  // namespace aql
 }  // namespace rad
 

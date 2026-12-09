@@ -1642,13 +1642,19 @@ int Engine::declare() {
             if (row.info && reg_->row_runs_on_device(row) && row.chain && !row.chain_fenced)
                 fenced = false;
         rad_dev_chain_infer(pays ? (fenced ? 2 : 1) : 0);
-        const bool on = rad_dev_chain_enabled() != 0;
-        const char* why = on     ? (always ? "the model's plugin measured a gain with them"
-                                           : "the model's plugin measured a gain with its "
-                                             "speculative drafter")
-                          : pays ? "the device backend does not chain"
-                                 : "no drafter whose plugin measured a gain with them decodes "
-                                   "speculatively";
+        const bool env_off = aql::chain_env_off();
+        const bool host_blocked = aql::host_kargs_blocks_chain();
+        const bool on = rad_dev_chain_enabled() != 0 && !env_off && !host_blocked;
+        const char* why = on      ? (always ? "the model's plugin measured a gain with them"
+                                            : "the model's plugin measured a gain with its "
+                                              "speculative drafter")
+                          : !pays ? "no drafter whose plugin measured a gain with them decodes "
+                                    "speculatively"
+                          : env_off ? "disabled by RADIANCE_AQL_CHAIN=0"
+                          : host_blocked
+                                ? "kernel arguments are in host memory (RADIANCE_AQL_HOST_CHAIN=1 "
+                                  "forces them on)"
+                                : "the device backend does not chain";
         RAD_INFO("chained launches: %s -- %s%s", on ? "on" : "off", why,
                  !on ? ""
                  : rad_dev_chain_unfenced() ? "; their packets take no acquire from the packet processor"
