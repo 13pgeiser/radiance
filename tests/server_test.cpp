@@ -7308,6 +7308,25 @@ TEST(a_modernbert_classifier_without_the_rerank_declaration_is_not_a_reranker) {
     CHECK_EQ(f.srv->in_flight(), 0);
 }
 
+/* A pair ends on the tokenizer's EOS. A container whose tokenizer names none is refused by name,
+ * not handed to the scheduler with an id that is no token. */
+TEST(a_modernbert_cross_encoder_without_an_eos_token_is_refused_by_name) {
+    struct NoEos final : FakeTokenizer {
+        int32_t eos() const override { return -1; }
+    } tok;
+    CrossEncInfo info;
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.embed = &info;
+        d.tok = &tok;
+        o.max_ctx = 32768;
+    }});
+    const auto r = f.post("/rerank", R"({"query":"q","documents":["a"]})");
+    CHECK_EQ(r.status, 501);
+    CHECK(json::parse(r.body)["error"]["message"].get<std::string>().find("EOS") != std::string::npos);
+    CHECK(f.sched.submitted.empty());
+    CHECK_EQ(f.srv->in_flight(), 0);
+}
+
 /* ================================================================== /classify */
 
 namespace {
