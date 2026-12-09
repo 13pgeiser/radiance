@@ -3054,9 +3054,18 @@ static bool qwen3_rerank_meta(const RadModelMeta* meta) {
            !std::strcmp(rad_meta_gets(meta, "retrieval.type", ""), "rerank");
 }
 
+/* A ModernBERT cross-encoder: a sequence classifier of one logit that its conversion declared a
+ * reranker (--set retrieval.type=rerank). Never inferred from the architecture: a single-label
+ * classifier is not a reranker, and stays on /classify. */
+static bool modernbert_rerank_meta(const RadModelMeta* meta) {
+    return meta && meta->arch_id && !std::strcmp(meta->arch_id, "modernbert") &&
+           !std::strcmp(rad_meta_gets(meta, "retrieval.type", ""), "rerank");
+}
+
 bool is_reranker(const IEmbedder* embed) {
     return embed && (nemotron35_rerank_meta(embed->metadata()) ||
-                     qwen3_rerank_meta(embed->metadata()));
+                     qwen3_rerank_meta(embed->metadata()) ||
+                     modernbert_rerank_meta(embed->metadata()));
 }
 
 int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
@@ -3068,6 +3077,7 @@ int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLim
     json b;
     RAD_TRY(parse_request_object(body, lim, &b, err));
     const bool qwen3 = qwen3_rerank_meta(d.embed->metadata());
+    const bool xenc = modernbert_rerank_meta(d.embed->metadata());
     for (auto it = b.begin(); it != b.end(); ++it)
         if (it.key() != "model" && it.key() != "query" && it.key() != "documents" &&
             it.key() != "top_n" && it.key() != "return_documents" && it.key() != "use_activation" &&
@@ -3099,7 +3109,7 @@ int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLim
         *err = err_bad("documents", "expected a nonempty array of strings or content objects");
         return RAD_E_INVAL;
     }
-    const int64_t model_cap = qwen3 ? d.embed->metadata()->n_ctx_train : 32768;
+    const int64_t model_cap = qwen3 || xenc ? d.embed->metadata()->n_ctx_train : 32768;
     int64_t cap = lim.max_ctx > 0 ? std::min<int64_t>(lim.max_ctx, model_cap) : model_cap;
     if (d.embed->max_input() > 0)
         cap = std::min(cap, d.embed->max_input());
@@ -3121,7 +3131,20 @@ int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLim
         }
         const json messages = json::array({{{"role", "query"}, {"content", b["query"]}},
                                            {{"role", "document"}, {"content", content}}});
-        if (qwen3) {
+        if (xenc) {
+            if (!doc.is_string()) {
+                *err = err_bad("documents", "a cross-encoder reranks text strings");
+                return RAD_E_INVAL;
+            }
+            if (!d.tok) return RAD_E_INVAL;
+            /* The tokenizer's pair template: <bos> query <eos> document <eos>. */
+            PromptInput p;
+            p.tokens = d.tok->encode(b["query"].get<std::string>(), true, /*parse_special=*/true);
+            const std::vector<int32_t> dt = d.tok->encode(doc.get<std::string>(), false, /*parse_special=*/true);
+            p.tokens.insert(p.tokens.end(), dt.begin(), dt.end());
+            p.tokens.push_back(d.tok->eos());
+            out->prompts.push_back(std::move(p));
+        } else if (qwen3) {
             if (!doc.is_string()) {
                 *err = err_bad("documents", "Qwen3 reranking requires text strings");
                 return RAD_E_INVAL;

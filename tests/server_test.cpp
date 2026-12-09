@@ -7240,7 +7240,7 @@ TEST(a_modernbert_cross_encoder_reranks_bos_query_eos_document_eos) {
     const auto caps = json::parse(f.get("/server_info").body)["capabilities"];
     CHECK(caps["rerank"].get<bool>());
     CHECK(!caps["embedding"].get<bool>());
-    CHECK(!caps["classify"].get<bool>());
+    CHECK(!caps.contains("classify"));
     f.sched.embedding = {-2.75f};
     auto r = f.post("/v1/rerank", R"({"query":"q","documents":["a","bb"]})");
     f.sched.join_all();
@@ -7280,7 +7280,7 @@ TEST(a_modernbert_classifier_without_the_rerank_declaration_is_not_a_reranker) {
         d.embed = &undeclared;
         o.max_ctx = 32768;
     }});
-    CHECK(!json::parse(u.get("/server_info").body)["capabilities"]["rerank"].get<bool>());
+    CHECK(!json::parse(u.get("/server_info").body)["capabilities"].contains("rerank"));
     const auto refused = u.post("/v1/rerank", R"({"query":"q","documents":["d"]})");
     CHECK_EQ(refused.status, 501);
     CHECK(json::parse(refused.body)["error"]["message"].get<std::string>().find(
