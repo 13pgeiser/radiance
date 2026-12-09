@@ -626,7 +626,7 @@ if(TARGET libavx)
   list(APPEND RAD_E2E_DEPS libavx)
 endif()
 foreach(t engine_e2e_test convert_test clef_decision_test laya_decision_test readout_decision_test
-          spark25_convert_test)
+          spark25_convert_test modernbert_e2e_test)
   if(TARGET ${t})
     target_compile_definitions(${t} PRIVATE
       RAD_E2E_SERVER="$<TARGET_FILE:radiance>" RAD_E2E_CONVERT="$<TARGET_FILE:rad-convert>"
@@ -649,6 +649,11 @@ foreach(t engine_e2e_test convert_test clef_decision_test laya_decision_test rea
       target_compile_definitions(${t} PRIVATE
         RAD_READOUT_GOLDEN="${CMAKE_CURRENT_SOURCE_DIR}/data/golden/readout_tiny.json")
       add_dependencies(${t} radiance rad-convert libref libquant readout_bf16)
+    elseif(t STREQUAL "modernbert_e2e_test")
+      # The tiny ModernBERTs' goldens (tests/mkmodernbertgolden.py) and the plugin they select.
+      target_compile_definitions(${t} PRIVATE
+        RAD_MODERNBERT_GOLDENS="${CMAKE_CURRENT_SOURCE_DIR}/data/golden")
+      add_dependencies(${t} radiance rad-convert libref libquant)
     else()
       add_dependencies(${t} ${RAD_E2E_DEPS})
     endif()
@@ -675,6 +680,9 @@ if(TARGET laya_decision_test)
 endif()
 if(TARGET readout_decision_test)
   set_tests_properties(readout_decision_test PROPERTIES LABELS "e2e" TIMEOUT 300)
+endif()
+if(TARGET modernbert_e2e_test)
+  set_tests_properties(modernbert_e2e_test PROPERTIES LABELS "e2e" TIMEOUT 300)
 endif()
 
 # abi_layout_test compares the ABI's struct layouts with a C translation unit's: abi_c_test.c
