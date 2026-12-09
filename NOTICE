@@ -394,6 +394,11 @@ fallback codebook and the answer spellings, unchanged, in code rewritten in C++.
 AI, Inc.'s, under the LFM Open License v1.0, whose terms -- including its limit on commercial use --
 apply to it; the license is in core/server/LICENSE.lfm.
 
+core/server/hsdecide.cpp carries text from hindsight-ai's hs-decide-1-flash
+(serving/hindsight_decision/typed_render.py in the model's repository): the prompt it renders,
+its question blocks, the answer codes and their spellings, unchanged, in code rewritten in C++.
+That text is hindsight-ai's, under Apache-2.0.
+
 data/vectors/qwen4exp-control-vector.gguf and data/vectors/qwen4exp-control-vector.json are the
 published refusal-direction vector for Qwen3.8-Flash-Next, by Cudecnik
 (huggingface.co/Cudecnik/Qwen3.8-Flash-Next-refusal-projection), copied unchanged. The directions
