@@ -203,4 +203,58 @@ TEST(every_fixture_answer_is_the_packages) {
     }
 }
 
+TEST(what_the_release_refuses_is_refused_and_too_much_is_max_tokens_exceeded) {
+    FakeTok tok;
+    std::vector<std::string> codes;
+    REQUIRE_EQ(hsdecide_codes(tok, &codes), RAD_OK);
+    auto refuse = [](const json& request, int64_t limit, std::vector<std::string>* codes_) {
+        FakeTok t;
+        OaiLimits lim;
+        lim.model_id = "hs-decide-1-flash";
+        HsDecideRequest r;
+        ApiError e;
+        const int rc = parse_hsdecide_request(request.dump(), t, lim, "hs-decide-1-flash", *codes_,
+                                              limit, &r, &e);
+        return std::make_pair(rc, e);
+    };
+    for (const json& c : fixtures()["invalid"]) {
+        const std::string kind = c["kind"].get<std::string>();
+        const std::pair<int, ApiError> got =
+            refuse(c["request"], c["max_request_tokens"].get<int64_t>(), &codes);
+        if (got.first >= 0) fprintf(stderr, "    %s was accepted\n", kind.c_str());
+        CHECK(got.first < 0);
+        if (kind == "overflow") {
+            CHECK_EQ(got.second.status, 400);
+            CHECK(got.second.code == "max_tokens_exceeded");
+            CHECK(has(got.second.dump(), "max_tokens_exceeded"));
+        } else if (kind == "unanswerable") {
+            CHECK_EQ(got.second.status, 422);
+        } else {
+            CHECK_EQ(got.second.status, 400);
+            CHECK(got.second.code.empty());
+        }
+    }
+    {
+        json qs = json::object();
+        for (int i = 0; i <= (int)kMaxDecisionQuestions; ++i)
+            qs["q" + std::to_string(i)] = { { "type", "noul" }, { "instructions", "Is it so?" } };
+        const std::pair<int, ApiError> got = refuse({ { "state", "s" }, { "questions", qs } }, 131072, &codes);
+        CHECK(got.first < 0);
+        CHECK_EQ(got.second.status, 400);
+        CHECK(got.second.code == "max_tokens_exceeded");
+        CHECK(has(got.second.dump(), "max_tokens_exceeded"));
+    }
+    {
+        json req = json::object();
+        req["state"] = "s";
+        req["questions"] = json::object();
+        req["questions"]["a"] = { { "type", "noul" } };
+        req["assets"] = json::object();
+        req["assets"]["a"] = json::object();
+        const std::pair<int, ApiError> got = refuse(req, 131072, &codes);
+        CHECK(got.first < 0);
+        CHECK_EQ(got.second.status, 422);
+    }
+}
+
 RAD_TEST_MAIN()
