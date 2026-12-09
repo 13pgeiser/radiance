@@ -3078,6 +3078,15 @@ int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLim
     RAD_TRY(parse_request_object(body, lim, &b, err));
     const bool qwen3 = qwen3_rerank_meta(d.embed->metadata());
     const bool xenc = modernbert_rerank_meta(d.embed->metadata());
+
+    /* A pair ends on the tokenizer's EOS. A container whose tokenizer names none has nothing to end
+     * it on, and is refused here by name rather than by the scheduler, one token at a time. */
+    if (xenc && (!d.tok || d.tok->eos() < 0)) {
+        *err = err_not_implemented("this ModernBERT reranker's tokenizer names no EOS token, and a "
+                                   "query-document pair ends on one (tokenizer_config.json's "
+                                   "eos_token)");
+        return RAD_E_UNSUPPORTED;
+    }
     for (auto it = b.begin(); it != b.end(); ++it)
         if (it.key() != "model" && it.key() != "query" && it.key() != "documents" &&
             it.key() != "top_n" && it.key() != "return_documents" && it.key() != "use_activation" &&
@@ -3136,7 +3145,6 @@ int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLim
                 *err = err_bad("documents", "a cross-encoder reranks text strings");
                 return RAD_E_INVAL;
             }
-            if (!d.tok) return RAD_E_INVAL;
             /* The tokenizer's pair template: <bos> query <eos> document <eos>. */
             PromptInput p;
             p.tokens = d.tok->encode(b["query"].get<std::string>(), true, /*parse_special=*/true);
