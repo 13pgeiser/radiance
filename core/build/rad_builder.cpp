@@ -54,10 +54,13 @@ std::vector<const Program::Miss*> Program::device_holes(bool host_backend) const
     for (const Miss& m : misses) {
         if (m.domain == RAD_DOMAIN_HOST) continue;
         const bool host_kernel = no_host.count(std::make_pair(m.index, m.span)) == 0;
-        /* An instance with no weight has nothing the planner places, so nothing moves it. */
-        const bool weightless = m.index > 0 && (size_t)m.index < ops.size() &&
-                                ops[(size_t)m.index].weights.empty();
-        if (host_kernel && (host_backend || !weightless)) continue;
+        /* An instance with no weight has nothing the planner places, so nothing moves it; one
+         * whose buffers live in the card's arena stays on the card whatever its weights' site,
+         * since a host kernel cannot read them (the planner's resolve_sites, Ctx::bind_ops). */
+        const OpInfo* o = m.index > 0 && (size_t)m.index < ops.size() ? &ops[(size_t)m.index]
+                                                                       : nullptr;
+        const bool movable = !o || (!o->weights.empty() && !o->device_bufs);
+        if (host_kernel && (host_backend || movable)) continue;
         out.push_back(&m);
     }
     return out;

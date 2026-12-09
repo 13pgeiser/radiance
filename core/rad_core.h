@@ -578,9 +578,10 @@ public:
     /* The device misses a request can hit, in `misses` order: device bands no kernel serves and no
      * host kernel stands in for. On the host backend a host kernel for the band stands in, since
      * every op without a device row runs on the host (Ctx::bind_ops). On a card it stands in only
-     * for an op with weights, because the planner moves an op to the host by placing its weights
-     * there; attention over a VRAM cache is the case that matters. Shared by the engine's startup
-     * refusal and the tools that count holes. */
+     * for an op with weights and no buffer in the card's arena, because the planner moves an op
+     * to the host by placing its weights there and a host kernel cannot read VRAM; attention over
+     * a VRAM cache and an image filter's convolution over its arena are the cases that matter.
+     * Shared by the engine's startup refusal and the tools that count holes. */
     std::vector<const Miss*> device_holes(bool host_backend) const;
 
     /* One per kernel instantiation that rad-tune would benchmark (spec §15). `info` is the

@@ -714,7 +714,8 @@ TEST(an_op_with_no_host_kernel_is_a_miss_per_band_not_a_failure) {
 
 /* A device hole is decided per instance. Of two declarations of one op, the weighted one's device
  * miss is covered by its host kernel (the planner moves it to the host by placing its weight
- * there), so on a card only the weightless instance's miss is a hole. */
+ * there), so on a card only the weightless instance's miss is a hole. A weighted instance whose
+ * buffers live in the card's arena cannot move, so on a card its miss is a hole too. */
 TEST(a_device_hole_is_decided_per_instance) {
     Program p;
     p.ops.resize(3);
@@ -743,6 +744,16 @@ TEST(a_device_hole_is_decided_per_instance) {
     p.misses.push_back(miss(2, RAD_DOMAIN_HOST));     /* no host kernel for the weighted one */
     CHECK_EQ((int)p.device_holes(true).size(), 1);
     CHECK_EQ(p.device_holes(true)[0]->index, 2);
+
+    Program q;
+    q.ops.resize(2);
+    q.ops[1].op = "rmsnorm";
+    q.ops[1].index = 1;
+    q.ops[1].weights = { 1 };
+    q.ops[1].device_bufs = true;                      /* reads and writes the card's arena */
+    q.misses.push_back(miss(1, RAD_DOMAIN_DEVICE));
+    CHECK_EQ((int)q.device_holes(false).size(), 1);
+    CHECK_EQ((int)q.device_holes(true).size(), 0);    /* the host backend's arena is host memory */
 }
 
 /* ================================================================== init, after the whole graph */
