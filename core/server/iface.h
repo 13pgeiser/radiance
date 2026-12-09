@@ -377,6 +377,10 @@ struct ChatRender {
      * <|message_model|>); empty for none. */
     std::string think_frame;
     bool        think_starts_open = false;
+    /* The parser holds a call opener written in an open reasoning block until the block closes
+     * or the reply ends (ReplyParser::holds_calls_in_reasoning), so a lazy call grammar must not
+     * see the reasoning either (SamplingParams::grammar_after_reasoning). */
+    bool        grammar_after_reasoning = false;
 };
 
 class IChatTemplate {

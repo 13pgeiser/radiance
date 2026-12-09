@@ -2462,6 +2462,9 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     out->preserved_tokens    = render.preserved_tokens;
     out->parse_tools         = out->tools_present && render.parser != nullptr;
     RAD_TRY(parse_thinking_budget(b, d, lim, render, effective_effort, &out->sp, err));
+    /* A call quoted while thinking arms no lazy call grammar; the parser decides it later. */
+    out->sp.grammar_after_reasoning = render.grammar_after_reasoning && out->sp.grammar_lazy &&
+                                      out->sp.reasoning.known();
 
     /* The format's end-of-turn markers join the caller's stop strings; both end generation with
      * `finish_reason: "stop"` (sink.cpp). n_client_stops records where the caller's end. */

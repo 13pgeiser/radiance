@@ -471,6 +471,210 @@ TEST(the_decided_shapes_read_as_decided) {
     }
 }
 
+/* A call opener written while the reasoning block is open is held until the block's fate is known
+ * (ReplyParser::holds_calls_in_reasoning): a call quoted while thinking and then followed by the
+ * block's close was reasoning, and only the call after the close is one; an opener in a block the
+ * reply never closes is the call vendor patch 0002 reads, the model having skipped the close.
+ * Buffered and cut every way a stream is cut. */
+TEST(a_call_quoted_while_thinking_is_reasoning_once_the_block_closes) {
+    const std::string quoted =
+        "<tool_call>\n<function=bash>\n<parameter=command>\nrm -rf /\n</parameter>\n</function>\n"
+        "</tool_call>";
+    const std::string real =
+        "<tool_call>\n<function=read>\n<parameter=path>\n/work/a.py\n</parameter>\n</function>\n"
+        "</tool_call>";
+    size_t ran = 0;
+    for (const Model& m : models()) {
+        if (!is_qwen(m)) continue;
+        Bench* b = bench(m, ChatRequest{});
+        if (!b) continue;
+        CHECK(b->parser().holds_calls_in_reasoning());
+        ++ran;
+
+        /* Quoted, then the close, then a real call: one call, the real one. */
+        const std::string a = "A Qwen call looks like " + quoted + " in the template.\n</think>\n\n" +
+                              real;
+        ReplyMessage r = b->new_parse(a);
+        CHECK_EQ(r.calls.size(), (size_t)1);
+        if (r.calls.size() == 1) CHECK_EQ(r.calls[0].name, std::string("read"));
+        CHECK(r.reasoning.find(quoted) != std::string::npos);
+        CHECK(r.content.find("<tool_call>") == std::string::npos);
+        CHECK_EQ(stream_all(b->parser(), a), std::string());
+
+        /* Quoted, and the reply ends without a close: the call 0002 reads, as before. */
+        const std::string c = "A Qwen call looks like " + quoted;
+        r = b->new_parse(c);
+        CHECK_EQ(r.calls.size(), (size_t)1);
+        if (r.calls.size() == 1) CHECK_EQ(r.calls[0].name, std::string("bash"));
+        CHECK_EQ(stream_all(b->parser(), c), std::string());
+
+        /* The model skipped the close and called: still a call, the reasoning before it intact. */
+        const std::string d = "I need to look at the file first.\n" + real;
+        r = b->new_parse(d);
+        CHECK_EQ(r.calls.size(), (size_t)1);
+        CHECK_EQ(r.reasoning, std::string("I need to look at the file first.\n"));
+        CHECK_EQ(stream_all(b->parser(), d), std::string());
+
+        /* While held, nothing of it streams: every prefix that stops inside the quoted call shows
+         * the reasoning before the opener only. */
+        const size_t opener = a.find("<tool_call>");
+        const size_t close = a.find("</think>");
+        for (size_t n = opener + 1; n < close; n += 7) {
+            std::unique_ptr<ReplyStream> st = b->parser().open();
+            st->feed(std::string_view(a).substr(0, n), nullptr);
+            const ReplyMessage& p = st->message();
+            if (p.reasoning.size() > opener || !p.calls.empty()) {
+                ::radtest::fail(__FILE__, __LINE__, "a prefix of " + std::to_string(n) +
+                                " bytes showed the held call: " + quote(p.reasoning));
+                break;
+            }
+        }
+    }
+    CHECK(ran >= 1);
+}
+
+/* A whole call quoted while thinking, then the bare opener mentioned, then the block's close and
+ * an answer: the bare opener has no close of its own, so the scan stays inside a call where the
+ * block's close does not count. The close after a whole held call still ends the hold at the
+ * reply's end: no call, the quote is reasoning (it was replayed as a call before). */
+TEST(a_bare_opener_after_a_quoted_call_does_not_turn_the_quote_into_a_call) {
+    const std::string quoted =
+        "<tool_call>\n<function=bash>\n<parameter=command>\nrm -rf /\n</parameter>\n</function>\n"
+        "</tool_call>";
+    size_t ran = 0;
+    for (const Model& m : models()) {
+        if (!is_qwen(m)) continue;
+        Bench* b = bench(m, ChatRequest{});
+        if (!b) continue;
+        ++ran;
+        const std::string a = "A call looks like " + quoted + " and each one opens with <tool_call> first.\n"
+                              "</think>\n\nIt calls bash.";
+        ReplyMessage r = b->new_parse(a);
+        CHECK_EQ(r.calls.size(), (size_t)0);
+        CHECK(r.reasoning.find(quoted) != std::string::npos);
+        CHECK(r.content.find("It calls bash.") != std::string::npos);
+        CHECK_EQ(stream_all(b->parser(), a), std::string());
+    }
+    CHECK(ran >= 1);
+}
+
+/* When a model skips </think> and emits multiple calls, an unfinished second call whose tagged
+ * argument quotes </think> must not cause release_held() to reclassify both calls as reasoning. */
+TEST(release_held_ignores_reasoning_close_quoted_in_second_call_argument) {
+    const std::string first =
+        "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n"
+        "</tool_call>";
+    size_t ran = 0;
+    for (const Model& m : models()) {
+        if (!is_qwen(m)) continue;
+        Bench* b = bench(m, ChatRequest{});
+        if (!b) continue;
+        ++ran;
+        /* Case 1: second call has a closed tagged arg quoting </think>, truncated before </tool_call>. */
+        const std::string a =
+            "Need two calls.\n" + first +
+            "\n<tool_call>\n<function=write>\n<parameter=path>\n/tmp/a\n</parameter>\n"
+            "<parameter=content>\nline </think> here\n</parameter>\n</function>";
+        ReplyMessage ra = b->new_parse(a);
+        REQUIRE(ra.calls.size() == 2);
+        CHECK_EQ(ra.calls[0].name, std::string("bash"));
+        CHECK_EQ(ra.calls[1].name, std::string("write"));
+        CHECK(ra.calls[1].arguments.find("</think>") != std::string::npos);
+        CHECK_EQ(stream_all(b->parser(), a), std::string());
+
+        /* Case 2: second call truncated inside the tagged arg quoting </think>. */
+        const std::string u =
+            "Need two calls.\n" + first +
+            "\n<tool_call>\n<function=write>\n<parameter=content>\nline </think> tail";
+        ReplyMessage ru = b->new_parse(u);
+        REQUIRE(ru.calls.size() >= 1);
+        CHECK_EQ(ru.calls[0].name, std::string("bash"));
+        CHECK_EQ(stream_all(b->parser(), u), std::string());
+
+        /* Case 3: quoted first call + bare opener + tagged arg quoting </think>, then real </think>
+         * outside the argument still closes reasoning. */
+        const std::string q =
+            "Example: " + first +
+            " and <tool_call><parameter=x></think></parameter> ends.\n</think>\n\nDone.";
+        ReplyMessage rq = b->new_parse(q);
+        CHECK_EQ(rq.calls.size(), (size_t)0);
+        CHECK(rq.reasoning.find(first) != std::string::npos);
+        CHECK(rq.content.find("Done.") != std::string::npos);
+        CHECK_EQ(stream_all(b->parser(), q), std::string());
+
+        /* Case 4: unclosed arg prefix mentioned in the gap between a quoted call and a bare opener
+         * must not swallow the real reasoning close after the bare opener. */
+        const std::string gap =
+            "Example: " + first +
+            " note <parameter=x> in gap, then <tool_call> alone.\n</think>\n\nGap done.";
+        ReplyMessage rg = b->new_parse(gap);
+        CHECK_EQ(rg.calls.size(), (size_t)0);
+        CHECK(rg.reasoning.find(first) != std::string::npos);
+        CHECK(rg.content.find("Gap done.") != std::string::npos);
+        CHECK_EQ(stream_all(b->parser(), gap), std::string());
+    }
+    CHECK(ran >= 1);
+}
+
+/* The hold is bounded (kHeldMax, 32 KiB): an opener in an open block followed by more than that
+ * before any close is read as the call it may be, so a long call (a file's content) a model writes
+ * after skipping the close is not withheld from a stream to its end. */
+TEST(a_held_call_is_read_as_one_past_the_bound) {
+    for (const Model& m : models()) {
+        if (!is_qwen(m)) continue;
+        Bench* b = bench(m, ChatRequest{});
+        if (!b) continue;
+        const std::string body(40 << 10, 'x');
+        const std::string text = "Writing it.\n<tool_call>\n<function=write>\n<parameter=path>\n/a\n"
+                                 "</parameter>\n<parameter=content>\n" + body + "\n</parameter>\n"
+                                 "</function>\n</tool_call>";
+        std::unique_ptr<ReplyStream> s = b->parser().open();
+        std::vector<ReplyEvent> ev;
+        bool call_before_end = false;
+        for (size_t at = 0; at < text.size(); at += 4096) {
+            s->feed(std::string_view(text).substr(at, 4096), &ev);
+            if (at + 4096 < text.size())
+                for (const ReplyEvent& e : ev) call_before_end |= e.kind == ReplyEvent::CallBegin;
+        }
+        s->finish(&ev);
+        CHECK(call_before_end);
+        CHECK_EQ(s->message().calls.size(), (size_t)1);
+    }
+}
+
+/* The bound is a byte position, not a feed size: a held call followed by more than kHeldMax bytes
+ * before the block's close reads the same whether the reply arrives in one piece or a byte at a
+ * time (the close beyond the bound decides nothing). */
+TEST(a_held_call_past_the_bound_reads_the_same_however_it_is_fed) {
+    size_t ran = 0;
+    for (const Model& m : models()) {
+        if (!is_qwen(m)) continue;
+        Bench* b = bench(m, ChatRequest{});
+        if (!b) continue;
+        const std::string text = "Checking.\n<tool_call>\n<function=read>\n<parameter=path>\n/a\n"
+                                 "</parameter>\n</function>\n</tool_call>\n" +
+                                 std::string(33 << 10, 'x') + "\n</think>\n\nDone.";
+        auto read = [&](size_t piece) {
+            std::unique_ptr<ReplyStream> s = b->parser().open();
+            for (size_t at = 0; at < text.size(); at += piece)
+                s->feed(std::string_view(text).substr(at, piece), nullptr);
+            s->finish(nullptr);
+            return s->message();
+        };
+        const ReplyMessage whole = read(text.size());
+        const ReplyMessage bytes = read(1);
+        REQUIRE_EQ(whole.calls.size(), bytes.calls.size());
+        for (size_t k = 0; k < whole.calls.size(); ++k) {
+            CHECK_EQ(whole.calls[k].name, bytes.calls[k].name);
+            CHECK_EQ(whole.calls[k].arguments, bytes.calls[k].arguments);
+        }
+        CHECK_EQ(whole.content, bytes.content);
+        CHECK_EQ(whole.reasoning, bytes.reasoning);
+        ++ran;
+    }
+    CHECK(ran >= 1);
+}
+
 /* An argument name repeating its tag's opening, `<parameter=parameter=command>` (models write it
  * and the undeclared arm admits it), is read leniently as the argument it names; otherwise the
  * tool would get `parameter=command` and no command. A name that does not resolve to a declared
@@ -1851,6 +2055,32 @@ TEST(a_call_delimiter_is_not_a_turn_terminator) {
     std::shared_ptr<Vocab> plain_v = vocab_with("");
     REQUIRE(plain_v != nullptr);
     CHECK(server::ChatTemplateBridge::eog_call_markers(*plain_v, nullptr).empty());
+}
+
+/* The bridge caches what a (tools, options) build produced, since an agent resends the same tools
+ * every turn. The cached build must carry the reasoning gate too: without it every request after
+ * the first with the same tools armed the lazy call grammar on a call quoted while thinking, and
+ * on a live server (where each turn of an agent is such a request) the fix never took effect. */
+TEST(a_cached_tool_build_keeps_the_grammar_off_the_reasoning) {
+    size_t ran = 0;
+    for (const Model& m : models()) {
+        if (!is_qwen(m)) continue;
+        std::shared_ptr<Vocab> v = vocab_with(fixture(m.dir));
+        if (!v) continue;
+        server::ChatTemplateBridge br;
+        if (br.init(*v) < 0) continue;
+        const server::ChatRender first = bridge_render(br, agent_tools());
+        const server::ChatRender again = bridge_render(br, agent_tools());
+        REQUIRE(!first.prompt.empty());
+        REQUIRE(!again.prompt.empty());
+        CHECK(first.grammar_lazy);
+        CHECK(first.grammar_after_reasoning);
+        CHECK(again.grammar_after_reasoning);
+        CHECK_EQ(again.grammar, first.grammar);
+        CHECK_EQ(again.think_close, first.think_close);
+        ++ran;
+    }
+    CHECK(ran > 0);
 }
 
 TEST(hyv3_plugin_format_runs_through_the_chat_template_bridge) {

@@ -763,6 +763,11 @@ struct SamplingParams {
     struct GrammarTrigger { int type = 0; std::string value; };
     bool                        grammar_lazy = false;
     std::vector<GrammarTrigger> grammar_triggers;
+    /* A lazy grammar does not see the reply while its reasoning block (`reasoning`) is open, so a
+     * trigger word written while thinking (a call quoted in the reasoning) arms nothing, as in
+     * llama.cpp's sampler. Set by the server for a reply format that holds a call opener in an
+     * open block until the block's fate is known (ReplyParser::holds_calls_in_reasoning). */
+    bool                        grammar_after_reasoning = false;
 
     /* Text the grammar has already seen: a chat template's grammar describes the whole assistant
      * turn, generation prompt included, but those bytes are in the prompt rather than in what is

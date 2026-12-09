@@ -1103,6 +1103,11 @@ struct ReplyParser::Impl {
     std::string  tail;             /* the part of the generation prompt the reply continues */
     bool         calls = false;    /* the request sent tools and the format has calls */
     bool         breaks = false;   /* an unclosed reasoning block ends at a call */
+    /* ...but only once the block is known never to close: a call opener in an open block is held
+     * until the block's close (it was reasoning, a call quoted while thinking) or the reply's end
+     * (it was a call, after a close the model skipped). A format whose reasoning sits between
+     * calls (ChatFormat::reasoning_anywhere) reads the call at once, as before. */
+    bool         defer = false;
     bool         pure = false;     /* no reasoning, calls or document: every byte is content */
     /* A reasoning block may open later in the reply too (ChatFormat::reasoning_anywhere), and
      * this request extracts reasoning. */
@@ -1140,9 +1145,12 @@ size_t ReplyParser::hold_bound() const {
                         F.end_core.size() + kCloseWs +
                             std::max({ F.cc_core.size(), F.section_close_core.size(), next_call }));
     }
+    const size_t think_hold_cap = impl_->defer ? (size_t(32) << 10) : 0;
     return F.longest + frame + std::max(term, kFenceOpen.size()) + ValueOut::kHead + 1 +
-           3 * 3 + ValueOut::kScalar + look;
+           3 * 3 + ValueOut::kScalar + look + think_hold_cap;
 }
+
+bool ReplyParser::holds_calls_in_reasoning() const { return impl_->defer; }
 
 ReasoningMarkers ReplyParser::reasoning() const {
     const ReplyFormat::Impl& F = impl_->fmt->impl();
@@ -1281,6 +1289,7 @@ int ReplyParser::create(std::shared_ptr<const ReplyFormat> fmt, const ReplyOptio
         return RAD_OK;
     }
     P.breaks = want_calls && F.f.has_reasoning() && !F.f.reasoning_breaks.empty();
+    P.defer  = P.breaks && !F.f.reasoning_anywhere;
     P.pure   = !F.f.has_reasoning() && !want_calls && !opt.response_format &&
                F.f.content_open.empty();
     P.anywhere = F.f.reasoning_anywhere && F.f.has_reasoning() && opt.extract_reasoning &&
@@ -1314,6 +1323,8 @@ enum class St : uint8_t {
     ThinkOpenWs,  /* the optional whitespace that ends reasoning_open */
     ContentOpen,  /* content_open, the header of a reply that does not reason */
     Think,        /* reasoning text */
+    ThinkHeld,    /* a call opener in an open block: held until the block closes or the reply
+                     ends (ReplyParser::Impl::defer) */
     ThinkCloseWs, /* the optional whitespace that ends reasoning_close */
     Text,         /* content, watching for the call opener when calls are on */
     OpenCoTail,   /* the whitespace that ends call_open, after its core */
@@ -1400,6 +1411,13 @@ struct ReplyStream::Impl {
     std::vector<ReplyEvent>* out = nullptr;
 
     St   st;
+    /* St::ThinkHeld: the bytes from the call opener on, and how far the close has been searched
+     * for. `held_off`: the held bytes are being read again as the call they turned out to be. */
+    std::string held, held_marker;
+    size_t      held_from = 0;      /* where the search for the next tag resumes */
+    size_t      held_done = 0;      /* just past the last held call's close; 0: none closed yet */
+    size_t      held_open = 0;      /* just past the opener that set held_in_call */
+    bool        held_in_call = false, held_in_arg = false, held_off = false;
     bool strict = true, finished = false, fed_tail = false;
     bool post_call = false;             /* content after a call */
     bool section_active = false;
@@ -2561,6 +2579,17 @@ struct ReplyStream::Impl {
             const Dfa& d = P.breaks ? F.think_breaks : F.think;
             p = scan(d, p, e, &hit, [this](const char* q, size_t n) { think_out(q, n); });
             if (hit == 0) { flush_think_hold(true); trail = 0; st = St::ThinkCloseWs; }
+            else if (hit > 0 && P.defer && !held_off &&
+                     (F.section_open_core.empty() || section_active ||
+                      d.pattern(hit) == F.section_open_core)) {
+                /* Not yet a call: decided by what follows (ThinkHeld). */
+                held = held_marker = d.pattern(hit);
+                held_from = held_open = held.size();
+                held_done = 0;
+                held_in_call = true;
+                held_in_arg = false;
+                st = St::ThinkHeld;
+            }
             else if (hit > 0) {
                 const std::string& marker = d.pattern(hit);
                 if (!F.section_open_core.empty() && marker == F.section_open_core) {
@@ -2578,6 +2607,77 @@ struct ReplyStream::Impl {
                 }
             }
             return p;
+        }
+
+        case St::ThinkHeld: {
+            /* The block's close ends the hold: everything held was reasoning, and the close is
+             * read again in St::Think. A close inside the held call (an argument's text, up to the
+             * call's own close) does not count. Without one, the hold ends at kHeldMax or at the
+             * reply's end (finish_all), and the held bytes are read again as the call 0002 reads.
+             * Only the held bytes are searched, and only for these three tags, and only the first
+             * kHeldMax + 1 of them: past the bound the hold has ended whatever follows, so a close
+             * beyond it decides nothing, however the bytes were cut into feeds. */
+            held.append(p, (size_t)(e - p));
+            const std::string_view win =
+                std::string_view(held).substr(0, std::min(held.size(), kHeldMax + 1));
+            const std::string& end = !F.section_open_core.empty() && held_marker == F.section_open_core
+                                         ? F.section_close_core
+                                         : (!F.cc_core.empty() ? F.cc_core : F.end_core);
+            const bool tagged_args = !F.object && !F.f.arg_prefix.empty() && !F.value_core.empty();
+            const std::string& arg_open = F.f.arg_prefix;
+            const std::string& arg_close = F.value_core;
+            for (;;) {
+                if (held_in_call) {
+                    if (held_in_arg) {
+                        const size_t ac = win.find(arg_close, held_from);
+                        if (ac == std::string::npos) {
+                            held_from = win.size() >= arg_close.size()
+                                            ? win.size() - arg_close.size() + 1 : 0;
+                            break;
+                        }
+                        held_in_arg = false;
+                        held_from = ac + arg_close.size();
+                        continue;
+                    }
+                    const size_t at = end.empty() ? held_from : win.find(end, held_from);
+                    const size_t ao = tagged_args ? win.find(arg_open, held_from)
+                                                  : std::string::npos;
+                    if (ao != std::string::npos && (at == std::string::npos || ao < at)) {
+                        held_in_arg = true;
+                        held_from = ao + arg_open.size();
+                        continue;
+                    }
+                    if (at == std::string::npos) {
+                        const size_t keep = tagged_args ? std::max(end.size(), arg_open.size())
+                                                        : end.size();
+                        held_from = win.size() >= keep ? win.size() - keep + 1 : 0;
+                        break;
+                    }
+                    held_in_call = false;
+                    held_from = held_done = at + end.size();
+                    continue;
+                }
+                const size_t c = win.find(F.close_core, held_from);
+                const size_t o = win.find(held_marker, held_from);
+                if (c != std::string::npos && (o == std::string::npos || c < o)) {
+                    think_out(held.data(), c);
+                    read_again(std::string_view(held).substr(c));
+                    held.clear();
+                    st = St::Think;
+                    return e;
+                }
+                if (o != std::string::npos) {
+                    held_in_call = true;
+                    held_in_arg = false;
+                    held_from = held_open = o + held_marker.size();
+                    continue;
+                }
+                const size_t keep = std::max(F.close_core.size(), held_marker.size());
+                held_from = win.size() >= keep ? win.size() - keep + 1 : 0;
+                break;
+            }
+            if (held.size() > kHeldMax) release_held();
+            return e;
         }
 
         case St::ThinkCloseWs:
@@ -3762,6 +3862,52 @@ struct ReplyStream::Impl {
         }
     }
 
+    /* The most a call opener in an open reasoning block holds back, about 8K tokens: a call quoted
+     * while thinking is far shorter, and past it the held text is read as the call it may be, as
+     * before, so a long real call (a file's content) is not withheld from a stream to its end. */
+    static constexpr size_t kHeldMax = 32 << 10;
+
+    /* The held bytes are a call after all: read them again from the opener, which now starts one. */
+    void release_held() {
+        /* A later opener with no close of its own (a bare tag mentioned after a quoted call) keeps
+         * the scan inside a call, where the block's close does not count. Once one call was held
+         * whole, a close after it is the block's: what was held up to there is reasoning, not
+         * a call to replay. Searched within the same bound as the scan, so stream and buffer agree. */
+        if (held_done > 0 && held_in_call) {
+            const std::string_view win =
+                std::string_view(held).substr(0, std::min(held.size(), kHeldMax + 1));
+            const bool tagged_args = !F.object && !F.f.arg_prefix.empty() && !F.value_core.empty();
+            size_t pos = std::max(held_done, held_open);
+            size_t c = std::string::npos;
+            while (pos < win.size()) {
+                const size_t fc = win.find(F.close_core, pos);
+                if (fc == std::string::npos) break;
+                if (tagged_args) {
+                    const size_t ao = win.find(F.f.arg_prefix, pos);
+                    if (ao != std::string::npos && ao < fc) {
+                        const size_t ac = win.find(F.value_core, ao + F.f.arg_prefix.size());
+                        if (ac == std::string::npos) break;
+                        pos = ac + F.value_core.size();
+                        continue;
+                    }
+                }
+                c = fc;
+                break;
+            }
+            if (c != std::string::npos) {
+                think_out(held.data(), c);
+                read_again(std::string_view(held).substr(c));
+                held.clear();
+                st = St::Think;
+                return;
+            }
+        }
+        read_again(held);
+        held.clear();
+        held_off = true;
+        st = St::Think;
+    }
+
     void finish_all() {
         /* Reads the bytes a decision queued to be read again. */
         auto rerun = [this] {
@@ -3769,6 +3915,12 @@ struct ReplyStream::Impl {
             refeed.clear();
             run(again, fed >= again.size() ? fed - again.size() : 0);
         };
+        /* The reply ended inside an open block with a call opener held: the close never came, so
+         * it was a call, read as 0002 reads one. */
+        if (st == St::ThinkHeld) {
+            release_held();
+            rerun();
+        }
         /* The reply ended while a close was being decided: it was one. */
         while (st == St::ObjQLook) {
             q_done(true);
@@ -4245,7 +4397,8 @@ ReplyHeld ReplyStream::held() const {
     h.structure = m.att.size() + m.name.size() + m.vheld.size() + m.val.held_container() +
                   m.jhi.size() + m.hhdr.size() +
                   (m.fr == ReplyStream::Impl::Fr::EnvHead || m.fr == ReplyStream::Impl::Fr::EnvTail
-                       ? m.fh.size() : 0);
+                       ? m.fh.size() : 0) +
+                  m.held.size();
     return h;
 }
 
