@@ -1848,7 +1848,8 @@ int main(int argc, char** argv) {
     sink.w = &w;
 
     VocabBuild vb;
-    const bool use_post_processor_ids = uses_qwen3_embedding_tokenizer(meta.m);
+    const bool use_post_processor_ids = uses_qwen3_embedding_tokenizer(meta.m) ||
+                                        uses_modernbert_tokenizer(meta.m);
     if (!tokjson.empty()) {
         if (parse_tokenizer_json(tokjson.c_str(), vb, use_post_processor_ids) < 0) { w.abort(); return 1; }
     } else if (ck.is_gguf()) {

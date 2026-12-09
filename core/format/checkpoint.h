@@ -125,6 +125,12 @@ inline bool uses_qwen3_embedding_tokenizer(const RadModelMeta& meta) {
            std::string_view(rad_meta_gets(&meta, "retrieval.type", "")) == "embedding";
 }
 
+/* A ModernBERT tokenizer names [CLS] and [SEP] and no BOS or EOS: the ids its inputs begin and end
+ * on are its post-processor template's alone, which is where transformers reads them. */
+inline bool uses_modernbert_tokenizer(const RadModelMeta& meta) {
+    return meta.arch_id && std::string_view(meta.arch_id) == "modernbert";
+}
+
 int meta_from_config_json(const std::string& dir, MetaOwn* out);
 /* quantization_config's quant_method and fmt as the plugin descriptor ("fp8_e4m3"), "" without. */
 std::string quant_descriptor(const MetaOwn& m);
