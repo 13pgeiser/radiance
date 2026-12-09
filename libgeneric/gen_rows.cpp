@@ -139,6 +139,7 @@ static const RadConstraint cCausalConv[] = { C_IN("dtype", "bf16"), C_GE("width"
                                              C_LE("width", 8) };
 static const RadConstraint cF32Row[]    = { C_IN("dtype", "f32") };
 static const RadConstraint cGemmBiasF32[] = { C_GE("M", 1), C_IN("dtype", "f32") };
+static const RadConstraint cGemmBiasBf16[] = { C_GE("M", 1), C_IN("dtype", "bf16") };
 static const RadConstraint cRmsMod[] = { C_IN("dtype", "bf16"), C_DIV("n", 8), C_LE("n", 8192) };
 static const RadConstraint cRmsModQ[] = { C_IN("dtype", "bf16"), C_DIV("n", 128), C_LE("n", 8192),
                                           C_EQ("group", 128) };
@@ -1008,6 +1009,11 @@ ROW_DEV_NOTUNE("gemm_f32_nt_bias", "gemm_nt_bias", "gemm",
     "any M, N and K; A and C at their own row pitches; `res` may be the output itself",
     "f32 A / W, f32 or bf16 bias, f32 accumulate, C f32 or bf16 with res in C's dtype (each epilogue step rounded to C's dtype)",
     GEN_PRIO_ONLY, cGemmBiasF32, gen_rad_gemm_f32_nt_bias, nullptr, nullptr, nullptr, gen_shape_gemm_nt_bias),
+ROW_DEV_NOTUNE("gemm_bf16_nt_bias", "gemm_nt_bias", "gemm",
+    "biased bf16 GEMM C = res + act(A @ W^T + bias) for the K the chip libraries refuse: a 64x64 tile of 4x4 outputs a thread over LDS-staged 16-deep K slabs of f32",
+    "any M, N and K; A, C and res at their own row pitches; `res` may be the output itself",
+    "bf16 A / W / C / res, bf16 or f32 bias, f32 accumulate over ascending k (libref's sum), three RNE roundings in the store",
+    GEN_PRIO_ONLY, cGemmBiasBf16, gen_rad_gemm_bf16_nt_bias, nullptr, nullptr, nullptr, gen_shape_gemm_nt_bias),
 ROW_DEV_NOTUNE("gemm_f32_nt", "gemm_nt", "gemm",
     "unbiased f32 GEMM on the shared FMA tile",
     "pitched A and Y, contiguous W",

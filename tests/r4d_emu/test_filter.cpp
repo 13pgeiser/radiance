@@ -5,7 +5,8 @@
  * pixel_unshuffle, pixel_shuffle, attn_xca_apply and gate_mix are held to libref's bytes. GELU's
  * erf, the 32-lane and LDS trees and the streaming softmax sum in another order: conv2d_dw,
  * pool_rows_wide and attn_swin within a bf16 rounding step of libref's, attn_xca_map's f32 map
- * within 1e-5. */
+ * within 1e-5. gemm_nt_bias at bf16 for the K libr4d refuses (gen_gemm_bf16_nt_bias.hip) sums in
+ * libref's order, so it is held to libref's bytes; Mish, sigmoid and GELU within a bf16 step. */
 #include "rad_abi.h"
 #include "gen_plugin.h"
 #include "rad_plugin.h"
@@ -252,6 +253,29 @@ void gate_mix() {
     held("gate_mix, pitched a, b and gr", e, w, ye, yr, 0);
 }
 
+void gemm_bias(int64_t M, int64_t N, int64_t K, bool bias_f, const char* act, bool res, bool inplace,
+               int ulps) {
+    Rng r(31 + K);
+    const int64_t P = K + 5, YP = N + 3;
+    std::vector<uint16_t> A = bf(M * P, r), W = bf(N * K, r, 0.2f), bb = bf(N, r, 0.1f);
+    std::vector<float> bf32 = f32(N, r, 0.1f);
+    std::vector<uint16_t> R = bf(M * YP, r), ye(M * YP), yr(M * YP);
+    if (inplace) { ye = R; yr = R; }
+    Params p; p.i("M", M); p.i("N", N); p.i("K", K); p.str("act", act); p.str("dtype", "bf16");
+    const RadTensor at = tens(A.data(), RAD_BF16, { M, K }, P), wt = tens(W.data(), RAD_BF16, { N, K });
+    const RadTensor bt = bias_f ? tens(bf32.data(), RAD_F32, { N }) : tens(bb.data(), RAD_BF16, { N });
+    auto rt = [&](std::vector<uint16_t>& y) {
+        return res ? tens(inplace ? y.data() : R.data(), RAD_BF16, { M, N }, YP) : RadTensor{};
+    };
+    const int e = run(gen_rad_gemm_bf16_nt_bias, { at, wt, bt, rt(ye), tens(ye.data(), RAD_BF16, { M, N }, YP) }, p);
+    const int w = run(ref_op("gemm_nt_bias"), { at, wt, bt, rt(yr), tens(yr.data(), RAD_BF16, { M, N }, YP) }, p);
+    char what[96];
+    std::snprintf(what, sizeof what, "gemm_nt_bias bf16 M %lld N %lld K %lld, %s bias, %s%s",
+                  (long long)M, (long long)N, (long long)K, bias_f ? "f32" : "bf16", act,
+                  res ? (inplace ? ", + res = y" : ", + res") : "");
+    held(what, e, w, ye, yr, ulps);
+}
+
 }  // namespace
 
 int main() {
@@ -281,6 +305,15 @@ int main() {
     attn_xca(30, true);
     attn_xca(64, false);
     gate_mix();
+    gemm_bias(300, 64, 27, false, "none", false, false, 0);
+    gemm_bias(300, 64, 27, true, "none", false, false, 0);
+    gemm_bias(300, 64, 27, false, "lrelu", false, false, 0);
+    gemm_bias(300, 64, 27, true, "lrelu", false, false, 0);
+    gemm_bias(130, 180, 180, false, "none", true, false, 0);
+    gemm_bias(130, 45, 1620, false, "lrelu001", true, true, 0);
+    gemm_bias(70, 64, 27, false, "mish", false, false, 1);
+    gemm_bias(70, 64, 27, true, "sigmoid", false, false, 1);
+    gemm_bias(70, 360, 180, false, "gelu", false, false, 1);
     std::printf("filter: %d failure(s)\n", failures);
     return failures ? 1 : 0;
 }

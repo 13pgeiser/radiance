@@ -104,6 +104,7 @@ int gen_rad_window_order(const RadArgs* a, RadStream stream);
 int gen_rad_l2_clip(const RadArgs* a, RadStream stream);
 int gen_rad_pair_argmax_f32(const RadArgs* a, RadStream stream);
 int gen_rad_gemm_f32_nt_bias(const RadArgs* a, RadStream stream);
+int gen_rad_gemm_bf16_nt_bias(const RadArgs* a, RadStream stream);
 int gen_rad_gemm_f32_nt(const RadArgs* a, RadStream stream);
 int gen_rad_gdn_conv_prep(const RadArgs* a, RadStream stream);
 int gen_rad_gdn_conv_update(const RadArgs* a, RadStream stream);

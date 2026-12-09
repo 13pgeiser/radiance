@@ -893,7 +893,7 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${GEN_DIR}/gen_pair_argmax_
                 ${GEN_DIR}/gen_kv_resolve.hip ${R4D_DIR}/r4d_dsa.hip
                 ${R4D_DIR}/r4d_keyed.hip ${GEN_DIR}/gen_lili.hip
                 ${GEN_DIR}/gen_vit_muse.hip ${GEN_DIR}/gen_vision_cold.hip ${GEN_DIR}/gen_ple_conv_bf16.hip
-                ${GEN_DIR}/gen_filter.hip
+                ${GEN_DIR}/gen_filter.hip ${GEN_DIR}/gen_gemm_bf16_nt_bias.hip
                 ${GEN_DIR}/gen_l2_clip_bf16.hip ${R4D_DIR}/r4d_attn_rel.hip ${GEN_DIR}/gen_attn_res.hip ${GEN_DIR}/gen_situ.hip
                 ${R4D_DIR}/r4d_inkling.hip ${R4D_DIR}/r4d_ds41_ggml_mr.hip
                 ${R4D_DIR}/r4d_ds41_walk.hip ${R4D_DIR}/r4d_attn_paged_h256_gqa1.hip
