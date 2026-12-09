@@ -58,7 +58,8 @@ bool write_tiny_modernbert(const std::string& dir, const TinyMb& s, uint64_t see
         lin("head.dense.weight", E, E);
         gain("head.norm.weight", E);
         lin("classifier.weight", s.labels, E, 4.0f);
-        ts.push_back(tiny::noise("classifier.bias", { s.labels }, r, 0.1f));
+        /* Near one, so a head that drops the bias is off by about one on every logit. */
+        ts.push_back(tiny::noise("classifier.bias", { s.labels }, r, 0.1f, 1.0f));
     }
     json c;
     c["architectures"] = json::array({ s.classify ? "ModernBertForSequenceClassification" : "ModernBertModel" });
@@ -179,6 +180,7 @@ TEST(a_modernbert_classifier_matches_transformers) {
                 RAD_MODERNBERT_GOLDENS "/modernbert_tiny_classify.json");
     REQUIRE(gf.is_open());
     const json gold = json::parse(gf);
+    CHECK(gold["window_sensitivity"].get<double>() > 1.0);
     const std::string wf = hex16(fnv1a(ck + "/model.safetensors"));
     if (gold["weights_fnv"] != wf)
         fprintf(stderr, "    the golden was made from other weights (%s here): regenerate it with "
@@ -202,7 +204,11 @@ TEST(a_modernbert_classifier_matches_transformers) {
         size_t got_top = 0, want_top = 0;
         for (size_t k = 0; k < got.size(); ++k) {
             fprintf(stderr, "    input %zu logit %zu: got %.5f, want %.5f\n", i, k, got[k], want[k]);
-            CHECK(std::fabs(got[k] - want[k]) < 0.03 * std::max(1.0, std::fabs(want[k])));
+            /* bf16 against float32. The encoder's rounding, about 1.5% a coordinate, reaches a logit through
+             * a classifier of gain 4: PyTorch's own bfloat16 model is off by 0.05 rms and up to 0.08 on these
+             * rows. 0.25 is five times that rms, a quarter of what a dropped bias moves a logit, and a
+             * twentieth of what attending globally in a sliding layer does (the golden's window_sensitivity). */
+            CHECK(std::fabs(got[k] - want[k]) < 0.25);
             if (got[k] > got[got_top]) got_top = k;
             if (want[k] > want[want_top]) want_top = k;
         }
