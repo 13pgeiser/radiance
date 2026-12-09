@@ -818,9 +818,51 @@ void dump_queues(const char* where) {
             const uint16_t h = __atomic_load_n(&p->header, __ATOMIC_ACQUIRE);
             const int type = (h >> HSA_PACKET_HEADER_TYPE) & 0xff;
             if (type == HSA_PACKET_TYPE_KERNEL_DISPATCH) {
-                std::lock_guard<std::mutex> nl(g_names_mu);
-                auto it = g_names.find(p->kernel_object);
-                what = "kernel " + (it != g_names.end() ? it->second : fmt("%#" PRIx64, p->kernel_object));
+                {
+                    std::lock_guard<std::mutex> nl(g_names_mu);
+                    auto it = g_names.find(p->kernel_object);
+                    what = "kernel " + (it != g_names.end() ? it->second : fmt("%#" PRIx64, p->kernel_object));
+                    if (rd > 0 && wr - rd <= s->mask) {
+                        auto* prev = static_cast<hsa_kernel_dispatch_packet_t*>(s->q->base_address) +
+                                     ((rd - 1) & s->mask);
+                        const uint16_t ph = __atomic_load_n(&prev->header, __ATOMIC_ACQUIRE);
+                        const int ptype = (ph >> HSA_PACKET_HEADER_TYPE) & 0xff;
+                        if (ptype == HSA_PACKET_TYPE_KERNEL_DISPATCH) {
+                            auto pit = g_names.find(prev->kernel_object);
+                            what += " [prev=" + (pit != g_names.end()
+                                                     ? pit->second
+                                                     : fmt("%#" PRIx64, prev->kernel_object)) + "]";
+                        } else if (ptype == HSA_PACKET_TYPE_INVALID) {
+                            /* CP zeroes consumed headers to INVALID on some firmware while leaving
+                             * kernel_object intact in the slot. */
+                            auto pit = g_names.find(prev->kernel_object);
+                            what += pit != g_names.end() ? " [prev=" + pit->second + "]"
+                                                         : " [prev=invalid]";
+                        } else if (ptype == HSA_PACKET_TYPE_BARRIER_AND) {
+                            what += " [prev=barrier-and]";
+                        } else {
+                            what += fmt(" [prev=type %d]", ptype);
+                        }
+                    }
+                }
+                if (s->chain_ctr && p->kernarg_address && s->karg &&
+                    what.find("r4dchain") != std::string::npos) {
+                    const uintptr_t ka = (uintptr_t)p->kernarg_address;
+                    const uintptr_t base = (uintptr_t)s->karg;
+                    const size_t ring_bytes = (size_t)(s->mask + 1) * kKargSlot;
+                    if (ka >= base && ka + kKargSlot <= base + ring_bytes) {
+                        const auto* rec = reinterpret_cast<const volatile uint64_t*>(ka + RAD_CHAIN_KARG_OFF);
+                        const uint64_t r0 = rec[0], r1 = rec[1], r2 = rec[2], r3 = rec[3];
+                        const bool valid = r0 == RAD_CHAIN_MAGIC &&
+                                           r3 == (r0 ^ r1 ^ r2 ^ RAD_CHAIN_CHECK);
+                        const uint64_t ctr = *reinterpret_cast<const volatile uint64_t*>(s->chain_ctr);
+                        const uint64_t issued = __atomic_load_n(&s->chain_issued, __ATOMIC_RELAXED);
+                        what += fmt(" chain(valid=%d target=%" PRIu64 " ctr=%" PRIu64
+                                    " issued=%" PRIu64 " bar=%d)",
+                                    valid ? 1 : 0, r1, ctr, issued, s->hdp ? 1 : 0);
+                        if (!valid) what += fmt(" magic=%#" PRIx64, r0);
+                    }
+                }
             } else if (type == HSA_PACKET_TYPE_BARRIER_AND) {
                 auto* b = reinterpret_cast<hsa_barrier_and_packet_t*>(p);
                 what = "barrier-and";
