@@ -5,13 +5,18 @@
  */
 #include "rad_test.h"
 #include "server/hsdecide.h"
+#include "server/server.h"
+#include "server/sink.h"
 
 #include "util/json.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <map>
+#include <mutex>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -255,6 +260,202 @@ TEST(what_the_release_refuses_is_refused_and_too_much_is_max_tokens_exceeded) {
         CHECK(got.first < 0);
         CHECK_EQ(got.second.status, 422);
     }
+}
+
+/* ------------------------------------------------------------------ the handler
+ *
+ * The fixture is systemone_test.cpp's ScoringScheduler, copied: it answers every scored request
+ * with logits that make the first spelling win by ln 3, and records each request and each batch
+ * it was handed, exactly as the d1 tests observe them. */
+namespace {
+
+struct ScoringScheduler : IScheduler {
+    std::mutex mu;
+    std::vector<Request> seen;
+    std::vector<size_t> batches;
+    std::vector<std::thread> workers;
+    std::map<uint64_t, Sink*> sinks;
+    std::vector<uint64_t> reaped;
+    int errors = 0;
+    bool fail_first = false, refuse = false;
+    std::atomic<uint64_t> next{ 1 };
+    ~ScoringScheduler() override { join(); }
+    void join() { for (auto& t : workers) if (t.joinable()) t.join(); }
+    void submit_all(std::vector<Request>& rs, std::vector<uint64_t>* ids) override {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            batches.push_back(rs.size());
+        }
+        ids->clear();
+        for (Request& r : rs) ids->push_back(submit(std::move(r)));
+    }
+    uint64_t submit(Request&& r) override {
+        std::lock_guard<std::mutex> lk(mu);
+        auto ts = r.token_scores;
+        void* sink = r.sink;
+        const bool fail = fail_first && seen.empty();
+        seen.push_back(std::move(r));
+        if (refuse) {
+            sink_fail(sink, RAD_E_INVAL, "refused");
+            return 0;
+        }
+        const uint64_t id = next++;
+        sinks[id] = static_cast<Sink*>(sink);
+        workers.emplace_back([ts, sink, fail] {
+            sink_admitted(sink);
+            if (fail) { sink_fail(sink, RAD_E_IO, "the step failed"); return; }
+            if (ts) {
+                ts->logits.assign(ts->tokens.size(), 0.0f);
+                ts->logits[0] = std::log(3.0f);
+            }
+            sink_push(sink, 'x', nullptr);
+            sink_finish(sink, Finish::Length);
+        });
+        return id;
+    }
+    void cancel(uint64_t) override {}
+    void reap(uint64_t id) override {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = sinks.find(id);
+        if (it == sinks.end() || !it->second->done() ||
+            std::find(reaped.begin(), reaped.end(), id) != reaped.end())
+            ++errors;
+        reaped.push_back(id);
+    }
+    SchedMetrics metrics() const override { return {}; }
+};
+
+ServerOptions hsdecide_options() {
+    ServerOptions o;
+    o.model_id = "hs-decide-1-flash";
+    o.decision_type = "hsdecide";
+    return o;
+}
+
+}  /* namespace */
+
+/* The one prompt the release renders is cut a question at a time at its colon, and the whole
+ * shared turn before the answer lines is the trunk the first request leaves in the prefix cache
+ * (hsdecide.h). The prompts and slots are the golden's; the answers are the arithmetic of
+ * `every_fixture_answer_is_the_packages` on the fake logits, so only their shape is checked here. */
+TEST(hsdecide_asks_each_question_at_its_colon_over_one_shared_turn) {
+    FakeTok tok;
+    std::vector<std::string> codes;
+    REQUIRE_EQ(hsdecide_codes(tok, &codes), RAD_OK);
+    const json& c = fixtures()["cases"][1];  /* urgent, tone, team */
+    HsDecideRequest want;
+    ApiError e;
+    OaiLimits lim;
+    lim.model_id = "hs-decide-1-flash";
+    REQUIRE_EQ(parse_hsdecide_request(c["request"].dump(), tok, lim, "hs-decide-1-flash", codes,
+                                      131072, &want, &e),
+               RAD_OK);
+    REQUIRE_EQ(want.questions.size(), (size_t)3);
+    const std::vector<int32_t> ids = c["ids"].get<std::vector<int32_t>>();
+
+    ScoringScheduler sched;
+    Deps d;
+    d.sched = &sched;
+    d.tok = &tok;
+    HttpResponse res;
+    {
+        Server srv(d, hsdecide_options());
+        res = srv.router().call("POST", "/v1/systemone", c["request"].dump());
+        CHECK_EQ(srv.in_flight(), (int64_t)0);
+        sched.join();
+    }
+    REQUIRE_EQ(res.status, 200);
+    std::lock_guard<std::mutex> lk(sched.mu);
+    REQUIRE(sched.seen.size() == 3);
+    /* The first runs alone and checkpoints at the trunk; the rest follow as one batch. */
+    CHECK(sched.batches == std::vector<size_t>({ 1, 2 }));
+    for (size_t i = 0; i < 3; ++i) {
+        const Request& rq = sched.seen[i];
+        const int64_t slot = c["questions"][i]["slot"].get<int64_t>();
+        const std::vector<int32_t> want_prompt(ids.begin(), ids.begin() + slot + 1);
+        if (rq.prompt != want_prompt)
+            fprintf(stderr, "    question %zu: prompt %zu ids, the colon's cut is %lld\n", i,
+                    rq.prompt.size(), (long long)(slot + 1));
+        CHECK(rq.prompt == want_prompt);
+        REQUIRE(rq.token_scores != nullptr);
+        CHECK(rq.token_scores->tokens == want.questions[i].candidates);
+        CHECK_EQ(rq.max_tokens, 1);
+    }
+    CHECK_EQ(sched.seen[0].checkpoint_at, c["trunk"].get<int64_t>());
+    CHECK_EQ(sched.seen[1].checkpoint_at, (int64_t)0);
+    CHECK_EQ(sched.seen[2].checkpoint_at, (int64_t)0);
+    CHECK_EQ(sched.errors, 0);
+    const json j = json::parse(res.body);
+    CHECK_EQ(j["model"].get<std::string>(), "hs-decide-1-flash");
+    REQUIRE(j["answers"].is_object());
+    CHECK_EQ(j["answers"].size(), (size_t)3);
+    for (const HsDecideQuestion& q : want.questions) CHECK(j["answers"].contains(q.name));
+    CHECK_EQ(j["usage"]["input_tokens"].get<int64_t>(), (int64_t)ids.size());
+    CHECK_EQ(j["usage"]["output_tokens"].get<int>(), 0);
+}
+
+/* /v1/systemone answers hsdecide's protocol only for a container that declares it, and the 501
+ * for one that does not names how to declare it. */
+TEST(hsdecide_answers_only_for_a_declared_container) {
+    for (const char* type : { "", "hsdecide" }) {
+        ScoringScheduler sched;
+        FakeTok tok;
+        Deps d;
+        d.sched = &sched;
+        d.tok = &tok;
+        ServerOptions o;
+        o.model_id = "hs-decide-1-flash";
+        o.decision_type = type;
+        Server srv(d, o);
+        HttpResponse res = srv.router().call("POST", "/v1/systemone",
+            R"({"state": "s", "questions": {"q": {"type": "noul", "instructions": "x"},
+                                            "c": {"type": "choice", "instructions": "y",
+                                                  "criteria": {"one": null, "two": null}}}})");
+        if (!*type) {
+            CHECK_EQ(res.status, 501);
+            CHECK(has(res.body, "decision.type=hsdecide"));
+            continue;
+        }
+        REQUIRE(res.status == 200);
+        const json j = json::parse(res.body);
+        CHECK_EQ(j["model"].get<std::string>(), "hs-decide-1-flash");
+        CHECK(j["answers"].contains("q"));
+        CHECK(j["answers"].contains("c"));
+        CHECK_EQ(j["usage"]["output_tokens"].get<int>(), 0);
+        std::lock_guard<std::mutex> lk(sched.mu);
+        REQUIRE(sched.seen.size() == 2);
+        for (const Request& rq : sched.seen) {
+            CHECK(rq.token_scores != nullptr);
+            CHECK_EQ(rq.max_tokens, 1);
+            CHECK_EQ(rq.sp.temp, 0.0f);
+        }
+    }
+}
+
+/* More questions than the server admits at once is the refusal clients answer by sending less
+ * (`max_tokens_exceeded`), and it is refused before anything is scored: a 400 of the plain kind
+ * would leave the questions submitted and answered to nothing. */
+TEST(hsdecide_over_the_admission_places_is_refused_before_anything_is_scored) {
+    FakeTok tok;
+    ScoringScheduler sched;
+    Deps d;
+    d.sched = &sched;
+    d.tok = &tok;
+    ServerOptions o = hsdecide_options();
+    o.queue_depth = 8;
+    const json& c = fixtures()["cases"][4];  /* twelve questions */
+    {
+        Server srv(d, o);
+        const HttpResponse res = srv.router().call("POST", "/v1/systemone", c["request"].dump());
+        CHECK_EQ(res.status, 400);
+        CHECK(has(res.body, "max_tokens_exceeded"));
+        CHECK(has(res.body, "12 questions"));
+        CHECK_EQ(srv.in_flight(), (int64_t)0);
+        sched.join();
+    }
+    std::lock_guard<std::mutex> lk(sched.mu);
+    CHECK_EQ(sched.seen.size(), (size_t)0);
+    CHECK_EQ(sched.batches.size(), (size_t)0);
 }
 
 RAD_TEST_MAIN()

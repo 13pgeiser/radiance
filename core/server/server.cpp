@@ -5,6 +5,7 @@
 #include <cstdio>
 #include "clef.h"
 #include "front.h"
+#include "hsdecide.h"
 #include "laya.h"
 #include "mica.h"
 #include "rad_laya.h"
@@ -2227,13 +2228,14 @@ HttpResponse Server::handle_systemone(const HttpRequest& req) {
     if (opt_.decision_type == "laya") return handle_laya(req);
     if (opt_.decision_type == "readout") return handle_readout(req);
     if (opt_.decision_type == "mica") return handle_mica(req);
+    if (opt_.decision_type == "hsdecide") return handle_hsdecide(req);
     if (opt_.decision_type != "d1")
         return error_response(err_not_implemented(
             "/v1/systemone serves a decision model; this container does not declare one "
             "(convert d1 with --set decision.type=d1, clef with --set decision.type=clef; "
             "rad-convert sets laya for a Laya checkpoint directory, mica with --set "
             "decision.type=mica, the readout models with --arch readout --set "
-            "decision.type=readout)"),
+            "decision.type=readout, hs-decide-1-flash with --set decision.type=hsdecide)"),
             req.peer);
 
     DecisionRequest r;
@@ -2451,6 +2453,60 @@ HttpResponse Server::handle_mica(const HttpRequest& req) {
     }
     json answers;
     if (mica_answers(r, dist, &answers, &err) < 0) return error_response(err, req.peer);
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(json{
+        { "model", opt_.model_id },
+        { "answers", std::move(answers) },
+        { "usage", { { "input_tokens", input_tokens }, { "output_tokens", 0 } } } }));
+}
+
+/* hs-decide-1-flash (hsdecide.h): d1's readout over the release's one prompt, each question read
+ * at its colon. Question i's prompt is the request's ids up to its colon; everything before the
+ * answer lines is the trunk the prefix cache carries. */
+HttpResponse Server::handle_hsdecide(const HttpRequest& req) {
+    std::call_once(hsdecide_once_, [this] {
+        hsdecide_codes_rc_ = hsdecide_codes(*deps_.tok, &hsdecide_codes_);
+    });
+    if (hsdecide_codes_rc_ != RAD_OK)
+        return error_response(err_not_implemented("this container's tokenizer has fewer than 255 "
+                                                  "single-token answer codes; hs-decide-1-flash "
+                                                  "needs its own tokenizer"),
+                              req.peer);
+    /* One position stays free for the token a request samples and discards. */
+    const int64_t cap = lim_.max_ctx > 0 ? std::min<int64_t>(opt_.hsdecide_max_request_tokens,
+                                                             lim_.max_ctx - 1)
+                                         : opt_.hsdecide_max_request_tokens;
+    HsDecideRequest r;
+    ApiError err;
+    if (parse_hsdecide_request(req.body, *deps_.tok, lim_, opt_.model_id, hsdecide_codes_, cap,
+                               &r, &err) < 0)
+        return error_response(err, req.peer);
+    const size_t n = r.questions.size();
+    /* More questions than admission places would be a plain 400, which a System One client does
+     * not answer by sending less; this one it does. */
+    if ((int64_t)n > queue_depth_)
+        return error_response(hsdecide_overflow(std::to_string(n) + " questions; this server admits " +
+                                                std::to_string(queue_depth_) + " at once"),
+                              req.peer);
+    std::vector<std::vector<int32_t>> prompts, candidates;
+    std::vector<std::string> names;
+    for (const HsDecideQuestion& q : r.questions) {
+        prompts.emplace_back(r.ids.begin(), r.ids.begin() + q.slot + 1);
+        candidates.push_back(q.candidates);
+        names.push_back(q.name);
+    }
+    const int64_t input_tokens = (int64_t)r.ids.size();
+    std::vector<std::vector<float>> logits;
+    if (auto no = score_prompts(req, " (hsdecide)", prompts, candidates, names,
+                                n > 1 ? r.trunk : 0, nullptr, input_tokens, &logits))
+        return std::move(*no);
+    json answers = json::object();
+    for (size_t i = 0; i < n; ++i) {
+        const std::vector<double> row(logits[i].begin(), logits[i].end());
+        json a;
+        if (hsdecide_answer(r.questions[i], row, &a, &err) < 0) return error_response(err, req.peer);
+        answers[r.questions[i].name] = std::move(a);
+    }
     metrics_.observe_http(200);
     return HttpResponse::json_body(200, json_dump(json{
         { "model", opt_.model_id },
