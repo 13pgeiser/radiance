@@ -105,6 +105,7 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
         { "hunyuan3d2", "" }, { "hyv3", "" }, { "hyv3", "fp8" }, { "hyv3", "gguf_ftype_15" },
         { "hyv4flash", "" },
         { "inkling2", "" }, { "kandinskyimagesr", "" }, { "laya", "" }, { "lfm2", "" }, { "lfm3", "" }, { "llama", "" }, { "mistral3", "" },
+        { "modernbert", "" },
         { "llama", "fp8_e4m3" }, { "nemotronh", "" }, { "nomicbert", "" }, { "qwen3", "" },
         { "qwen3", "w8a8_ffn_fwht128" }, { "qwen35", "" },
         { "museglimmer", "" },

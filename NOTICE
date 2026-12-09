@@ -365,6 +365,8 @@ Written by Deadcode, with contributions from:
 - jbox5: AQL compatibility with rocprofv3 --pmc and --kernel-trace
 - ominiverdi: per-effort reasoning token bounds
 - omnicy: Qwen tool-call </parameter> lookahead suffix handling
+- nuvoid: the ModernBERT plugin (arch/modernbert) -- a ModernBertModel pooled to an
+  embedding, the sequence classification head on /classify, and data/recipes/modernbert-f16.recipe
 
 This product includes software from the following projects, each under the MIT License. The
 license text is in the file named beside each.
