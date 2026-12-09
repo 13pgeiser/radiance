@@ -438,6 +438,7 @@ std::string Front::capabilities(const std::string& name) const {
     for (auto& p : entries_)
         if (p->name == name && !p->removed) {
             Entry* t = routed_locked(p.get());
+            if (!p->members.empty()) return pool_caps_locked(p.get(), t);
             return t ? t->caps : std::string();
         }
     return std::string();
@@ -596,26 +597,79 @@ Front::Ask Front::read_ask(const HttpRequest& q) {
     return a;
 }
 
-bool Front::fits(const std::string& caps, const Ask& a) {
+std::string Front::misfit(const std::string& caps, const Ask& a) {
     const json c = json::parse(caps.empty() ? std::string("{}") : caps, nullptr, false);
-    if (!c.is_object()) return true;
+    if (!c.is_object()) return std::string();
     auto limit = [&](const char* k) {
         const auto it = c.find(k);
         return it != c.end() && it->is_number() ? it->get<double>() : -1.0;
     };
+    auto num = [](double v) { return std::to_string((long long)v); };
     if (a.width > 0 && a.height > 0 && limit("image_max_output_pixels") >= 0 &&
         (double)(a.width * a.height) > limit("image_max_output_pixels"))
-        return false;
-    if (a.refs > 0 && c.value("image_generation", false) &&
-        (!c.value("image_edit", true) ||
-         (limit("image_max_ref_images") >= 0 && (double)a.refs > limit("image_max_ref_images"))))
-        return false;
-    if (a.loras && c.contains("loras") && c["loras"] == false) return false;
+        return "makes at most " + num(limit("image_max_output_pixels")) + " pixels an image";
+    if (a.refs > 0 && c.value("image_generation", false)) {
+        if (!c.value("image_edit", true)) return "edits no pictures";
+        if (limit("image_max_ref_images") >= 0 && (double)a.refs > limit("image_max_ref_images"))
+            return "takes at most " + num(limit("image_max_ref_images")) + " pictures a request";
+    }
+    if (a.loras && c.contains("loras") && c["loras"] == false) return "takes no LoRA adapters";
     if (a.seconds > 0 && limit("video_max_frames") > 0 && limit("video_fps_num") > 0 &&
         limit("video_fps_den") > 0 &&
         a.seconds * limit("video_fps_num") / limit("video_fps_den") > limit("video_max_frames"))
-        return false;
-    return true;
+        return "makes at most " + num(limit("video_max_frames")) + " frames a video";
+    return std::string();
+}
+
+bool Front::fits(const std::string& caps, const Ask& a) { return misfit(caps, a).empty(); }
+
+std::string Front::pool_caps(const std::string& routed, const std::vector<std::string>& members) {
+    json c = json::parse(routed.empty() ? std::string("{}") : routed, nullptr, false);
+    if (!c.is_object() || c.empty()) return routed;
+    std::vector<json> known;
+    for (const std::string& m : members) {
+        json j = json::parse(m.empty() ? std::string("{}") : m, nullptr, false);
+        if (j.is_object() && !j.empty()) known.push_back(std::move(j));
+    }
+    /* The limits fit() reads become the widest a known member states; one that states none
+     * takes anything, so the pool does too. */
+    for (const char* k : { "image_max_output_pixels", "image_max_ref_images" }) {
+        if (!c.contains(k) || !c[k].is_number()) continue;
+        for (const json& j : known) {
+            const auto it = j.find(k);
+            if (it == j.end() || !it->is_number()) { c.erase(k); break; }
+            if (it->get<double>() > c[k].get<double>()) c[k] = *it;
+        }
+    }
+    auto seconds = [](const json& j) {
+        const double n = j.value("video_fps_num", 0.0), d = j.value("video_fps_den", 0.0);
+        return n > 0 && d > 0 && j.value("video_max_frames", 0.0) > 0
+                   ? j.value("video_max_frames", 0.0) * d / n : -1.0;
+    };
+    if (seconds(c) > 0)
+        for (const json& j : known) {
+            if (seconds(j) < 0) { c.erase("video_max_frames"); break; }
+            if (seconds(j) > seconds(c))
+                for (const char* k : { "video_max_frames", "video_fps_num", "video_fps_den" }) c[k] = j[k];
+        }
+    for (const json& j : known)
+        if (!c.value("image_edit", true) && j.value("image_edit", true)) c["image_edit"] = true;
+    if (c.contains("loras") && c["loras"] == false)
+        for (const json& j : known)
+            if (!j.contains("loras") || j["loras"] != false) {
+                if (j.contains("loras")) c["loras"] = j["loras"];
+                else c.erase("loras");
+                break;
+            }
+    return c.dump();
+}
+
+std::string Front::pool_caps_locked(const Entry* virt, const Entry* routed) const {
+    std::vector<std::string> members;
+    for (const std::string& m : virt->members)
+        for (auto& p : entries_)
+            if (!p->removed && p->name == m) { members.push_back(p->caps); break; }
+    return pool_caps(routed ? routed->caps : std::string(), members);
 }
 
 Front::Entry* Front::routed_locked(Entry* e, const Ask* ask) const {
@@ -1110,7 +1164,24 @@ HttpResponse Front::forward(HttpRequest q) {
         const Entry* a = resolve(model);
         if (a && !a->members.empty()) ask.emplace();
     }
-    if (ask) *ask = read_ask(q);
+    if (ask) {
+        *ask = read_ask(q);
+        /* A request no member fits is refused here when the pool's card refuses it too, so the
+         * refusal names the pool's limit rather than the member's routing chose. */
+        std::lock_guard<std::mutex> lk(mu_);
+        if (Entry* a = resolve(model); a && !a->members.empty()) {
+            bool any = false;
+            for (const std::string& m : a->members)
+                for (auto& p : entries_)
+                    if (!p->removed && p->name == m) {
+                        any |= fits(p->caps, *ask);
+                        break;
+                    }
+            const std::string why = any ? std::string() : misfit(pool_caps_locked(a, routed_locked(a)), *ask);
+            if (!why.empty())
+                return refuse(q.path, 400, "invalid_request_error", "model '" + model + "' " + why);
+        }
+    }
     bool open = false, cvec_names = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1239,6 +1310,7 @@ HttpResponse Front::models(const HttpRequest& q) {
         std::shared_ptr<void> l;
         bool isv = false;
         std::vector<std::string> pool;
+        std::string widened;
         {
             std::lock_guard<std::mutex> lk(mu_);
             Entry* r = resolve(id);
@@ -1262,6 +1334,7 @@ HttpResponse Front::models(const HttpRequest& q) {
             }
             e = rt;
             l = lease_quiet(rt);
+            if (isv) widened = pool_caps_locked(r, rt);
         }
         HttpRequest one = q;
         const size_t colon = id.find(':');
@@ -1279,6 +1352,8 @@ HttpResponse Front::models(const HttpRequest& q) {
                 card["virtual"] = true;
                 card["pool"] = pool;
                 card["routes_to"] = e->name;
+                if (card.contains("capabilities") && !widened.empty())
+                    card["capabilities"] = json::parse(widened, nullptr, false);
                 resp.body = card.dump();
             }
         }

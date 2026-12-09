@@ -135,6 +135,11 @@ public:
     /* Whether a model would accept `a`, by the limits its card (`caps`, capabilities()) states;
      * a limit not stated, or a card not known yet, accepts. */
     static bool fits(const std::string& caps, const Ask& a);
+    /* Why a card refuses `a`, or empty when it fits. */
+    static std::string misfit(const std::string& caps, const Ask& a);
+    /* A virtual id's card capabilities: the routed member's, with the limits fits() reads widened
+     * to the widest among the members whose cards are known (`members`). */
+    static std::string pool_caps(const std::string& routed, const std::vector<std::string>& members);
     /* Forgets a model (hot reload removed it): requests for it are 404 from now on. Waits for its
      * leases like detach(). */
     void remove(const std::string& name);
@@ -305,6 +310,8 @@ private:
      * `ask` (none: a request that asks nothing). Null when the pool names nothing the Front can
      * serve. `e` itself when ordinary. */
     Entry* routed_locked(Entry* e, const Ask* ask = nullptr) const;
+    /* pool_caps() of a virtual id, from its members' cards as known now; under mu_. */
+    std::string pool_caps_locked(const Entry* virt, const Entry* routed) const;
     /* Makes a leased request name the server it reached: `base:adapter` becomes the adapter's
      * own name and a virtual id (§8.5) becomes the member's name (its adapter tail kept).
      * `via_virtual` is the lease's verdict, taken under the lock, that the name the request

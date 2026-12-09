@@ -798,6 +798,15 @@ TEST(a_pool_request_fits_by_the_member_card) {
     Front::Ask shorter = f;
     shorter.seconds = 5;
     CHECK(Front::fits(video, shorter));
+
+    /* A pool's card states the widest limits among its members, and why it refuses. */
+    const json pool = json::parse(Front::pool_caps(small, {small, large, ""}));
+    CHECK_EQ(pool.value("image_max_ref_images", 0), 4);
+    CHECK_EQ(pool.value("image_max_output_pixels", 0), 4194304);
+    CHECK(!json::parse(Front::pool_caps(small, {small, R"({"image_generation":true})"})).contains("image_max_ref_images"));
+    Front::Ask five = a;
+    five.refs = 5;
+    CHECK_EQ(Front::misfit(pool.dump(), five), "takes at most 4 pictures a request");
 }
 
 /* A reload that drops a virtual id removes the name while a request still waits through it:
