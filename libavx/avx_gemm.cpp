@@ -1631,8 +1631,6 @@ static bool rows_form(const RadArgs* a, RowGather* g, RowScale* rs) {
     if (per_row) {
         rs->ids = g->ids;
         rs->voff = g->voff;
-        rs->out = g->out;
-        rs->x_ld = ld;
         rs->scale = sc->data;
         rs->dtype = sc->dtype;
         rs->stride = 1;

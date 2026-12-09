@@ -282,7 +282,7 @@ int rad_mtp_couple_propose_args(const RadArgs* a, RadMtpCoupleProposeCall* out) 
     c.vocab = v;
     c.round = (int)rad_param_geti(a->p, a->n_p, "round", 0);
     c.q_temp = (float)rad_param_getf(a->p, a->n_p, "q_temp", 1.0);
-    if (!(c.q_temp > 0.0f) || c.q_temp != c.q_temp || c.q_temp > 1e6f) return RAD_E_INVAL;
+    if (!(c.q_temp > 0.0f) || c.q_temp > 1e6f) return RAD_E_INVAL;
     c.idx   = (int32_t*)a->t[0].data;
     c.val   = (const float*)a->t[1].data;
     c.card  = (const int32_t*)a->t[2].data;
@@ -447,7 +447,7 @@ int rad_dflash_couple_args(const RadArgs* a, RadDflashCoupleCall* out) {
     RadDflashCoupleCall c{};
     c.M = M; c.steps = steps; c.K = K; c.R = R; c.vocab = v; c.anchor_stride = astr;
     c.q_temp = (float)rad_param_getf(a->p, a->n_p, "q_temp", 1.0);
-    if (!(c.q_temp > 0.0f) || c.q_temp != c.q_temp || c.q_temp > 1e6f) return RAD_E_INVAL;
+    if (!(c.q_temp > 0.0f) || c.q_temp > 1e6f) return RAD_E_INVAL;
     if ((c.ld_cand  = plane2(t[0], RAD_I32, M * steps, K)) < 0) return RAD_E_SHAPE;
     if ((c.ld_unary = plane2(t[1], RAD_F32, M * steps, K)) < 0) return RAD_E_SHAPE;
     if (t[2].data && (c.ld_hp = plane2(t[2], RAD_BF16, M * steps, R)) < 0) return RAD_E_SHAPE;

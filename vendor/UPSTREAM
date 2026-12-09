@@ -107,6 +107,9 @@ vendor/llama/common/jinja/                   <- llama.cpp common/jinja/
                    appended one step at a time, uncapped, and chained repetitions multiply past
                    any bound -- so a repetition whose result passes 64 MiB throws the same
                    exception, at any step of the chain.
+                   Added 2026-12: positional `str.format` (`{}`, `{0}`, `{{`/`}}`) in value.cpp and
+                   `None in [...]` / `None not in [...]` membership over arrays in runtime.cpp
+                   (required by Hy4-Flash's chat_template.jinja).
 
 vendor/llama/common/chat.{h,cpp}
 vendor/llama/common/chat-auto-parser.h

@@ -816,6 +816,8 @@ const func_builtins & value_string_t::get_builtins() const {
                 if (field.empty()) {
                     idx = next_auto++;
                 } else if (field.find_first_not_of("0123456789") == std::string::npos) {
+                    if (field.size() > 9)
+                        throw raised_exception("format(): replacement index " + field + " out of range for positional args");
                     idx = static_cast<size_t>(std::stoull(field));
                 } else {
                     throw not_implemented_exception("format(): only positional fields are implemented, got '{" + field + "}'");

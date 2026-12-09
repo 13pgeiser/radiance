@@ -1003,10 +1003,10 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         if (!a->scratch || a->scratch_bytes < r4d_moe_blockmap_bytes(cap))
             return R4D_NO(RAD_E_SCRATCH);
         g.map = (uint32_t*)a->scratch;
-        /* The packed map: the one form built with it (the 4-bit, 2^16-state one, Flash-Next's), from
-         * kPackMinRowsPerExpert rows an expert or as pinned, where the rows' 32-bit offsets reach
-         * all of the activation and the scratch holds its entries (an expert at most one per
-         * 128 rows begun and one for its dot remainder, and the tail). */
+        /* The packed map: the forms built with it (the 3-bit and 4-bit 2^16-state ones, see
+         * pack_map_form), from kPackMinRowsPerExpert rows an expert or as pinned, where the rows'
+         * 32-bit offsets reach all of the activation and the scratch holds its entries (an expert
+         * at most one per 128 rows begun and one for its dot remainder, and the tail). */
         const uint32_t pin = map_tiles_pin();
         /* A split takes the packed map whatever the rows: its entries carry their row counts, and
          * its bytes are the run map's. */

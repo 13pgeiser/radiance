@@ -813,7 +813,9 @@ static int kv_store_i8_row_emit(const RadArgs* a, RadStream stream) {
 /* The int8 store: the cache's last extent is a token's row, 2 * head_dim + 4 bytes, or -- X-07 --
  * the rotated int8 latent row when `rope_dim` is given. */
 extern "C" int gen_rad_kv_store_i8(const RadArgs* a, RadStream stream) {
-    if (gen_geti_or(a, "rope_dim", 0) > 0) return kv_store_i8_row_emit(a, stream);
+    const long long rope_dim = gen_geti_or(a, "rope_dim", 0);
+    if (rope_dim < 0) return GEN_NO(RAD_E_SHAPE);
+    if (rope_dim > 0) return kv_store_i8_row_emit(a, stream);
     KvStoreGeom g{};
     const int rc = kv_store_geom(a, &g, 32, 4);
     if (rc != RAD_OK) return rc;
@@ -869,7 +871,9 @@ extern "C" int gen_rad_kv_store_streamed(const RadArgs* a, RadStream stream) {
 /* The same into the int8 cache: kv_store_i8's workgroup, a head's dims one a lane, and a row of
  * 2 * head_dim + 4 bytes in both planes. */
 static int kv_store_streamed_i8(const RadArgs* a, RadStream stream) {
-    if (gen_geti_or(a, "rope_dim", 0) > 0) {
+    const long long rope_dim = gen_geti_or(a, "rope_dim", 0);
+    if (rope_dim < 0) return GEN_NO(RAD_E_SHAPE);
+    if (rope_dim > 0) {
         KvStoreGeom g{};
         const int rc = kv_store_geom(a, &g, -1);
         if (rc != RAD_OK) return rc;
@@ -882,6 +886,7 @@ static int kv_store_streamed_i8(const RadArgs* a, RadStream stream) {
         if (res->dtype != RAD_I32 || !gen_contig(res)) return GEN_NO(RAD_E_STRIDE);
         if (host->dtype != RAD_U8 || !gen_contig(host) || host->rank != 2)
             return GEN_NO(RAD_E_STRIDE);
+        if (!gen_aligned(host->data, 16)) return GEN_NO(RAD_E_ALIGN);
         const long long row    = g.block_size * o.row_bytes;
         const long long blocks = host->shape[0], slots = g.kv->shape[0];
         if (blocks <= 0 || slots <= 0 || row <= 0) return GEN_NO(RAD_E_SHAPE);

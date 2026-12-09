@@ -22,8 +22,6 @@ namespace avx {
 struct RowScale {
     const int32_t*  ids;
     int64_t         voff;
-    const uint16_t* out;
-    int64_t         x_ld;
     const void*     scale;      /* one entry a table row */
     uint32_t        dtype;
     int64_t         stride;     /* elements between entries */

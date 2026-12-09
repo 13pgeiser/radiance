@@ -334,7 +334,7 @@ static int d_prefill_tail(const DeriveInput& in, int32_t* out, int64_t cap, int6
     /* Every decode row, sampled or not: the compact pass reads its rows [0, DT) as the batch's
      * decode rows (block table, seqused, the stable instance), so they stay whole and in place
      * in both variants (the plugin checks it: hyv4flash.cpp, tail_keeps_decode). */
-    std::fill_n(keep.begin(), p.n_tok_decode, (uint8_t)1);
+    std::fill_n(keep.begin(), std::min<int64_t>(p.n_tok_decode, in.n_tok), (uint8_t)1);
     if (anchors) {
         for (int64_t s = p.n_seq_decode; s < in.n_seq; ++s)
             if (in.cu_seqlens[s + 1] > in.cu_seqlens[s])
