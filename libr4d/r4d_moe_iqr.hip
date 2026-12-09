@@ -787,6 +787,12 @@ constexpr uint32_t kOneWaveMinRows = 20;
 #define R4D_MOEIQR_FORMS(X)                                                                       \
     X(2, 15) X(2, 16) X(3, 16) X(4, 16) X(5, 16) X(6, 16)
 
+/* The forms the packed map's grid is built for: the 4-bit, 2^16-state one (Qwen3.8-Flash-Next's
+ * gate_up) and the 3-bit one (Hy4-flash's gate_up, 1536 rows by K 1536 at TP2). */
+constexpr bool pack_map_form(uint32_t bits, uint32_t L) {
+    return L == 16u && (bits == 3u || bits == 4u);
+}
+
 struct Launch {
     const int8_t* x;
     const float* xs;
@@ -843,9 +849,9 @@ int launch_form(const Launch& g, RadStream stream) {
     const bool dot_wide = g.dot_wide && !g.map && g.nkb >= 8u && g.T >= kOneWaveMinRows;
     const bool rtb2 = (g.N % 32u) == 0u;
     if (g.map && g.packed) {
-        /* the packed map's grid, the one form built with it (see moe_iqr_launch) */
+        /* the packed map's grid, the forms built with it (see moe_iqr_launch) */
         rc = R4D_NO(RAD_E_UNSUPPORTED);
-        if constexpr (F::B == 4 && F::L == 16)
+        if constexpr (pack_map_form(F::B, F::L))
             rc = R4D_EMIT(stream, (moe_iqr_kernel<F, 1u, 4u, true, kPackTiles, 1u, R4dUnchained, true>),
                           dim3(g.gx, g.N / 64u), dim3(4u * kWave), 0, g.x, g.xs, g.c[0], g.c[1],
                           g.c[2], g.c[3], g.sorted, g.off, g.y, (const uint32_t*)g.map, g.T,
@@ -1006,7 +1012,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
          * its bytes are the run map's. */
         const bool split_on = split && split->data && split->dtype == RAD_I32;
         const long long capp = split_on ? pack_cap_split(T, n_expert) : pack_cap(T, n_expert);
-        g.packed = fm.bits == 4 && fm.L == 16 &&
+        g.packed = pack_map_form(fm.bits, fm.L) &&
                    (split_on || (pin ? pin == kPackTiles : T >= kPackMinRowsPerExpert * n_expert)) &&
                    (unsigned long long)M * (unsigned long long)a_ld + (unsigned long long)K <
                        (1ull << 32) &&
