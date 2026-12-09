@@ -2827,12 +2827,19 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 }
             };
 
+            /* The fused window-key op (kv_f) is one workgroup that outlasts q_an several times
+             * over. Beside q_an it would hold up q_b, which is ordered behind q_an and so waits for
+             * every dispatch in flight; issued after q_b it joins q_b's dispatches and runs under
+             * that GEMV instead. The unfused key norm stays beside q_an, which it does not outlast. */
             c_gemm();
             q_a(); kv_g();
             i_w(); c_work();
-            q_an(); kv_n();
+            q_an();
+            if (!L.kv_f) kv_n();
             i_q(); c_pool();
-            q_b(); kv_rope();
+            q_b();
+            if (L.kv_f) kv_n();
+            kv_rope();
             if (!L.src) i_rope();   /* at a source it reads the angles c_tab rewrites */
             c_tail(); c_norm();
             q_rope(); kv_q();
