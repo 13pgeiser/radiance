@@ -345,6 +345,17 @@ static const RadConstraint cSwigluClampedQuant[] = {
 };
 static const RadConstraint cTconvDw[] = { C_IN("dtype", "bf16"), C_EQ("k", 5), C_DIV("n", 8) };
 static const RadConstraint cU8Row4[]    = { C_IN("dtype", "u8"), C_DIV("n", 4) };
+/* The image filters' ops (gen_filter.hip). */
+static const RadConstraint cFiltElem[]  = { C_IN("dtype", "bf16 f32"), C_GE("n", 1) };
+static const RadConstraint cUnshuffle[] = { C_IN("dtype", "bf16 f32"), C_GE("C", 1), C_GE("r", 1) };
+static const RadConstraint cConv2dDw[]  = { C_IN("dtype", "bf16"), C_GE("n", 1), C_GE("width", 1),
+                                            C_GE("k", 1), C_IN("act", "none gelu") };
+static const RadConstraint cAttnSwin[]  = { C_IN("dtype", "bf16"), C_GE("head_dim", 1),
+                                            C_LE("head_dim", 64), C_GE("n_head", 1) };
+static const RadConstraint cXca[]       = { C_IN("dtype", "bf16"), C_GE("head_dim", 1),
+                                            C_LE("head_dim", 64), C_GE("n_head", 1) };
+static const RadConstraint cGateMix[]   = { C_IN("dtype", "bf16"), C_GE("n", 1) };
+static const RadConstraint cPoolWide[]  = { C_IN("dtype", "bf16"), C_GE("n", 1), C_GE("k", 1024) };
 
 static const RadConstraint cNormJoin[] = {
     C_GE("n", 1), C_LE("n", 6144), C_IN("dtype", "bf16"),
@@ -761,6 +772,12 @@ ROW_DEV_NOTUNE("attn_local_rel_bf16", "attn_local_rel", "attn",
     "any head_dim and heads, left <= 63, right 0; a workgroup a (row, head), each logit a workgroup sum",
     "bf16 q / k / v / relk / out, bf16 or f32 per-dim scale, f32 softmax",
     GEN_PRIO_ONLY, cAttnLocalRel, gen_rad_attn_local_rel),
+/* Before pool_rows_bf16: where both match (k >= 1024) the row declared first is chosen. */
+ROW_DEV_NOTUNE("pool_rows_wide_bf16", "pool_rows", "elem",
+    "mean over few long windows (DAT's global pool)",
+    "k >= 1024: 32 columns a block, 32 lanes of rows a column, an LDS tree over the lanes",
+    "bf16 in and out, f32 sum (tree order: within rounding of libref's), two roundings",
+    GEN_PRIO_ONLY, cPoolWide, gen_rad_pool_rows_wide),
 ROW_DEV_NOTUNE("pool_rows_bf16", "pool_rows", "elem",
     "mean of every k consecutive rows, then a multiplier: a vision pooler over windows its processor laid out consecutively",
     "any n and k; a workgroup an output row, a thread a column",
@@ -1999,6 +2016,48 @@ ROW_DEV_NOTUNE("cond_aug_f32", "cond_aug", "elem",
     "any M and n, row pitches honoured",
     "f32 rows, u32 seed words",
     GEN_PRIO_ONLY, cF32Row, gen_rad_cond_aug),
+
+/* ---- the image filters' (upscalers') ops, gen_filter.hip */
+ROW_DEV_NOTUNE("add_scaled", "add_scaled", "elem",
+    "a + alpha b, one rounding (ESRGAN's residuals)",
+    "any M and n, row pitches honoured",
+    "bf16 a, b and y, or f32 all three",
+    GEN_PRIO_ONLY, cFiltElem, gen_rad_add_scaled),
+ROW_DEV_NOTUNE("pixel_unshuffle", "pixel_unshuffle", "elem",
+    "space to depth in torch's channel order",
+    "any C and r dividing the image, x's row pitch honoured",
+    "bf16 or f32 x and y",
+    GEN_PRIO_ONLY, cUnshuffle, gen_rad_pixel_unshuffle),
+ROW_DEV_NOTUNE("pixel_shuffle", "pixel_shuffle", "elem",
+    "depth to space in torch's order, + a residual",
+    "any C and r, x's and res's row pitches honoured",
+    "bf16 or f32 x, res and y",
+    GEN_PRIO_ONLY, cUnshuffle, gen_rad_pixel_shuffle),
+ROW_DEV_NOTUNE("conv2d_dw_bf16", "conv2d_dw", "conv",
+    "depthwise k x k over row-held pixels, gelu, gate (DAT)",
+    "any n, width and odd k; x's, g's and y's row pitches honoured",
+    "bf16 x, g and y; bf16 or f32 w and b",
+    GEN_PRIO_ONLY, cConv2dDw, gen_rad_conv2d_dw),
+ROW_DEV_NOTUNE("attn_swin_bf16", "attn_swin", "attn",
+    "shifted-window attention, position-bias table (DAT): a workgroup a (window, head), a thread a query",
+    "head_dim <= 64, the window's K and V within 64 KiB of LDS; row pitches honoured",
+    "bf16 q, k, v and out; bf16 or f32 bias",
+    GEN_PRIO_ONLY, cAttnSwin, gen_rad_attn_swin),
+ROW_DEV_NOTUNE("attn_xca_map_bf16", "attn_xca_map", "attn",
+    "channel attention's map, a workgroup a channel row, 32-lane sums met in LDS",
+    "head_dim <= 64; q's and k's row pitches honoured",
+    "bf16 q and k; bf16 or f32 temp; f32 A",
+    GEN_PRIO_ONLY, cXca, gen_rad_attn_xca_map),
+ROW_DEV_NOTUNE("attn_xca_apply_bf16", "attn_xca_apply", "attn",
+    "channel attention's map applied",
+    "n_head head_dim^2 <= 16384; row pitches honoured",
+    "f32 A; bf16 v and out",
+    GEN_PRIO_ONLY, cXca, gen_rad_attn_xca_apply),
+ROW_DEV_NOTUNE("gate_mix_bf16", "gate_mix", "elem",
+    "a gc[col] + b gr[row], one rounding (DAT)",
+    "any M and n, row pitches honoured",
+    "bf16 throughout",
+    GEN_PRIO_ONLY, cGateMix, gen_rad_gate_mix),
 
 ROW_DEV_NOTUNE("swiglu_clamped_quant_fp8", "swiglu_clamped_quant_fp8", "quant",
     "asymmetrically clipped SwiGLU and the fp8 activation quantiser in one pass",

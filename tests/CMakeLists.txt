@@ -893,13 +893,14 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${GEN_DIR}/gen_pair_argmax_
                 ${GEN_DIR}/gen_kv_resolve.hip ${R4D_DIR}/r4d_dsa.hip
                 ${R4D_DIR}/r4d_keyed.hip ${GEN_DIR}/gen_lili.hip
                 ${GEN_DIR}/gen_vit_muse.hip ${GEN_DIR}/gen_vision_cold.hip ${GEN_DIR}/gen_ple_conv_bf16.hip
+                ${GEN_DIR}/gen_filter.hip
                 ${GEN_DIR}/gen_l2_clip_bf16.hip ${R4D_DIR}/r4d_attn_rel.hip ${GEN_DIR}/gen_attn_res.hip ${GEN_DIR}/gen_situ.hip
                 ${R4D_DIR}/r4d_inkling.hip ${R4D_DIR}/r4d_ds41_ggml_mr.hip
                 ${R4D_DIR}/r4d_ds41_walk.hip ${R4D_DIR}/r4d_attn_paged_h256_gqa1.hip
                 # GLM's MLA row, the only attention that reads the rotated int6 cache.
                 ${CMAKE_SOURCE_DIR}/plugin/glm/glm_mla.hip)
 set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc kda mla moefuse kvres
-                  dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvi6r kvr)
+                  dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvi6r kvr filter)
 # Shared compiler discovery and build helper for r4d_emu and halo_emu.
 set(RAD_EMU_NATIVE_CLANG OFF)
 set(RAD_EMU_CXX "")
@@ -1005,7 +1006,7 @@ rad_add_emu_suite(r4d_emu
   TESTS       ${R4D_EMU_TESTS}
   OUT_BUILT   R4D_EMU_BUILT)
 if(R4D_EMU_BUILT)
-  foreach(t pick norm escale qsa lora f32 mhc kda mla moefuse kvres dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvi6r kvr)
+  foreach(t pick norm escale qsa lora f32 mhc kda mla moefuse kvres dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvi6r kvr filter)
     add_test(NAME r4d_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
   endforeach()
   # The attention cases take about 11 s, 7 of them in the two long prefills on the WMMA kernel,
@@ -1018,7 +1019,7 @@ if(R4D_EMU_BUILT)
                        r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_f32 r4d_emu_mhc
                        r4d_emu_kda r4d_emu_moefuse r4d_emu_kvres r4d_emu_kvi6r
                        r4d_emu_dsa r4d_emu_lili r4d_emu_vit r4d_emu_sconv r4d_emu_l2clip r4d_emu_rel r4d_emu_attnres
-                       r4d_emu_inkling r4d_emu_ds41mr r4d_emu_kvr
+                       r4d_emu_inkling r4d_emu_ds41mr r4d_emu_kvr r4d_emu_filter
                        PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
   # The expand, q pack and expand rows cases run the f64 references at the card geometry:
   # a few minutes on the emulator (the matrix row cases run in well under RAD_TEST_TIMEOUT).
@@ -1026,9 +1027,9 @@ if(R4D_EMU_BUILT)
   # The DSpark walk (both kernel forms, 1-4 shards, the key gather's admission): a few minutes on the emulator.
   set_tests_properties(r4d_emu_ds41walk PROPERTIES LABELS "r4d_emu" TIMEOUT 900)
   # The LoRA pair has a libref oracle, and the test holds the emulated kernels to it when it can
-  # load one -- expand bit for bit, shrink to its bound. kda_update is held to libref's within
-  # rounding, and that test needs it.
-  set_tests_properties(r4d_emu_lora r4d_emu_kda PROPERTIES
+  # load one -- expand bit for bit, shrink to its bound. kda_update and the image filters' ops are
+  # held to libref's, and those tests need it.
+  set_tests_properties(r4d_emu_lora r4d_emu_kda r4d_emu_filter PROPERTIES
                        ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home")
   # A seeded random sweep, mostly prefill shapes on the WMMA kernel, which the emulator runs at
   # about 2 s a case: `slow`. `r4d_emu_attn sweep 200` is a longer run by hand, a superset of it.

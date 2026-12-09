@@ -30,6 +30,19 @@ __device__ __forceinline__ float gelu_tanh(float x) {
     return 0.5f * x * (1.0f + tanhf(k0 * (x + k1 * x * x * x)));
 }
 
+// gemm_nt_bias's activations, libref's gemm_epilogue: 1 exact GELU, 2 tanh GELU, 3 leaky ReLU at
+// 0.2 (ESRGAN's), 4 Mish (softplus x above 20), 5 sigmoid, 6 leaky ReLU at 0.01.
+template <int ACT>
+__device__ __forceinline__ float vit_act(float x) {
+    if constexpr (ACT == 1) return gelu_erf(x);
+    if constexpr (ACT == 2) return gelu_tanh(x);
+    if constexpr (ACT == 3) return x < 0.0f ? __fmul_rn(0.2f, x) : x;
+    if constexpr (ACT == 4) return x * tanhf(x > 20.0f ? x : log1pf(expf(x)));
+    if constexpr (ACT == 5) return 1.0f / (1.0f + expf(-x));
+    if constexpr (ACT == 6) return x < 0.0f ? __fmul_rn(0.01f, x) : x;
+    return x;
+}
+
 template <bool F32>
 __device__ __forceinline__ float ldw(const void* p, uint32_t i) {
     return F32 ? ((const float*)p)[i] : bf2f(((const unsigned short*)p)[i]);
@@ -40,7 +53,7 @@ __device__ __forceinline__ float ldw(const void* p, uint32_t i) {
 #define VB_PITCH (VB_BK + 8)      // 144-byte LDS rows, as in gemm_bf16_nt_tiled (bank spread)
 
 // TM x TN WMMA tiles per wave, eight waves as 2 x 4: BM = 2*TM*16, BN = 4*TN*16. ACT: 0 none,
-// 1 exact GELU, 2 tanh GELU. Serves grids under 32 blocks of 128 x 128 at TM 2, TN 1 (64 x 64);
+// else vit_act's. Serves grids under 32 blocks of 128 x 128 at TM 2, TN 1 (64 x 64);
 // larger grids take vit_gemm_wa_kernel below.
 template <int TM, int TN, int ACT, bool RES, bool BF32>
 __global__ __launch_bounds__(256) void vit_gemm_kernel(
@@ -145,8 +158,7 @@ __global__ __launch_bounds__(256) void vit_gemm_kernel(
                 const int m = mb + e;
                 if (m >= M) continue;
                 unsigned short t = f32_to_bf16(acc[i][j][e] + bv);
-                if constexpr (ACT == 1) t = f32_to_bf16(gelu_erf(bf2f(t)));
-                if constexpr (ACT == 2) t = f32_to_bf16(gelu_tanh(bf2f(t)));
+                if constexpr (ACT != 0) t = f32_to_bf16(vit_act<ACT>(bf2f(t)));
                 if constexpr (RES) t = f32_to_bf16(bf2f(R[(size_t)m * ldr + n]) + bf2f(t));
                 C[(size_t)m * ldc + n] = t;
             }
@@ -208,8 +220,7 @@ static_assert(kVBM * kVCPR % kVThreads == 0, "whole chunks a thread");
 template <int ACT, bool RES>
 __device__ __forceinline__ unsigned short vit_finish(float acc, float bv, unsigned short r) {
     unsigned short t = f32_to_bf16(acc + bv);
-    if constexpr (ACT == 1) t = f32_to_bf16(gelu_erf(bf2f(t)));
-    if constexpr (ACT == 2) t = f32_to_bf16(gelu_tanh(bf2f(t)));
+    if constexpr (ACT != 0) t = f32_to_bf16(vit_act<ACT>(bf2f(t)));
     if constexpr (RES) t = f32_to_bf16(bf2f(r) + bf2f(t));
     return t;
 }
@@ -424,6 +435,10 @@ extern "C" int r4d_rad_gemm_nt_bias(const RadArgs* a, RadStream stream) {
     if (act_s && *act_s) {
         if (!std::strcmp(act_s, "gelu")) act = 1;
         else if (!std::strcmp(act_s, "gelu_tanh")) act = 2;
+        else if (!std::strcmp(act_s, "lrelu")) act = 3;
+        else if (!std::strcmp(act_s, "mish")) act = 4;
+        else if (!std::strcmp(act_s, "sigmoid")) act = 5;
+        else if (!std::strcmp(act_s, "lrelu001")) act = 6;
         else if (std::strcmp(act_s, "none")) return R4D_NO(RAD_E_SCHEMA);
     }
     const bool res = R != nullptr, bf32 = B->dtype == RAD_F32;
@@ -450,6 +465,10 @@ extern "C" int r4d_rad_gemm_nt_bias(const RadArgs* a, RadStream stream) {
         do {                                                                                      \
             if (act == 1) VB_L(1, RS, BF);                                                        \
             if (act == 2) VB_L(2, RS, BF);                                                        \
+            if (act == 3) VB_L(3, RS, BF);                                                        \
+            if (act == 4) VB_L(4, RS, BF);                                                        \
+            if (act == 5) VB_L(5, RS, BF);                                                        \
+            if (act == 6) VB_L(6, RS, BF);                                                        \
             VB_L(0, RS, BF);                                                                      \
         } while (0)
 #define VB_RES(BF)                                                                                \
@@ -469,6 +488,10 @@ extern "C" int r4d_rad_gemm_nt_bias(const RadArgs* a, RadStream stream) {
     do {                                                                                          \
         if (act == 1) VB_L(1, RS, BF);                                                            \
         if (act == 2) VB_L(2, RS, BF);                                                            \
+        if (act == 3) VB_L(3, RS, BF);                                                            \
+        if (act == 4) VB_L(4, RS, BF);                                                            \
+        if (act == 5) VB_L(5, RS, BF);                                                            \
+        if (act == 6) VB_L(6, RS, BF);                                                            \
         VB_L(0, RS, BF);                                                                          \
     } while (0)
 #define VB_RES(BF)                                                                                \
