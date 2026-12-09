@@ -468,6 +468,42 @@ int laya_metadata(const std::string& in, const std::string& config_dir, MetaOwn&
     return 0;
 }
 
+/* hs-decide-1-flash (decision.type=hsdecide): decision.json beside the checkpoint states the one
+ * input format the release was trained on; any other is refused here, not answered wrongly later. */
+int hsdecide_metadata(const std::string& in, const std::string& config_dir, MetaOwn& meta) {
+    if (meta.arch != "qwen35") {
+        RAD_ERR("%s: decision.type=hsdecide is a Qwen3.5 checkpoint's (the container's architecture is '%s')",
+                in.c_str(), meta.arch.c_str());
+        return -1;
+    }
+    const std::string path = checkpoint_dir(in, config_dir) + "/decision.json";
+    std::ifstream f(path);
+    Json c;
+    if (!f) {
+        RAD_ERR("%s: decision.type=hsdecide reads the release's decision.json", path.c_str());
+        return -1;
+    }
+    try { f >> c; } catch (const std::exception& e) {
+        RAD_ERR("%s: %s", path.c_str(), e.what());
+        return -1;
+    }
+    const Json t = c.is_object() && c.contains("typed") ? c["typed"] : Json();
+    const bool ok = c.is_object() && c.value("prompt_version", 0) == 2 && t.is_object() &&
+                    t.value("codes", std::string()) == "pairs" &&
+                    t.value("question_labels", std::string()) == "positions" &&
+                    t.contains("truncate") && t["truncate"] == false &&
+                    t.contains("plain_text") && t["plain_text"] == true &&
+                    t.value("max_request_tokens", (int64_t)0) > 0;
+    if (!ok) {
+        RAD_ERR("%s: not hs-decide-1-flash's input format (prompt_version 2; typed: codes pairs, "
+                "question_labels positions, truncate false, plain_text true, max_request_tokens)", path.c_str());
+        return -1;
+    }
+    meta.set("decision.hsdecide.max_request_tokens", std::to_string(t["max_request_tokens"].get<int64_t>()));
+    RAD_INFO("hsdecide %s: max_request_tokens %s", path.c_str(), meta.get("decision.hsdecide.max_request_tokens"));
+    return 0;
+}
+
 /* `blk.12.attn_q.weight` -> 12; -1 for a model-level name (GGUF naming, as in an imatrix). */
 int32_t layer_from_name(const std::string& n) {
     if (!n.starts_with("blk.")) return -1;
@@ -999,6 +1035,9 @@ int main(int argc, char** argv) {
     if (const char* dt = meta.get("decision.type");
         (meta.arch == "laya" || (dt && !std::strcmp(dt, "laya"))) &&
         laya_metadata(in, config_dir, meta, &tokjson) < 0)
+        return 1;
+    if (const char* dt = meta.get("decision.type"); dt && !std::strcmp(dt, "hsdecide") &&
+                                                     hsdecide_metadata(in, config_dir, meta) < 0)
         return 1;
     /* f16 to bf16 rounds, so it is a recipe's rule (spec §4.4). Every Laya checkpoint needs the
      * same rules, so they follow any the caller gave, and the container records them with the
