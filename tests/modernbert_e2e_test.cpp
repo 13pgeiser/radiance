@@ -218,4 +218,62 @@ TEST(a_modernbert_classifier_matches_transformers) {
     CHECK_EQ(s.stop(), 0);
 }
 
+/* A released ModernBERT's tokenizer names [CLS] and [SEP], and no BOS or EOS: the two ids an input
+ * begins and ends on are in its post-processor's template alone. The tiny classifier is given such a
+ * tokenizer (the byte tokenizer's two chat specials, 257 and 258, standing in), and a text must
+ * then be classified exactly as its ids written out with the two around them. */
+TEST(a_modernbert_tokenizer_naming_cls_and_sep_begins_and_ends_a_text_on_them) {
+    const bool keep = std::getenv("RAD_E2E_KEEP") != nullptr;
+    tiny::TempDir dir{ "modernbert-clssep", keep };
+    REQUIRE(dir.ok());
+    const std::string ck = dir / "modernbert-tiny-clssep";
+    REQUIRE_EQ(mkdir(ck.c_str(), 0755), 0);
+    REQUIRE(write_tiny_modernbert(ck, { true, "cls", "gelu_pytorch_tanh", 3 }, 24));
+    /* The two spellings are read from the tokenizer, not written here. */
+    json tk = json::parse(tiny::tokenizer_json());
+    const std::string cls = tk["added_tokens"][1]["content"].get<std::string>();
+    const std::string sep = tk["added_tokens"][2]["content"].get<std::string>();
+    const std::string special = R"({"SpecialToken":{"type_id":0,"id":")";
+    tk["post_processor"] = json::parse(
+        R"({"type":"TemplateProcessing","single":[)" + special + cls + R"("}},)" +
+        R"({"Sequence":{"id":"A","type_id":0}},)" + special + sep + R"("}}]})");
+    REQUIRE(tiny::write_text(ck + "/tokenizer.json", tk.dump()));
+    REQUIRE(tiny::write_text(ck + "/tokenizer_config.json",
+                             json{ { "cls_token", cls }, { "sep_token", sep } }.dump()));
+
+    const std::string rad = dir / "modernbert-tiny-clssep.rad";
+    std::string log;
+    const int st = tiny::run({ RAD_E2E_CONVERT, ck, "-o", rad }, engine_env(), &log, 300);
+    if (st != 0) fprintf(stderr, "    rad-convert exited %d:\n%s\n", st, tail(log).c_str());
+    REQUIRE_EQ(st, 0);
+
+    Server s;
+    REQUIRE(s.start(rad, { "--max-num-seqs", "4", "--max-num-batched-tokens", "512" }));
+    const std::string text = "late parcel";
+    json ids = json::array();
+    ids.push_back((int)tiny::kImStart);
+    for (int32_t t : tiny::byte_ids(text)) ids.push_back((int)t);
+    ids.push_back((int)tiny::kImEnd);
+    int status = 0;
+    const json by_ids = call(s.port, "POST", "/v1/classify",
+                             json{ { "input", ids }, { "use_activation", false } }, &status);
+    REQUIRE_EQ(status, 200);
+    const json by_text = call(s.port, "POST", "/v1/classify",
+                              json{ { "input", text }, { "use_activation", false } }, &status);
+    if (status != 200)
+        fprintf(stderr, "    /v1/classify: HTTP %d %s\n", status, by_text.dump().c_str());
+    REQUIRE_EQ(status, 200);
+    /* The text's tokens are its bytes and the two specials. */
+    CHECK_EQ((size_t)by_text["usage"]["prompt_tokens"].get<int>(), ids.size());
+    const std::vector<double> want = by_ids["data"][0]["probs"].get<std::vector<double>>();
+    const std::vector<double> got = by_text["data"][0]["probs"].get<std::vector<double>>();
+    REQUIRE_EQ(got.size(), want.size());
+    for (size_t k = 0; k < got.size(); ++k) {
+        fprintf(stderr, "    logit %zu: the text %.5f, its ids %.5f\n", k, got[k], want[k]);
+        CHECK(std::fabs(got[k] - want[k]) < 0.05);
+    }
+
+    CHECK_EQ(s.stop(), 0);
+}
+
 RAD_TEST_MAIN()
