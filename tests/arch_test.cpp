@@ -14823,7 +14823,7 @@ struct ArchCases {
         };
         add("qwen35_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return qwen35_bf16::declare(b, &q35b, &c); },
-            qwen35_bf16::step, 0, {}, 0xf82117051023e608ull);
+            qwen35_bf16::step, 0, {}, 0x6bb398549149ef0aull);
         add("qwen35_fp8 + MTP", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 3); return qwen35_fp8::declare(b, q35.meta(), &c); },
             qwen35_fp8::step, 3, {}, 0x958b83102809266bull);

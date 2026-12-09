@@ -614,7 +614,9 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
     m.b_k       = decl_b(b, nm.f("attn_k"),    g.act_dtype, {g.max_tok, kv_dim});
     m.b_v       = decl_b(b, nm.f("attn_v"),    g.act_dtype, {g.max_tok, kv_dim});
     m.b_q       = decl_b(b, nm.f("attn_q"),    g.act_dtype, {g.max_tok, q_dim});
-    m.b_gate    = decl_b(b, nm.f("attn_gate"), g.act_dtype, {g.max_tok, q_dim});
+    /* Keep sigmoid(gate) in f32 until multiplied into attn_out, matching fused_sigmoid_mul (and
+     * silu_mul / gdn_gated_rmsnorm) instead of rounding the sigmoid to bf16 first. */
+    m.b_gate    = decl_b(b, nm.f("attn_gate"), RAD_F32,     {g.max_tok, q_dim});
     m.a_attn.x  = decl_b(b, nm.f("attn_out"),  g.act_dtype, {g.max_tok, q_dim});
     m.a_in.x    = decl_b(b, nm.f("gdn_in"),    g.act_dtype, {g.max_tok, gc.in_dim()});
     m.b_z       = decl_b(b, nm.f("gdn_z"),     g.act_dtype, {g.max_tok, v_dim});
