@@ -653,7 +653,7 @@ foreach(t engine_e2e_test convert_test clef_decision_test laya_decision_test rea
       # The tiny ModernBERTs' goldens (tests/mkmodernbertgolden.py) and the plugin they select.
       target_compile_definitions(${t} PRIVATE
         RAD_MODERNBERT_GOLDENS="${CMAKE_CURRENT_SOURCE_DIR}/data/golden")
-      add_dependencies(${t} radiance rad-convert libref libquant)
+      add_dependencies(${t} radiance rad-convert libref libquant modernbert)
     else()
       add_dependencies(${t} ${RAD_E2E_DEPS})
     endif()
