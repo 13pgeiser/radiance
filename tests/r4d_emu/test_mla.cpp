@@ -1803,6 +1803,108 @@ int run_expand_rows(const ExpandRowsCase& c, std::mt19937& rng) {
     }
     return fails;
 }
+
+/* Batch invariance between the 64-row (MB=4, rows >= 48) and 16-row (MB=1) WMMA tile paths:
+ * the first 16 rows of an 80-row launch must match a 16-row launch bit for bit, for both
+ * mla_expand_paged and mla_expand_rows. */
+int run_expand_invariant(std::mt19937& rng) {
+    constexpr int H = 4, RD = 64, W = D + RD, bs = 16, Mbig = 80, Msm = 16;
+    constexpr int Pbig = Mbig / bs, Psm = Msm / bs;
+    std::normal_distribution<float> nrm(0.f, 1.f);
+    std::vector<uint16_t> x((size_t)Mbig * W), w((size_t)H * 256 * D);
+    for (auto& v : x) v = rad_f32_to_bf16(nrm(rng));
+    for (auto& v : w) v = rad_f32_to_bf16(0.25f * nrm(rng));
+    const RadTensor ww = tens(w.data(), RAD_BF16, { H * 256, D });
+
+    int fails = 0;
+    {
+        /* mla_expand_paged: 80 rows (MB=4) vs 16 rows (MB=1) on identical pages. */
+        std::vector<int> bt(Pbig);
+        for (int p = 0; p < Pbig; ++p) bt[p] = p;
+        int su_big = Mbig, su_sm = Msm;
+        std::vector<uint16_t> ob((size_t)Pbig * H * bs * 512, 0x8000),
+            os((size_t)Psm * H * bs * 512, 0x8000);
+        auto run_p = [&](int Mv, int Pv, int* su, std::vector<uint16_t>& o) {
+            int offv[2] = { 0, Mv };
+            int eov = 0;
+            RadTensor t[7] = { tens(x.data(), RAD_BF16, { Pbig, 1, bs, W }),
+                               tens(bt.data(), RAD_I32, { 1, Pv }),
+                               tens(su, RAD_I32, { 1 }), ww,
+                               tens(o.data(), RAD_BF16, { Pv, H, bs, 512 }),
+                               tens(offv, RAD_I32, { 2 }),
+                               tens(&eov, RAD_I32, { 1 }) };
+            RadParam p[8]{};
+            const char* keys[7] = { "M", "heads", "latent_dim", "rope_dim", "block_size", "n_seq",
+                                    "slots" };
+            const long long vals[7] = { Mv, H, D, RD, bs, 1, 1 };
+            for (int i = 0; i < 7; ++i) {
+                p[i].key = keys[i];
+                p[i].kind = RAD_P_INT;
+                p[i].ival = vals[i];
+            }
+            p[7].key = "dtype";
+            p[7].kind = RAD_P_STR;
+            p[7].sval = "bf16";
+            RadArgs a{};
+            a.t = t;
+            a.n_t = 7;
+            a.p = p;
+            a.n_p = 8;
+            return r4d_rad_mla_expand_paged(&a, nullptr);
+        };
+        const int rcb = run_p(Mbig, Pbig, &su_big, ob), rcs = run_p(Msm, Psm, &su_sm, os);
+        int diff = 0;
+        if (rcb == RAD_OK && rcs == RAD_OK)
+            for (size_t i = 0; i < os.size(); ++i)
+                if (ob[i] != os[i]) ++diff;
+        const bool ok = rcb == RAD_OK && rcs == RAD_OK && !diff;
+        std::printf("expand paged MB=4 vs MB=1  rc %d/%d, %d element(s) off  %s\n", rcb, rcs, diff,
+                    ok ? "PASS" : "FAIL");
+        fails += !ok;
+    }
+    {
+        /* mla_expand_rows: 80 rows (MB=4) vs 16 rows (MB=1) on identical prefix rows. */
+        int cu_big[2] = { 0, Mbig }, cu_sm[2] = { 0, Msm };
+        std::vector<int> tbl_b(Pbig, 0), tbl_s(Psm, 0);
+        std::vector<uint16_t> ob((size_t)Pbig * H * bs * 512, 0x8000),
+            os((size_t)Psm * H * bs * 512, 0x8000);
+        auto run_r = [&](int Mv, int Pv, int* cu, std::vector<int>& tbl, std::vector<uint16_t>& o) {
+            RadTensor t[5] = { tens(x.data(), RAD_BF16, { Mv, W }), ww,
+                               tens(cu, RAD_I32, { 2 }),
+                               tens(o.data(), RAD_BF16, { Pv, H, bs, 512 }),
+                               tens(tbl.data(), RAD_I32, { 1, Pv }) };
+            RadParam p[8]{};
+            const char* keys[7] = { "M", "heads", "latent_dim", "rope_dim", "block_size", "n_seq",
+                                    "slots" };
+            const long long vals[7] = { Mv, H, D, RD, bs, 1, 1 };
+            for (int i = 0; i < 7; ++i) {
+                p[i].key = keys[i];
+                p[i].kind = RAD_P_INT;
+                p[i].ival = vals[i];
+            }
+            p[7].key = "dtype";
+            p[7].kind = RAD_P_STR;
+            p[7].sval = "bf16";
+            RadArgs a{};
+            a.t = t;
+            a.n_t = 5;
+            a.p = p;
+            a.n_p = 8;
+            return r4d_rad_mla_expand_rows(&a, nullptr);
+        };
+        const int rcb = run_r(Mbig, Pbig, cu_big, tbl_b, ob),
+                  rcs = run_r(Msm, Psm, cu_sm, tbl_s, os);
+        int diff = 0;
+        if (rcb == RAD_OK && rcs == RAD_OK)
+            for (size_t i = 0; i < os.size(); ++i)
+                if (ob[i] != os[i]) ++diff;
+        const bool ok = rcb == RAD_OK && rcs == RAD_OK && !diff;
+        std::printf("expand rows  MB=4 vs MB=1  rc %d/%d, %d element(s) off  %s\n", rcb, rcs, diff,
+                    ok ? "PASS" : "FAIL");
+        fails += !ok;
+    }
+    return fails;
+}
 #endif
 }   // namespace
 
@@ -1986,6 +2088,10 @@ int main(int argc, char** argv) {
             std::mt19937 rng(20261202u + (unsigned)i);
             fails += run_expand_rows(e[i], rng);
         }
+    }
+    if (!filter || std::strstr("expand", filter)) {
+        std::mt19937 rng(20261208u);
+        fails += run_expand_invariant(rng);
     }
 #endif
     if (!filter) fails += periodic_report();
