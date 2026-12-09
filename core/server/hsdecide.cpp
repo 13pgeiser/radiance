@@ -223,10 +223,65 @@ int parse_hsdecide_request(const std::string& body, const ITokenizer& tok, const
     return RAD_OK;
 }
 
-/* Stub until Task 4.4: the answers. */
-int hsdecide_answer(const HsDecideQuestion& /*q*/, const std::vector<float>& /*logits*/,
-                    json* /*out*/, ApiError* /*err*/) {
-    return RAD_E_UNSUPPORTED;
+int hsdecide_answer(const HsDecideQuestion& q, const std::vector<double>& logits, json* out,
+                    ApiError* err) {
+    if (logits.size() != q.candidates.size() || q.groups.size() != q.keys.size() || q.keys.empty()) {
+        *err = err_internal("the engine returned no scores for question " + q.name);
+        return RAD_E_STATE;
+    }
+    /* typed.py, question_logits and schema.softmax: an option scores as its best spelling. */
+    std::vector<double> p;
+    for (const std::vector<size_t>& g : q.groups) {
+        double best = -std::numeric_limits<double>::infinity();
+        for (size_t i : g) best = std::max(best, (double)logits[i]);
+        if (!std::isfinite(best)) {
+            *err = err_internal("question " + q.name + " scored a non-finite logit");
+            return RAD_E_STATE;
+        }
+        p.push_back(best);
+    }
+    const double peak = *std::max_element(p.begin(), p.end());
+    double total = 0.0;
+    for (double& v : p) total += (v = std::exp(v - peak));
+    for (double& v : p) v /= total;
+    total = 0.0;                                    /* schema.answer divides by the sum again */
+    for (double v : p) total += v;
+    for (double& v : p) v /= total;
+
+    const size_t n = p.size();
+    const size_t top = (size_t)(std::max_element(p.begin(), p.end()) - p.begin());   /* the first maximum */
+    json a = json::object();
+    a["type"] = q.type;
+    if (q.type == "noul") {
+        a["noul"] = p[1];                           /* keys are false, true */
+        *out = std::move(a);
+        return RAD_OK;
+    }
+    json probs = json::object();
+    for (size_t i = 0; i < n; ++i) probs[q.keys[i]] = p[i];
+    if (q.type == "choice") {
+        /* schema.choice_confidence: how far the top option stands above a uniform guess. */
+        a["choice"] = q.keys[top];
+        a["confidence"] = n == 1 ? 1.0 : std::min(1.0, std::max(0.0, ((double)n * p[top] - 1.0) / (double)(n - 1)));
+    } else {
+        /* schema.expected and score_confidence: one minus the spread around the top level, relative
+         * to a uniform distribution's. */
+        double expected = 0.0, spread = 0.0, uniform = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            expected += (double)i * p[i];
+            spread += p[i] * std::fabs((double)i - (double)top);
+            uniform += std::fabs((double)i - (double)(n - 1) / 2.0);
+        }
+        uniform /= (double)n;
+        a["score"] = expected;
+        a["confidence"] = n == 1 ? 1.0 : std::max(0.0, 1.0 - spread / uniform);
+        json legend = json::object();
+        for (size_t i = 0; i < n; ++i) legend[std::to_string(i)] = q.criteria[i];
+        a["legend"] = std::move(legend);
+    }
+    a["probabilities"] = std::move(probs);
+    *out = std::move(a);
+    return RAD_OK;
 }
 
 }  /* namespace server */

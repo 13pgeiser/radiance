@@ -59,7 +59,7 @@ int parse_hsdecide_request(const std::string& body, const ITokenizer& tok, const
 ApiError hsdecide_overflow(const std::string& why);
 
 /* One question's answer from its candidates' raw logits. A non-finite logit is an error. */
-int hsdecide_answer(const HsDecideQuestion& q, const std::vector<float>& logits, json* out,
+int hsdecide_answer(const HsDecideQuestion& q, const std::vector<double>& logits, json* out,
                     ApiError* err);
 
 }  /* namespace server */

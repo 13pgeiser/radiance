@@ -148,4 +148,59 @@ TEST(every_fixture_request_renders_the_packages_ids) {
     }
 }
 
+TEST(every_fixture_answer_is_the_packages) {
+    FakeTok tok;
+    std::vector<std::string> codes;
+    REQUIRE_EQ(hsdecide_codes(tok, &codes), RAD_OK);
+    const std::vector<int32_t> cls = fixtures()["classifier_ids"].get<std::vector<int32_t>>();
+    size_t ci = 0;
+    for (const json& c : fixtures()["cases"]) {
+        ++ci;
+        OaiLimits lim;
+        lim.model_id = "hs-decide-1-flash";
+        HsDecideRequest r;
+        ApiError e;
+        REQUIRE_EQ(parse_hsdecide_request(c["request"].dump(), tok, lim, "hs-decide-1-flash",
+                                          codes, 131072, &r, &e), RAD_OK);
+        const json& answers = c["response"]["answers"];
+        REQUIRE_EQ(r.questions.size(), c["questions"].size());
+        for (size_t k = 0; k < r.questions.size(); ++k) {
+            const HsDecideQuestion& q = r.questions[k];
+            const json& want = answers[q.name];
+            REQUIRE(want.is_object());
+            const std::vector<double> row = c["rows"][k].get<std::vector<double>>();
+            std::vector<double> logits;
+            for (int32_t id : q.candidates) {
+                size_t at = 0;
+                while (at < cls.size() && cls[at] != id) ++at;
+                REQUIRE(at < cls.size());
+                logits.push_back(row[at]);
+            }
+            json a;
+            const int rc = hsdecide_answer(q, logits, &a, &e);
+            if (rc != RAD_OK)
+                fprintf(stderr, "    case %zu question %zu refused: %s\n", ci, k, e.message.c_str());
+            REQUIRE_EQ(rc, RAD_OK);
+            CHECK(a["type"] == want["type"]);
+            if (q.type == "noul") {
+                CHECK_NEAR(a["noul"].get<double>(), want["noul"].get<double>(), 1e-9);
+            } else {
+                CHECK_NEAR(a["confidence"].get<double>(), want["confidence"].get<double>(), 1e-9);
+                const json gp = a["probabilities"], wp = want["probabilities"];
+                REQUIRE_EQ(gp.size(), wp.size());
+                for (const auto& kv : wp.items()) {
+                    if (!gp.contains(kv.key())) { CHECK(gp.contains(kv.key())); continue; }
+                    CHECK_NEAR(gp[kv.key()].get<double>(), kv.value().get<double>(), 1e-9);
+                }
+                if (q.type == "choice") {
+                    CHECK(a["choice"] == want["choice"]);
+                } else {
+                    CHECK_NEAR(a["score"].get<double>(), want["score"].get<double>(), 1e-9);
+                    CHECK(a["legend"] == want["legend"]);
+                }
+            }
+        }
+    }
+}
+
 RAD_TEST_MAIN()
