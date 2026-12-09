@@ -86,8 +86,14 @@ struct Layer {
     /* The iHC junctions: attention -> feed-forward, and the feed-forward -> the next
      * layer's attention (or the head; tail 0 when an Engram opens the next layer). */
     Junction j_mid{}, j_end{};
-    /* Control-vector projection of the wide stream, after this layer's final write. */
-    HcProject proj{};
+    /* Control-vector projection / CAST v3 steering of the wide stream, after this layer's final write. */
+    HcProject       proj{};
+    HcTokenGateEval tgate_eval{};
+    HcTokenGatePid  tgate_pid{};
+    HcCastRoute     cast_route{};
+    HcCastAdd       cast_add{};
+    HcTokenGateAdd  tgate_add{};
+    HcCastTgateAdd  cast_tgate_add{};
     /* The same stream a projection would read, for deriving a vector offline
      * (RADIANCE_HY4_TAPS=1 + RADIANCE_DUMP_BUF=dbg.cvec.<l>:<rows>). Off, not declared. */
     Tap t_cvec{};
@@ -127,7 +133,8 @@ struct Model {
      * zeros (RadBatch::mm_rows), and the embedding here is replicated, so the rows are summed
      * over the ranks (exactly: one non-zero term) before they replace the lookup's. */
     rad_buf mm_rows = 0;
-    rad_buf proj_on = 0;   /* [T] int32: 1 = project this row this step */
+    rad_buf proj_on = 0;         /* [T] int32: row switch / CAST phase mask */
+    rad_buf tgate_row_gates = 0; /* [T, K] f32: CAST per-token gate alphas (0 when unused) */
     int64_t proj_rank = 1; /* direction GROUPS per layer declared from ctx->cvec (clamped) */
     rad_op op_mm_scatter = 0, op_mm_copy = 0, op_mm_reduce = 0;
     rad_buf tail_meta = 0;
@@ -846,8 +853,27 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc,
                                            lay.ffn.op_join, lay.ffn.op_ar, nullptr));
     /* The projection reads the streams after this layer's final write, so it is declared after
      * j_end / hc_ffn.declare_post and before the next reader, t_resid. */
-    RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long) l),
-                                  g, l, cvec, m.proj_on, m.tr.h, s.hc));
+    if (cvec && cvec->mode == RAD_CVEC_MODE_CAST) {
+        RAD_ARCH_TRY(lay.tgate_eval.declare(b, nm.f("blk.%lld.tgate_eval", (long long) l),
+                                            g, l, cvec, m.proj_on, m.tr.h, m.tgate_row_gates, s.hc));
+        RAD_ARCH_TRY(lay.tgate_pid.declare(b, nm.f("blk.%lld.tgate_pid", (long long) l),
+                                           g, l, cvec, m.proj_on, m.tgate_row_gates));
+        RAD_ARCH_TRY(lay.cast_route.declare(b, nm.f("blk.%lld.cast_route", (long long) l),
+                                            g, l, cvec, m.proj_on, m.tr.h, s.hc));
+        if (HcCastAdd::eligible(g, l, cvec) && HcTokenGateAdd::eligible(g, l, cvec)) {
+            RAD_ARCH_TRY(lay.cast_tgate_add.declare(b, nm.f("blk.%lld.cast_tgate_add", (long long) l),
+                                                    g, l, cvec, m.proj_on, m.tr.h, m.tgate_row_gates,
+                                                    s.hc));
+        } else {
+            RAD_ARCH_TRY(lay.cast_add.declare(b, nm.f("blk.%lld.cast_add", (long long) l),
+                                              g, l, cvec, m.proj_on, m.tr.h, s.hc));
+            RAD_ARCH_TRY(lay.tgate_add.declare(b, nm.f("blk.%lld.tgate_add", (long long) l),
+                                               g, l, cvec, m.tr.h, m.tgate_row_gates, s.hc));
+        }
+    } else {
+        RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long) l),
+                                      g, l, cvec, m.proj_on, m.tr.h, s.hc));
+    }
     /* The stream the projection reads, for deriving a vector from real prompts. Gated by
      * RADIANCE_HY4_CVEC_TAPS, not RADIANCE_HY4_TAPS: the full tap set costs a ~12.4 GiB arena. */
     /* Gate the declare itself, not Tap::declare's `force`: `force` is checked only when taps are
@@ -1031,6 +1057,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     s.mrope = vit;
     RAD_ARCH_TRY(buffers(b, m));
     m.proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    m.tgate_row_gates = HcTokenGateEval::declare_row_gates(b, nm.f("tgate_row_gates"), g, ctx->cvec);
     const int64_t T = g.max_tok, E = s.n_embd;
     m.embed = mk(b, "embed_lookup",
                  { RAD_RANGE("M", 1, T), RAD_INT("n_embd", E), RAD_INT("n_vocab", s.n_vocab),
@@ -1416,7 +1443,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         m.calib.after_ffn(c, (int)i, rows.n);
         if (!je) l.hc_ffn.post_add(c, m.tr.y, m.tr.post, m.tr.h, rows.n);
+        l.tgate_eval.step(c, batch, 0, rows.n);
+        l.tgate_pid.step(c, batch, 0, rows.n);
         l.proj.step(c, batch, 0, rows.n);
+        l.cast_route.step(c, batch, 0, rows.n);
+        l.cast_add.step(c, batch, 0, rows.n);
+        l.tgate_add.step(c, batch, 0, rows.n);
+        l.cast_tgate_add.step(c, batch, 0, rows.n);
         l.t_cvec.step(c, brows(m.tr.h, rows.n), rows.n);
         l.t_resid.step(c, brows(m.tr.h, rows.n), rows.n);
         entered = je && l.j_end.tail;
