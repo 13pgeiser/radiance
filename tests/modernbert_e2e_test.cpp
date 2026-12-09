@@ -1,5 +1,5 @@
-/* modernbert_e2e_test.cpp -- /v1/embeddings on a tiny ModernBertModel and /v1/classify on a tiny
- * ModernBertForSequenceClassification, end to end on the CPU.
+/* modernbert_e2e_test.cpp -- /v1/embeddings on a tiny ModernBertModel, /v1/classify on a tiny
+ * ModernBertForSequenceClassification and /v1/rerank on that classifier declared a reranker.
  *
  * A tiny ModernBertModel (config.json saying model_type modernbert, model.safetensors with the
  * release's tensor names, and a byte tokenizer), converted with no flags and served by the
@@ -272,6 +272,110 @@ TEST(a_modernbert_tokenizer_naming_cls_and_sep_begins_and_ends_a_text_on_them) {
         fprintf(stderr, "    logit %zu: the text %.5f, its ids %.5f\n", k, got[k], want[k]);
         CHECK(std::fabs(got[k] - want[k]) < 0.05);
     }
+
+    CHECK_EQ(s.stop(), 0);
+}
+
+/* A tiny classifier of one label, converted twice: plain it is a classifier, and with
+ * `--set retrieval.type=rerank` a cross-encoder. Its tokenizer is given ModernBERT's post-processor,
+ * <bos> A <eos>, with the byte tokenizer's two chat specials (257 and 258) standing in, so the pair
+ * /v1/rerank builds can be written down here: <bos> query <eos> document <eos>. The classifier's
+ * logit for exactly those ids is what the reranker must answer, so no golden is needed. */
+TEST(a_modernbert_cross_encoder_answers_rerank_and_leaves_classify) {
+    const bool keep = std::getenv("RAD_E2E_KEEP") != nullptr;
+    tiny::TempDir dir{ "modernbert-xenc", keep };
+    REQUIRE(dir.ok());
+    const std::string ck = dir / "modernbert-tiny-xenc";
+    REQUIRE_EQ(mkdir(ck.c_str(), 0755), 0);
+    REQUIRE(write_tiny_modernbert(ck, { true, "cls", "gelu_pytorch_tanh", 1 }, 23));
+    /* The two spellings are read from the tokenizer, not written here. */
+    json tk = json::parse(tiny::tokenizer_json());
+    const std::string bos = tk["added_tokens"][1]["content"].get<std::string>();
+    const std::string eos = tk["added_tokens"][2]["content"].get<std::string>();
+    const std::string special = R"({"SpecialToken":{"type_id":0,"id":")";
+    tk["post_processor"] = json::parse(
+        R"({"type":"TemplateProcessing","single":[)" + special + bos + R"("}},)" +
+        R"({"Sequence":{"id":"A","type_id":0}},)" + special + eos + R"("}}]})");
+    REQUIRE(tiny::write_text(ck + "/tokenizer.json", tk.dump()));
+    REQUIRE(tiny::write_text(ck + "/tokenizer_config.json",
+                             json{ { "bos_token", bos }, { "eos_token", eos } }.dump()));
+    if (keep)
+        fprintf(stderr, "    the tiny ModernBERT (cross-encoder) is kept at %s\n", ck.c_str());
+
+    const std::string query = "late parcel";
+    const std::vector<std::string> docs = { "The parcel arrived two weeks late.", "refund" };
+    const auto pair_ids = [&](const std::string& d) {
+        json ids = json::array();
+        ids.push_back((int)tiny::kImStart);
+        for (int32_t t : tiny::byte_ids(query)) ids.push_back((int)t);
+        ids.push_back((int)tiny::kImEnd);
+        for (int32_t t : tiny::byte_ids(d)) ids.push_back((int)t);
+        ids.push_back((int)tiny::kImEnd);
+        return ids;
+    };
+    const auto convert = [&](const std::string& out, bool rerank) {
+        std::vector<std::string> argv = { RAD_E2E_CONVERT, ck, "-o", out };
+        if (rerank) {
+            argv.push_back("--set");
+            argv.push_back("retrieval.type=rerank");
+        }
+        std::string log;
+        const int st = tiny::run(argv, engine_env(), &log, 300);
+        if (st != 0) fprintf(stderr, "    rad-convert exited %d:\n%s\n", st, tail(log).c_str());
+        return st;
+    };
+    int status = 0;
+
+    /* What the classifier says of each pair's ids. */
+    const std::string cls = dir / "modernbert-tiny-cls1.rad";
+    REQUIRE_EQ(convert(cls, false), 0);
+    std::vector<double> want;
+    size_t pair_tokens = 0;
+    {
+        Server c;
+        REQUIRE(c.start(cls, { "--max-num-seqs", "4", "--max-num-batched-tokens", "512" }));
+        for (const std::string& d : docs) {
+            const json ids = pair_ids(d);
+            pair_tokens += ids.size();
+            const json a = call(c.port, "POST", "/v1/classify",
+                                json{ { "input", ids }, { "use_activation", false } }, &status);
+            if (status != 200)
+                fprintf(stderr, "    /v1/classify: HTTP %d %s\n", status, a.dump().c_str());
+            REQUIRE_EQ(status, 200);
+            want.push_back(a["data"][0]["probs"][0].get<double>());
+        }
+        CHECK_EQ(c.stop(), 0);
+    }
+
+    const std::string rad = dir / "modernbert-tiny-xenc.rad";
+    REQUIRE_EQ(convert(rad, true), 0);
+    Server s;
+    REQUIRE(s.start(rad, { "--max-num-seqs", "4", "--max-num-batched-tokens", "512" }));
+
+    /* 1. The reranker's score for a document is the classifier's logit for <bos> query <eos>
+     * document <eos>. One bf16 step at this size is 0.03; a pair without its <bos> is off by 5 and
+     * one without its middle <eos> by 0.1. The last <eos> barely moves a [CLS] logit, so the token
+     * count holds that one. */
+    json documents = json::array();
+    for (const std::string& d : docs) documents.push_back(d);
+    const json r = call(s.port, "POST", "/v1/rerank",
+                        json{ { "query", query }, { "documents", documents } }, &status);
+    if (status != 200) fprintf(stderr, "    /v1/rerank: HTTP %d %s\n", status, r.dump().c_str());
+    REQUIRE_EQ(status, 200);
+    REQUIRE_EQ(r["results"].size(), docs.size());
+    for (const auto& e : r["results"]) {
+        const size_t i = (size_t)e["index"].get<int>();
+        REQUIRE(i < docs.size());
+        const double got = e["relevance_score"].get<double>();
+        fprintf(stderr, "    document %zu: rerank %.5f, the classifier on its pair %.5f\n", i, got,
+                want[i]);
+        CHECK(std::fabs(got - want[i]) < 0.05);
+    }
+    CHECK_EQ((size_t)r["usage"]["prompt_tokens"].get<int>(), pair_tokens);
+
+    /* 2. Declared a reranker, it is no longer a classifier. */
+    call(s.port, "POST", "/v1/classify", json{ { "input", "refund" } }, &status);
+    CHECK_EQ(status, 501);
 
     CHECK_EQ(s.stop(), 0);
 }
