@@ -1,4 +1,5 @@
-/* modernbert_e2e_test.cpp -- /v1/embeddings on a tiny ModernBERT, end to end on the CPU.
+/* modernbert_e2e_test.cpp -- /v1/embeddings on a tiny ModernBertModel and /v1/classify on a tiny
+ * ModernBertForSequenceClassification, end to end on the CPU.
  *
  * A tiny ModernBertModel (config.json saying model_type modernbert, model.safetensors with the
  * release's tensor names, and a byte tokenizer), converted with no flags and served by the
@@ -150,6 +151,63 @@ TEST(a_modernbert_embedder_matches_transformers) {
     const json models = call(s.port, "GET", "/v1/models", json(), &status);
     CHECK_EQ(status, 200);
     CHECK(models["data"][0]["capabilities"]["embedding"] == true);
+
+    CHECK_EQ(s.stop(), 0);
+}
+
+TEST(a_modernbert_classifier_matches_transformers) {
+    const bool keep = std::getenv("RAD_E2E_KEEP") != nullptr;
+    tiny::TempDir dir{ "modernbert-cls", keep };
+    REQUIRE(dir.ok());
+    const std::string ck = dir / "modernbert-tiny-cls";
+    REQUIRE_EQ(mkdir(ck.c_str(), 0755), 0);
+    REQUIRE(write_tiny_modernbert(ck, { true, "cls", "gelu_pytorch_tanh", 3 }, 22));
+    if (keep)
+        fprintf(stderr, "    the tiny ModernBERT (classify) is kept at %s (tests/mkmodernbertgolden.py)\n",
+                ck.c_str());
+
+    const std::string rad = dir / "modernbert-tiny-cls.rad";
+    std::string log;
+    const int st = tiny::run({ RAD_E2E_CONVERT, ck, "-o", rad }, engine_env(), &log, 300);
+    if (st != 0) fprintf(stderr, "    rad-convert exited %d:\n%s\n", st, tail(log).c_str());
+    REQUIRE_EQ(st, 0);
+
+    std::ifstream gf(RAD_MODERNBERT_GOLDENS "/modernbert_tiny_classify.json");
+    if (!gf.is_open())
+        fprintf(stderr, "    no golden at %s: run this test with RAD_E2E_KEEP=1, then "
+                        "tests/mkmodernbertgolden.py on the kept directory\n",
+                RAD_MODERNBERT_GOLDENS "/modernbert_tiny_classify.json");
+    REQUIRE(gf.is_open());
+    const json gold = json::parse(gf);
+    const std::string wf = hex16(fnv1a(ck + "/model.safetensors"));
+    if (gold["weights_fnv"] != wf)
+        fprintf(stderr, "    the golden was made from other weights (%s here): regenerate it with "
+                        "tests/mkmodernbertgolden.py\n", wf.c_str());
+    REQUIRE(gold["weights_fnv"] == wf);
+
+    Server s;
+    REQUIRE(s.start(rad, { "--max-num-seqs", "4", "--max-num-batched-tokens", "512" }));
+    int status = 0;
+    for (size_t i = 0; i < 3 && i < gold["inputs"].size(); ++i) {
+        const json a = call(s.port, "POST", "/v1/classify",
+                            json{ { "input", gold["inputs"][i] }, { "use_activation", false } },
+                            &status);
+        if (status != 200) fprintf(stderr, "    input %zu: HTTP %d %s\n", i, status, a.dump().c_str());
+        CHECK_EQ(status, 200);
+        if (status != 200) continue;
+        const std::vector<double> got = a["data"][0]["probs"].get<std::vector<double>>();
+        const std::vector<double> want = gold["rows"][i].get<std::vector<double>>();
+        CHECK_EQ(got.size(), want.size());
+        if (got.size() != want.size()) continue;
+        size_t got_top = 0, want_top = 0;
+        for (size_t k = 0; k < got.size(); ++k) {
+            fprintf(stderr, "    input %zu logit %zu: got %.5f, want %.5f\n", i, k, got[k], want[k]);
+            CHECK(std::fabs(got[k] - want[k]) < 0.03 * std::max(1.0, std::fabs(want[k])));
+            if (got[k] > got[got_top]) got_top = k;
+            if (want[k] > want[want_top]) want_top = k;
+        }
+        CHECK_EQ(got_top, want_top);
+    }
 
     CHECK_EQ(s.stop(), 0);
 }

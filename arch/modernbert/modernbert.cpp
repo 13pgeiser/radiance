@@ -156,8 +156,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             "id2label\n");
             return RAD_E_INVAL;
         }
-        fprintf(stderr, "radiance: modernbert: the sequence classification head is not served yet\n");
-        return RAD_E_UNSUPPORTED;
     }
     const int64_t P = m.classify ? m.n_labels : E;
     if (g.n_head_kv != g.n_head || g.head_dim * g.n_head != E) {
@@ -220,6 +218,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.w_emb_norm   = w_enc("emb_norm.weight", "embeddings.norm.weight", RAD_F32, { E });
     m.w_final_norm = w_enc("output_norm.weight", "final_norm.weight", RAD_F32, { E });
     if (!m.w_tok || !m.w_emb_norm || !m.w_final_norm) return RAD_E_INVAL;
+    if (m.classify) {   /* the head keeps its bare checkpoint names; norms and biases are f32 */
+        auto w_head = [&](const char* name, const char* src, uint32_t dt,
+                          std::initializer_list<int64_t> shape) {
+            if (map_copy(b, nm.f("%s", name), nm.ckpt("%s", src)) != RAD_OK) return (rad_weight)0;
+            return decl_w(b, nm.f("%s", name), dt, shape, A, N, grp_model());
+        };
+        m.w_dense     = w_head("cls.dense.weight", "head.dense.weight", RAD_BF16, { E, E });
+        m.w_head_norm = w_head("cls.norm.weight", "head.norm.weight", RAD_F32, { E });
+        m.w_cls       = w_head("cls.out.weight", "classifier.weight", RAD_BF16, { m.n_labels, E });
+        m.b_cls       = w_head("cls.out.bias", "classifier.bias", RAD_F32, { m.n_labels });
+        if (!m.w_dense || !m.w_head_norm || !m.w_cls || !m.b_cls) return RAD_E_INVAL;
+    }
 
     /* ---- ops, each kind stated once. */
     auto lnorm = [&](int64_t rows, bool bias, rad_weight w, rad_weight bw) {
@@ -245,7 +255,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                  RAD_STR("dtype", "bf16"), RAD_STR("act", act_name)),
                       RAD_WEIGHTS(w, bw));
     };
-    (void)gemmb;  /* the classifier head's ops use it */
     auto unary = [&](const char* op, int64_t rows, int64_t n) {
         return RAD_OP(b, op,
                       RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_STR("dtype", "bf16")),
@@ -352,7 +361,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!m.classify)
         m.op_cast = cast_op(b, S, E, "bf16", "f32", m.b_pool, m.b_pooled);
     if ((m.cls_pool ? !m.op_gather : !m.op_mean) || (!m.classify && !m.op_cast)) return RAD_E_INVAL;
-    /* Task 2.4 adds the classifier ops here. */
+    if (m.classify) {   /* transformers' head: norm(act(dense(pooled))), then the classifier */
+        m.op_dense     = rw(b, gemm(S, E, E, m.w_dense), { m.b_pool }, { m.b_pool2 });
+        m.op_head_act  = rw(b, unary(cact, S, E), { m.b_pool2 }, { m.b_pool2 });
+        m.op_head_norm = rw(b, lnorm(S, false, m.w_head_norm, 0), { m.b_pool2 }, { m.b_pool });
+        m.op_cls       = rw(b, gemmb(S, P, E, "none", m.w_cls, m.b_cls), { m.b_pool }, { m.b_logit });
+        m.op_cast      = cast_op(b, S, P, "bf16", "f32", m.b_logit, m.b_pooled);
+        if (!m.op_dense || !m.op_head_act || !m.op_head_norm || !m.op_cls || !m.op_cast)
+            return RAD_E_INVAL;
+    }
     if (!m.op_embed || !m.op_emb_norm || !m.op_final_norm) return RAD_E_INVAL;
 
     int64_t n_sliding = 0;
@@ -412,6 +429,15 @@ static void step(RadCtx* c, const RadBatch* batch) {
         RAD_ISSUE(c, m.op_mean, brows(m.b_h, T), cu, brows(m.b_pool, S));
     if (!m.classify)
         RAD_ISSUE_N(c, m.op_cast, S, brows(m.b_pool, S), brows(m.b_pooled, S));
+    if (m.classify) {
+        RAD_ISSUE_N(c, m.op_dense, S, brows(m.b_pool, S), RAD_W(m.w_dense), brows(m.b_pool2, S));
+        RAD_ISSUE_N(c, m.op_head_act, S, brows(m.b_pool2, S), brows(m.b_pool2, S));
+        RAD_ISSUE_N(c, m.op_head_norm, S, brows(m.b_pool2, S), RAD_W(m.w_head_norm), RAD_NONE,
+                    brows(m.b_pool, S));
+        RAD_ISSUE_N(c, m.op_cls, S, brows(m.b_pool, S), RAD_W(m.w_cls), RAD_W(m.b_cls), RAD_NONE,
+                    brows(m.b_logit, S));
+        RAD_ISSUE_N(c, m.op_cast, S, brows(m.b_logit, S), brows(m.b_pooled, S));
+    }
 }
 
 }  /* namespace modernbert */
