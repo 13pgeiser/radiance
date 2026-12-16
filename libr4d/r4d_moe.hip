@@ -46,6 +46,7 @@
 #include "r4d_gemm_args.h"
 #include "r4d_moe_sort.h"
 #include "r4d_moe_gather.h"
+#include "r4d_q8.h"
 
 #include <hip/hip_bf16.h>
 
@@ -1904,6 +1905,926 @@ void moe_down_dec_kernel(R4D_MOEDD_PARAMS) {
 }
 #undef R4D_MOEDD_PARAMS
 
+/* ================================================================== moe_gemm_i8, sdot4 decode v2
+ *
+ * Dedicated zero-s_b-LDS decode kernel for W4 == 0, I8 (int8 weights x int8 activations, gate_up):
+ *   - Run-tile grid at FM=4 rows/tile, 4 waves (128 threads), 4 lanes/weight-row (32B = 2x uint4
+ *     per lane = 1 KiB/wave, 4*32 = full 128B coalesced scale block), 8 weight rows/wave = 32
+ *     cols/pass, 2-shuffle reduction, 1-K-block-ahead weight prefetch, ZERO s_a/s_b LDS, ZERO
+ *     barriers in K-loop (~50 VGPRs, max occupancy), coalesced uint32_t BF16x2 stores.
+ *
+ * Exact int32 inner product over each 128-K scale block + identical (float)d * as * ws fold:
+ * 100% bit-identical to moe_gemm_q_kernel. */
+__device__ __forceinline__ int sdot4_u4_acc(const uint4& a, const uint4& w, int d) {
+    d = __builtin_amdgcn_sudot4(true, (int)a.x, true, (int)w.x, d, false);
+    d = __builtin_amdgcn_sudot4(true, (int)a.y, true, (int)w.y, d, false);
+    d = __builtin_amdgcn_sudot4(true, (int)a.z, true, (int)w.z, d, false);
+    d = __builtin_amdgcn_sudot4(true, (int)a.w, true, (int)w.w, d, false);
+    return d;
+}
+
+template <class CH>
+__global__ __launch_bounds__(4 * kWave)
+void moe_i8_sdot_gu_kernel(
+    const uint8_t* __restrict__ Aq, const float* __restrict__ As, const MoeCls c_even,
+    const MoeCls c_odd, const MoeCls c_2, const MoeCls c_3, const int32_t* __restrict__ sorted,
+    const int32_t* __restrict__ off, uint16_t* __restrict__ Y, uint32_t T, uint32_t N,
+    uint32_t n_expert, uint32_t top_k, uint32_t G, uint32_t a_ld, uint32_t as_ld, uint32_t y_ld,
+    uint32_t mode) {
+    if constexpr (CH::on) r4d_chain_wait();
+    constexpr uint32_t FM = 4, FN = 32, NTHR = 4 * kWave;
+    constexpr uint32_t NPT = kMaxExpert / NTHR;
+    const uint32_t cshift = (mode >> 1) & 3u, parts = mode >> 8, ash = (mode >> 3) & 1u;
+    const bool a_sorted = (mode & 1u) != 0u;
+
+    __shared__ uint32_t s_rc[4];
+    __shared__ uint32_t s_sel[3];
+
+    const uint32_t tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
+    const uint32_t cg0 = blockIdx.y * G * FN;
+    if (cg0 >= N) { if constexpr (CH::on) r4d_chain_done(); return; }
+    const uint32_t cend = cg0 + G * FN < N ? cg0 + G * FN : N;
+    const uint32_t ng = (cend - cg0 + FN - 1u) / FN;
+
+    if (blockIdx.x == gridDim.x - 1u) {
+        const uint32_t live = (uint32_t)off[n_expert];
+        for (uint32_t r = live; r < T; ++r)
+            for (uint32_t c = cg0 + tid; c < cend; c += NTHR) Y[(size_t)r * y_ld + c] = 0;
+        if constexpr (CH::on) r4d_chain_done();
+        return;
+    }
+
+    uint32_t ov[NPT + 1];
+#pragma unroll
+    for (uint32_t k = 0; k <= NPT; ++k) {
+        const uint32_t x = tid * NPT + k;
+        const uint32_t raw = (uint32_t)off[x <= n_expert ? x : n_expert];
+        const uint32_t o = x <= n_expert ? raw : 0u;
+        ov[k] = o < T ? o : T;
+    }
+    uint32_t nt[NPT], cnt = 0;
+#pragma unroll
+    for (uint32_t k = 0; k < NPT; ++k) {
+        nt[k] = tid * NPT + k < n_expert ? (ov[k + 1] - ov[k] + FM - 1u) / FM : 0u;
+        cnt += nt[k];
+    }
+    const uint32_t inc = (uint32_t)wave_incl_scan_i32((int32_t)cnt, lane);
+    if (lane == kWave - 1u) s_rc[wave] = inc;
+    lds_barrier();
+    uint32_t before = inc - cnt, ntile = 0;
+#pragma unroll
+    for (uint32_t w = 0; w < 4u; ++w) {
+        const uint32_t c = s_rc[w];
+        before += w < wave ? c : 0u;
+        ntile += c;
+    }
+    const uint32_t j = blockIdx.x;
+    if (j >= ntile) { if constexpr (CH::on) r4d_chain_done(); return; }
+    if (j >= before && j < before + cnt) {
+        uint32_t m = j - before;
+        bool hit = false;
+#pragma unroll
+        for (uint32_t k = 0; k < NPT; ++k) {
+            if (!hit && m < nt[k]) {
+                s_sel[0] = tid * NPT + k;
+                s_sel[1] = ov[k] + m * FM;
+                s_sel[2] = ov[k + 1];
+                hit = true;
+            }
+            if (!hit) m -= nt[k];
+        }
+    }
+    lds_barrier();
+    const uint32_t e  = (uint32_t)__builtin_amdgcn_readfirstlane((int)s_sel[0]);
+    const uint32_t rs = (uint32_t)__builtin_amdgcn_readfirstlane((int)s_sel[1]);
+    const uint32_t r1 = (uint32_t)__builtin_amdgcn_readfirstlane((int)s_sel[2]);
+    const uint32_t re = rs + FM < r1 ? rs + FM : r1;
+    const uint32_t nr = re - rs;
+
+    const uint32_t cls = e & ((1u << cshift) - 1u);
+    const MoeCls C = moe_absent(e, mode) ? MoeCls{}
+            : (cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3);
+    if (C.n == 0) {
+        for (uint32_t r = 0; r < nr; ++r)
+            for (uint32_t c = cg0 + tid; c < cend; c += NTHR)
+                Y[(size_t)(rs + r) * y_ld + c] = 0;
+        if constexpr (CH::on) r4d_chain_done();
+        return;
+    }
+
+    const uint32_t fy = N / parts, fc = C.n / parts;
+    const uint32_t K = C.k, w_ld = C.w_ld, ws_ld = C.s_ld, nK = K / kBlock;
+    const uint8_t*  Wp  = uw_ptr<true>(wtab_at(C.w, C.w_s0, moe_table_index(e, mode)));
+    const uint16_t* Wsp = uw_ptr<true>((const uint16_t*)wtab_at(C.s, C.s_s0, moe_table_index(e, mode)));
+
+    uint32_t tok[FM];
+#pragma unroll
+    for (uint32_t r = 0; r < FM; ++r) {
+        if (r < nr) {
+            const uint32_t sr = rs + r;
+            tok[r] = a_sorted ? sr : ((uint32_t)sorted[sr] / top_k);
+        } else {
+            tok[r] = 0u;
+        }
+    }
+
+    /* 4 lanes per weight row (32B = 2x uint4 per lane -> 128B full scale block), 8 rows/wave. */
+    const uint32_t sub_r = lane >> 2, sub_k = (lane & 3u) * 32u;
+    const uint32_t col_off = wave * 8u + sub_r;
+
+    for (uint32_t g = 0; g < ng; ++g) {
+        const uint32_t n0 = cg0 + g * FN, part = n0 / fy, j0 = n0 - part * fy;
+        if (j0 >= fc) {
+            for (uint32_t r = 0; r < nr; ++r)
+                for (uint32_t c = tid; c < FN; c += NTHR)
+                    if (n0 + c < N) Y[(size_t)(rs + r) * y_ld + n0 + c] = 0;
+            continue;
+        }
+        const uint32_t wn = part * fc + j0 + col_off;
+        const uint8_t*  wrow = Wp + (size_t)wn * w_ld + sub_k;
+        const uint16_t* srow = Wsp + (size_t)wn * ws_ld;
+
+        auto run_nr = [&](auto tag) {
+            constexpr uint32_t NR = decltype(tag)::value;
+            float out[NR];
+#pragma unroll
+            for (uint32_t r = 0; r < NR; ++r) out[r] = 0.0f;
+            uint4 wlo = *(const uint4*)(wrow);
+            uint4 whi = *(const uint4*)(wrow + 16u);
+            uint32_t ws = srow[0];
+            for (uint32_t kb = 0; kb < nK; ++kb) {
+                uint4 alo[NR], ahi[NR];
+                float asv[NR];
+#pragma unroll
+                for (uint32_t r = 0; r < NR; ++r) {
+                    const bool ok = (NR <= 2) || (r < nr);
+                    const uint8_t* ap = Aq + (size_t)tok[r] * a_ld + kb * kBlock + sub_k;
+                    alo[r] = ok ? *(const uint4*)(ap) : make_uint4(0u, 0u, 0u, 0u);
+                    ahi[r] = ok ? *(const uint4*)(ap + 16u) : make_uint4(0u, 0u, 0u, 0u);
+                    asv[r] = ok ? As[(size_t)tok[r] * as_ld + (kb >> ash)] : 0.0f;
+                }
+                const uint32_t kb_n = (kb + 1u < nK) ? (kb + 1u) : kb;
+                const uint4 wlo_n = *(const uint4*)(wrow + kb_n * kBlock);
+                const uint4 whi_n = *(const uint4*)(wrow + kb_n * kBlock + 16u);
+                const uint32_t ws_n = srow[kb_n];
+                const float fws = bscale(ws);
+#pragma unroll
+                for (uint32_t r = 0; r < NR; ++r) {
+                    int d = sdot4_u4_acc(alo[r], wlo, 0);
+                    d = sdot4_u4_acc(ahi[r], whi, d);
+                    d += __shfl_xor(d, 2);
+                    d += __shfl_xor(d, 1);
+                    out[r] += (float)d * asv[r] * fws;
+                }
+                wlo = wlo_n; whi = whi_n; ws = ws_n;
+            }
+            /* Pack pairs of adjacent columns (even/odd sub_r via xor 4) into coalesced uint32_t. */
+#pragma unroll
+            for (uint32_t r = 0; r < NR; ++r) {
+                const float mate = __shfl_xor(out[r], 4);
+                if ((lane & 7u) == 0u && (NR <= 2 || r < nr)) {
+                    const uint32_t p = (uint32_t)f32_to_bf16(out[r]) |
+                                       ((uint32_t)f32_to_bf16(mate) << 16);
+                    *(uint32_t*)(Y + (size_t)(rs + r) * y_ld + n0 + col_off) = p;
+                }
+            }
+        };
+        if (nr == 1u)      run_nr(std::integral_constant<uint32_t, 1u>{});
+        else if (nr == 2u) run_nr(std::integral_constant<uint32_t, 2u>{});
+        else               run_nr(std::integral_constant<uint32_t, 4u>{});
+    }
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+/* ================================================================== moe_gemm_i8, 128x{128,256} prefill
+ *
+ * High-throughput run-aligned prefill tile for int8 weights with int8 activations (W4 == 0, I8):
+ * 128 rows x PFN columns (128 over 8 waves for gate_up, 256 over 16 waves for down), each wave
+ * owning kPTW=2 weight tiles x kPTA=4 activation tiles = 8 accumulators/wave, K staged 64 bytes
+ * per pass (2 passes per 128-K scale group).
+ *
+ * Weight bypasses LDS entirely (read directly from row-major Wp into registers via 2x 128-bit
+ * loads per tile using the per-64B K-half permutation {h*32 + 8*ks .. +7}, which is exact for
+ * int32 accumulation), halving LDS bandwidth below RDNA4's 256 B/WMMA ceiling. Activation is
+ * double-buffered in s_a[2][128 * 72] with one lds_barrier() per 64-K slice. Scale fold matches
+ * moe_gemm_q_kernel (`out += acc_val<true>(raw) * as * ws`) bit for bit. */
+template <uint32_t PFN>
+__global__ __launch_bounds__((PFN / 16u) * kWave)
+void moe_i8_pf_kernel(
+    const uint8_t* __restrict__ Aq, const float* __restrict__ As,
+    const MoeCls c_even, const MoeCls c_odd, const MoeCls c_2, const MoeCls c_3,
+    const int32_t* __restrict__ sorted, const int32_t* __restrict__ off,
+    uint16_t* __restrict__ Y, const uint32_t* __restrict__ map,
+    uint32_t T, uint32_t N, uint32_t n_expert, uint32_t top_k,
+    uint32_t a_ld, uint32_t as_ld, uint32_t y_ld, uint32_t mode) {
+    static_assert(PFN == 128u || PFN == 256u, "PFN is 128 (8 waves) or 256 (16 waves)");
+    constexpr uint32_t kPFM = 128, kPFN = PFN, kPFK = 64, kP = lds_pitch<kPFK>();
+    constexpr uint32_t kPWW = PFN / 32u, kPTW = 2, kPTA = 4;
+    constexpr uint32_t NTHR = (PFN / 16u) * kWave;
+    const uint32_t a_sorted = mode & 1u, cshift = (mode >> 1) & 3u, parts = mode >> 8;
+    const uint32_t ash = (mode >> 3) & 1u;
+
+    __shared__ __attribute__((aligned(16))) uint8_t s_a[2][kPFM * kP];
+    __shared__ float   s_as[2][kPFM];
+    __shared__ float   s_ws[2][kPFN];
+    __shared__ int32_t s_tok[kPFM];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(tid >> 5));
+    const uint32_t ww = wave % kPWW, wa = wave / kPWW;
+    const uint32_t lc = lane & 15u, lh = lane >> 4;
+
+    if (blockIdx.x >= map[0]) return;
+    const uint32_t* ent = map + 1 + 2 * blockIdx.x;
+    const uint32_t e_al = ent[0];
+    const uint32_t r0   = ent[1];
+    const uint32_t n0   = blockIdx.y * kPFN;
+    const uint32_t live = (uint32_t)off[n_expert];
+
+    if (e_al == kMapTail) {
+        const uint32_t rT = (r0 + kPFM < T) ? (r0 + kPFM) : T;
+        for (uint32_t r = (r0 > live ? r0 : live); r < rT; ++r)
+            for (uint32_t c = tid; c < kPFN && n0 + c < N; c += NTHR)
+                Y[(size_t)r * y_ld + n0 + c] = 0;
+        return;
+    }
+
+    const uint32_t oe = (uint32_t)off[e_al + 1];
+    const uint32_t al_end = oe < T ? oe : T;
+    const uint32_t rlim = al_end < live ? al_end : live;
+    const uint32_t rN = (r0 + kPFM < rlim) ? (r0 + kPFM) : rlim;
+    if (rN <= r0) return;
+
+    const uint32_t fy = N / parts, part = n0 / fy, j0 = n0 - part * fy;
+    const uint32_t cls = e_al & ((1u << cshift) - 1u);
+    const MoeCls C = moe_absent(e_al, mode) ? MoeCls{}
+        : (cls == 0u ? c_even : cls == 1u ? c_odd : cls == 2u ? c_2 : c_3);
+    const uint32_t fc = C.n / parts;
+    if (C.n == 0 || j0 >= fc) {
+        const uint32_t nr = rN - r0;
+        for (uint32_t x = tid; x < nr * kPFN; x += NTHR) {
+            const uint32_t c = x % kPFN;
+            if (n0 + c < N) Y[(size_t)(r0 + x / kPFN) * y_ld + n0 + c] = 0;
+        }
+        return;
+    }
+
+    /* Resolve s_tok[0..127] once for the block. */
+    if (tid < kPFM) {
+        const uint32_t i = r0 + tid;
+        int32_t t = -1;
+        if (i < rN) {
+            const int32_t f = sorted[i];
+            t = f < 0 ? -1 : (a_sorted ? (int32_t)i : f / (int32_t)top_k);
+        }
+        s_tok[tid] = t;
+    }
+    lds_barrier();
+
+    const uint32_t wn0 = part * fc + j0;
+    const uint32_t K = C.k, w_ld = C.w_ld, ws_ld = C.s_ld;
+    const uint32_t nkb = K / kBlock;
+    const uint8_t*  Wp  = uw_ptr<true>(wtab_at(C.w, C.w_s0, moe_table_index(e_al, mode)));
+    const uint16_t* Wsp = uw_ptr<true>((const uint16_t*)wtab_at(C.s, C.s_s0, moe_table_index(e_al, mode)));
+
+    /* Activation staging geometry:
+     *   PFN=128 (256 threads): 2 threads/row, 32 B/thread (Stage8)
+     *   PFN=256 (512 threads): 4 threads/row, 16 B/thread (r4d_moe_u4v) */
+    constexpr uint32_t kATpr = NTHR / kPFM;
+    const uint32_t sr = tid / kATpr, sc = (tid % kATpr) * (kPFK / kATpr);
+    const int32_t  stok_sr = s_tok[sr];
+    const bool     aok_sr  = (stok_sr >= 0);
+    const uint8_t* asrc    = Aq + (size_t)(aok_sr ? stok_sr : 0) * a_ld + sc;
+
+    /* Scale staging geometry:
+     *   PFN=128 (256 threads): tid < 128 -> s_as[128], tid >= 128 -> s_ws[128]
+     *   PFN=256 (512 threads): tid < 128 -> s_as[128], tid >= 256 -> s_ws[256] */
+    const bool     is_as  = (tid < kPFM);
+    const bool     is_ws  = (PFN == 128u) ? (tid >= 128u) : (tid >= 256u);
+    const uint32_t sidx   = is_as ? tid : (tid - (PFN == 128u ? 128u : 256u));
+    const int32_t  stok_s = is_as ? s_tok[sidx] : 0;
+    const bool     sok    = is_as ? (stok_s >= 0) : (is_ws && (j0 + sidx) < fc);
+    const float*   as_src = As + (size_t)(is_as && sok ? stok_s : 0) * as_ld;
+    const uint16_t* ws_src = Wsp + (size_t)(is_ws && sok ? (wn0 + sidx) : wn0) * ws_ld;
+
+    /* Weight direct-to-register streams (2 tiles/wave, 2x uint4 = 32 B per 64-K slice). */
+    const uint8_t* wsrc[kPTW];
+    bool wok[kPTW];
+#pragma unroll
+    for (uint32_t i = 0; i < kPTW; ++i) {
+        const uint32_t ln = (ww * kPTW + i) * 16u + lc;
+        wok[i] = (j0 + ln) < fc;
+        wsrc[i] = Wp + (size_t)(wok[i] ? (wn0 + ln) : wn0) * w_ld + lh * 32u;
+    }
+
+    auto load_w = [&](uint32_t i, uint32_t c0) -> Stage8 {
+        const r4d_moe_u4v v0 = *(r4d_moe_gu4)(wsrc[i] + c0);
+        const r4d_moe_u4v v1 = *(r4d_moe_gu4)(wsrc[i] + c0 + 16u);
+        Stage8 s;
+        s.v = make_uint4(v0.x, v0.y, v0.z, v0.w);
+        s.w = make_uint4(v1.x, v1.y, v1.z, v1.w);
+        return s;
+    };
+
+    const uint32_t arow = wa * kPTA * 16u;
+    f8v raw[kPTW][kPTA], out[kPTW][kPTA];
+#pragma unroll
+    for (uint32_t i = 0; i < kPTW; ++i)
+#pragma unroll
+        for (uint32_t j = 0; j < kPTA; ++j) {
+            raw[i][j] = acc_zero();
+            out[i][j] = acc_zero();
+        }
+
+    /* Prime first 64-K slice + kb=0 scales + kb=1 scale prefetch. */
+    Stage8      pa8{};
+    r4d_moe_u4v pa4{};
+    if constexpr (PFN == 128u) pa8 = stage8_load_w<true>(asrc, true);
+    else                       pa4 = *(r4d_moe_gu4)asrc;
+    Stage8 w0[kPTW], w1[kPTW];
+#pragma unroll
+    for (uint32_t i = 0; i < kPTW; ++i) w0[i] = load_w(i, 0u);
+    if (is_as)      s_as[0][sidx] = sok ? as_src[0] : 0.0f;
+    else if (is_ws) s_ws[0][sidx] = sok ? bscale(u16_load_w<true>(ws_src)) : 0.0f;
+    float    as_nxt = 0.0f;
+    uint32_t ws_nxt = 0u;
+    if (1u < nkb) {
+        if (is_as)      as_nxt = as_src[1u >> ash];
+        else if (is_ws) ws_nxt = u16_load_w<true>(ws_src + 1u);
+    }
+
+    auto sub_tile = [&](uint32_t kb, uint32_t half, Stage8 (&cur)[kPTW], Stage8 (&nxt)[kPTW]) {
+        if constexpr (PFN == 128u) {
+            stage8_store<kPFK>(s_a[half], sr, sc, stage8_keep(pa8, aok_sr));
+        } else {
+            const r4d_moe_u4v z = {0u, 0u, 0u, 0u};
+            *(r4d_moe_u4v*)(s_a[half] + (size_t)sr * kP + sc) = aok_sr ? pa4 : z;
+        }
+        if (half == 1u && kb + 1u < nkb) {
+            const uint32_t nbuf = (kb + 1u) & 1u;
+            if (is_as)      s_as[nbuf][sidx] = sok ? as_nxt : 0.0f;
+            else if (is_ws) s_ws[nbuf][sidx] = sok ? bscale(ws_nxt) : 0.0f;
+        }
+        lds_barrier();
+        const uint32_t c1_raw = kb * kBlock + (half + 1u) * kPFK;
+        if constexpr (PFN == 128u) {
+            /* Long-K gate_up: unconditional prefetch keeps wait counts straight-line. */
+            const uint32_t c1 = c1_raw < K ? c1_raw : (K - kPFK);
+            pa8 = stage8_load_w<true>(asrc + c1, true);
+#pragma unroll
+            for (uint32_t i = 0; i < kPTW; ++i) nxt[i] = load_w(i, c1);
+        } else if (c1_raw < K) {
+            pa4 = *(r4d_moe_gu4)(asrc + c1_raw);
+#pragma unroll
+            for (uint32_t i = 0; i < kPTW; ++i) nxt[i] = load_w(i, c1_raw);
+        }
+        if (half == 1u && kb + 2u < nkb) {
+            const uint32_t kb2 = kb + 2u;
+            if (is_as)      as_nxt = as_src[kb2 >> ash];
+            else if (is_ws) ws_nxt = u16_load_w<true>(ws_src + kb2);
+        }
+        const uint8_t* const sa_base = s_a[half] + (arow + lc) * kP + lh * 32u;
+#pragma unroll
+        for (uint32_t ks = 0; ks < 4u; ++ks) {
+            i2v bf[kPTA];
+#pragma unroll
+            for (uint32_t j = 0; j < kPTA; ++j) {
+                const uint2 v = *(const uint2*)(sa_base + j * 16u * kP + ks * 8u);
+                bf[j][0] = (int)v.x;
+                bf[j][1] = (int)v.y;
+            }
+#pragma unroll
+            for (uint32_t i = 0; i < kPTW; ++i) {
+                const i2v af = r4d_fp8::frag_of(cur[i], ks);
+#pragma unroll
+                for (uint32_t j = 0; j < kPTA; ++j)
+                    raw[i][j] = mma8<true>(af, bf[j], (half == 0u && ks == 0u) ? acc_zero() : raw[i][j]);
+            }
+        }
+    };
+
+    for (uint32_t kb = 0; kb < nkb; ++kb) {
+        sub_tile(kb, 0u, w0, w1);
+        sub_tile(kb, 1u, w1, w0);
+        const uint32_t sbuf = kb & 1u;
+        float ws[kPTW][8];
+#pragma unroll
+        for (uint32_t i = 0; i < kPTW; ++i) {
+            const float* wp = s_ws[sbuf] + (ww * kPTW + i) * 16u + lh * 8u;
+            const float4 lo = *(const float4*)(wp + 0);
+            const float4 hi = *(const float4*)(wp + 4);
+            ws[i][0] = lo.x; ws[i][1] = lo.y; ws[i][2] = lo.z; ws[i][3] = lo.w;
+            ws[i][4] = hi.x; ws[i][5] = hi.y; ws[i][6] = hi.z; ws[i][7] = hi.w;
+        }
+#pragma unroll
+        for (uint32_t j = 0; j < kPTA; ++j) {
+            const float as = s_as[sbuf][arow + j * 16u + lc];
+#pragma unroll
+            for (uint32_t i = 0; i < kPTW; ++i) {
+#pragma unroll
+                for (uint32_t t = 0; t < 8u; ++t)
+                    out[i][j][t] += acc_val<true>(raw[i][j][t]) * as * ws[i][t];
+            }
+        }
+    }
+
+    /* Coalesced 16-byte stores: lane (lc, lh) holds 8 consecutive columns of row m_idx. */
+    const bool vec_y = ((y_ld & 7u) == 0u) && ((((uintptr_t)Y) & 15u) == 0u);
+#pragma unroll
+    for (uint32_t i = 0; i < kPTW; ++i) {
+        const uint32_t col0 = n0 + (ww * kPTW + i) * 16u + lh * 8u;
+#pragma unroll
+        for (uint32_t j = 0; j < kPTA; ++j) {
+            const uint32_t row = r0 + arow + j * 16u + lc;
+            if (row >= rN) continue;
+            if (vec_y && col0 + 8u <= N) {
+                const uint32_t p0 = bf16x2_rne(out[i][j][0], out[i][j][1]);
+                const uint32_t p1 = bf16x2_rne(out[i][j][2], out[i][j][3]);
+                const uint32_t p2 = bf16x2_rne(out[i][j][4], out[i][j][5]);
+                const uint32_t p3 = bf16x2_rne(out[i][j][6], out[i][j][7]);
+                *(uint4*)(Y + (size_t)row * y_ld + col0) = make_uint4(p0, p1, p2, p3);
+            } else {
+#pragma unroll
+                for (uint32_t t = 0; t < 8u; ++t)
+                    if (col0 + t < N) Y[(size_t)row * y_ld + col0 + t] = f32_to_bf16(out[i][j][t]);
+            }
+        }
+    }
+}
+
+/* ================================================================== moe_gemm_i8_gated
+ *
+ * Fused routed gate_up (i8a8h, parts=2, a_order=token) + SiLU(bf16(gate)) * bf16(up) +
+ * FWHT-128 + int8 group-128 quantisation into (Q, Qs). Byte-identical to moe_gemm_i8a8 followed
+ * by gated_had_quant_i8g:
+ *   - Decode (moe_i8_sdot_gu_gated_kernel): FM=4 run-tile sdot4, NW waves (8 or 16) pairing each
+ *     gate weight row with its matching up row in the same lane (halving Aq/As reads, zero s_a/s_b
+ *     LDS, 1 KiB s_act[4][128] epilogue LDS, waves 0..nr-1 run r4d_fwht_wave<128> + q8_pack4).
+ *   - Prefill (moe_i8_pf_gated_kernel): FM=128 run-aligned 16-wave 128x256 WMMA (waves 0..7 gate,
+ *     waves 8..15 up) sharing s_a[2][128*72] once across gate+up, then 4x 32-row epilogue passes
+ *     inside the same LDS union (0 extra LDS, 2 rows/wave FWHT-128 + q8_pack4). */
+template <uint32_t NW, class CH>
+__global__ __launch_bounds__(NW * kWave)
+void moe_i8_sdot_gu_gated_kernel(
+    const uint8_t* __restrict__ Aq, const float* __restrict__ As,
+    const MoeCls c_even, const MoeCls c_odd,
+    const int32_t* __restrict__ sorted, const int32_t* __restrict__ off,
+    uint8_t* __restrict__ Q, float* __restrict__ Qs,
+    uint32_t T, uint32_t N, uint32_t n_expert, uint32_t top_k, uint32_t G,
+    uint32_t a_ld, uint32_t as_ld, uint32_t q_ld, uint32_t qs_ld, uint32_t mode) {
+    static_assert(NW == 8u || NW == 16u, "NW is 8 (2 passes) or 16 (1 pass) over 128 pairs");
+    if constexpr (CH::on) r4d_chain_wait();
+    constexpr uint32_t FM = 4u, NTHR = NW * kWave;
+    constexpr uint32_t NPT = kMaxExpert / NTHR;
+    static_assert(kMaxExpert % NTHR == 0, "offsets divide evenly across threads");
+    const uint32_t ash = (mode >> 3) & 1u;
+    const uint32_t ff = N >> 1, ng_tot = ff >> 7;
+
+    __shared__ uint32_t s_rc[NW];
+    __shared__ uint32_t s_sel[3];
+    __shared__ uint16_t s_act[FM][128];
+
+    const uint32_t tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
+    const uint32_t grp0 = blockIdx.y * G;
+    if (grp0 >= ng_tot) { if constexpr (CH::on) r4d_chain_done(); return; }
+    const uint32_t grp_end = grp0 + G < ng_tot ? grp0 + G : ng_tot;
+
+    auto zero_groups = [&](uint32_t r_start, uint32_t r_end, uint32_t g_start, uint32_t g_end) {
+        const uint32_t ng_z = g_end - g_start;
+        for (uint32_t r = r_start; r < r_end; ++r) {
+            for (uint32_t x = tid; x < ng_z * 32u; x += NTHR) {
+                const uint32_t g = g_start + (x >> 5);
+                const uint32_t l = x & 31u;
+                *(uint32_t*)(Q + (size_t)r * q_ld + g * 128u + l * 4u) = 0u;
+                if (l == 0u) Qs[(size_t)r * qs_ld + g] = 1.0f;
+            }
+        }
+    };
+
+    if (blockIdx.x == gridDim.x - 1u) {
+        const uint32_t live = (uint32_t)off[n_expert];
+        if (live < T) zero_groups(live, T, grp0, grp_end);
+        if constexpr (CH::on) r4d_chain_done();
+        return;
+    }
+
+    uint32_t ov[NPT + 1];
+#pragma unroll
+    for (uint32_t k = 0; k <= NPT; ++k) {
+        const uint32_t x = tid * NPT + k;
+        const uint32_t raw = (uint32_t)off[x <= n_expert ? x : n_expert];
+        const uint32_t o = x <= n_expert ? raw : 0u;
+        ov[k] = o < T ? o : T;
+    }
+    uint32_t nt[NPT], cnt = 0u;
+#pragma unroll
+    for (uint32_t k = 0; k < NPT; ++k) {
+        nt[k] = tid * NPT + k < n_expert ? (ov[k + 1] - ov[k] + FM - 1u) / FM : 0u;
+        cnt += nt[k];
+    }
+    const uint32_t inc = (uint32_t)wave_incl_scan_i32((int32_t)cnt, lane);
+    if (lane == kWave - 1u) s_rc[wave] = inc;
+    lds_barrier();
+    uint32_t before = inc - cnt, ntile = 0u;
+#pragma unroll
+    for (uint32_t w = 0; w < NW; ++w) {
+        const uint32_t c = s_rc[w];
+        before += w < wave ? c : 0u;
+        ntile += c;
+    }
+    const uint32_t j = blockIdx.x;
+    if (j >= ntile) { if constexpr (CH::on) r4d_chain_done(); return; }
+    if (j >= before && j < before + cnt) {
+        uint32_t m = j - before;
+        bool hit = false;
+#pragma unroll
+        for (uint32_t k = 0; k < NPT; ++k) {
+            if (!hit && m < nt[k]) {
+                s_sel[0] = tid * NPT + k;
+                s_sel[1] = ov[k] + m * FM;
+                s_sel[2] = ov[k + 1];
+                hit = true;
+            }
+            if (!hit) m -= nt[k];
+        }
+    }
+    lds_barrier();
+    const uint32_t e  = (uint32_t)__builtin_amdgcn_readfirstlane((int)s_sel[0]);
+    const uint32_t rs = (uint32_t)__builtin_amdgcn_readfirstlane((int)s_sel[1]);
+    const uint32_t r1 = (uint32_t)__builtin_amdgcn_readfirstlane((int)s_sel[2]);
+    const uint32_t re = rs + FM < r1 ? rs + FM : r1;
+    const uint32_t nr = re - rs;
+
+    const MoeCls C = (e & 1u) ? c_odd : c_even;
+    if (C.n == 0u) {
+        zero_groups(rs, re, grp0, grp_end);
+        if constexpr (CH::on) r4d_chain_done();
+        return;
+    }
+
+    const uint32_t fc = C.n >> 1;
+    const uint32_t K = C.k, w_ld = C.w_ld, ws_ld = C.s_ld, nK = K / kBlock;
+    const uint8_t*  Wp  = uw_ptr<true>(wtab_at(C.w, C.w_s0, e >> 1));
+    const uint16_t* Wsp = uw_ptr<true>((const uint16_t*)wtab_at(C.s, C.s_s0, e >> 1));
+
+    uint32_t tok[FM];
+    bool     tok_ok[FM];
+#pragma unroll
+    for (uint32_t r = 0; r < FM; ++r) {
+        if (r < nr) {
+            const int32_t f = sorted[rs + r];
+            tok_ok[r] = (f >= 0);
+            tok[r] = f >= 0 ? ((uint32_t)f / top_k) : 0u;
+        } else {
+            tok_ok[r] = false;
+            tok[r] = 0u;
+        }
+    }
+
+    const uint32_t sub_r = lane >> 2, sub_k = (lane & 3u) * 32u;
+    const bool is_up_l = (sub_r >= 4u);
+    const uint32_t pair_r = sub_r & 3u;
+    constexpr uint32_t kPasses = 128u / (NW * 4u);
+
+    for (uint32_t g = grp0; g < grp_end; ++g) {
+        const uint32_t j0 = g * 128u;
+        if (j0 >= fc) {
+            zero_groups(rs, re, g, g + 1u);
+            continue;
+        }
+#pragma unroll
+        for (uint32_t pass = 0; pass < kPasses; ++pass) {
+            /* Split-half wave pairing: sub_r 0..3 compute 4 gate cols, sub_r 4..7 compute the
+             * matching 4 up cols. Every lane holds 1 weight row (~78 VGPRs -> max occupancy),
+             * Aq broadcasts across both halves in L1, and r4d_xor_lane<16> pairs gate with up
+             * in 1 cycle with zero LDS. */
+            const uint32_t col = pass * (NW * 4u) + wave * 4u + pair_r;
+            const uint32_t wn = (is_up_l ? fc : 0u) + j0 + col;
+            const uint8_t*  wrow = Wp + (size_t)wn * w_ld + sub_k;
+            const uint16_t* srow = Wsp + (size_t)wn * ws_ld;
+
+            auto run_nr = [&](auto tag) {
+                constexpr uint32_t NR = decltype(tag)::value;
+                float out[NR];
+#pragma unroll
+                for (uint32_t r = 0; r < NR; ++r) out[r] = 0.0f;
+                uint4 wlo = *(const uint4*)(wrow);
+                uint4 whi = *(const uint4*)(wrow + 16u);
+                uint32_t ws = srow[0];
+                for (uint32_t kb = 0; kb < nK; ++kb) {
+                    uint4 alo[NR], ahi[NR];
+                    float asv[NR];
+#pragma unroll
+                    for (uint32_t r = 0; r < NR; ++r) {
+                        const bool ok = tok_ok[r];
+                        const uint8_t* ap = Aq + (size_t)tok[r] * a_ld + kb * kBlock + sub_k;
+                        alo[r] = ok ? *(const uint4*)(ap) : make_uint4(0u, 0u, 0u, 0u);
+                        ahi[r] = ok ? *(const uint4*)(ap + 16u) : make_uint4(0u, 0u, 0u, 0u);
+                        asv[r] = ok ? As[(size_t)tok[r] * as_ld + (kb >> ash)] : 0.0f;
+                    }
+                    const uint32_t kb_n = (kb + 1u < nK) ? (kb + 1u) : kb;
+                    const uint4 wlo_n = *(const uint4*)(wrow + kb_n * kBlock);
+                    const uint4 whi_n = *(const uint4*)(wrow + kb_n * kBlock + 16u);
+                    const uint32_t ws_n = srow[kb_n];
+                    const float fws = bscale(ws);
+#pragma unroll
+                    for (uint32_t r = 0; r < NR; ++r) {
+                        int d = sdot4_u4_acc(alo[r], wlo, 0);
+                        d = sdot4_u4_acc(ahi[r], whi, d);
+                        d += __shfl_xor(d, 2);
+                        d += __shfl_xor(d, 1);
+                        out[r] += (float)d * asv[r] * fws;
+                    }
+                    wlo = wlo_n; whi = whi_n; ws = ws_n;
+                }
+#pragma unroll
+                for (uint32_t r = 0; r < NR; ++r) {
+                    const float mate = r4d_xor_lane<16>(out[r]);
+                    if (!is_up_l && (lane & 3u) == 0u && (NR <= 2 || r < nr)) {
+                        const float gv = __uint_as_float((uint32_t)f32_to_bf16(out[r]) << 16);
+                        const float uv = __uint_as_float((uint32_t)f32_to_bf16(mate) << 16);
+                        s_act[r][col] = f32_to_bf16((gv / (1.0f + expf(-gv))) * uv);
+                    }
+                }
+            };
+            if (nr == 1u)      run_nr(std::integral_constant<uint32_t, 1u>{});
+            else if (nr == 2u) run_nr(std::integral_constant<uint32_t, 2u>{});
+            else               run_nr(std::integral_constant<uint32_t, 4u>{});
+        }
+        lds_barrier();
+        if (wave < nr) {
+            const uint32_t c0 = lane * 4u;
+            const uint2 hv = *(const uint2*)(s_act[wave] + c0);
+            float v[4];
+            v[0] = __uint_as_float((hv.x & 0xFFFFu) << 16);
+            v[1] = __uint_as_float(hv.x & 0xFFFF0000u);
+            v[2] = __uint_as_float((hv.y & 0xFFFFu) << 16);
+            v[3] = __uint_as_float(hv.y & 0xFFFF0000u);
+            r4d_fwht_wave<128>(v, (int)lane);
+            float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+            m = r4d_wave_max(m);
+            const float sc = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
+            const uint32_t row = rs + wave;
+            if (lane == 0u) Qs[(size_t)row * qs_ld + g] = sc;
+            *(uint32_t*)(Q + (size_t)row * q_ld + j0 + c0) =
+                q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / sc);
+        }
+        if (g + 1u < grp_end) lds_barrier();
+    }
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+__global__ __launch_bounds__(8 * kWave)
+void moe_i8_pf_gated_kernel(
+    const uint8_t* __restrict__ Aq, const float* __restrict__ As,
+    const MoeCls c_even, const MoeCls c_odd,
+    const int32_t* __restrict__ sorted, const int32_t* __restrict__ off,
+    uint8_t* __restrict__ Q, float* __restrict__ Qs,
+    const uint32_t* __restrict__ map,
+    uint32_t T, uint32_t N, uint32_t n_expert, uint32_t top_k,
+    uint32_t a_ld, uint32_t as_ld, uint32_t q_ld, uint32_t qs_ld, uint32_t mode) {
+    constexpr uint32_t kPFM = 64, kPFN = 256, kPFK = 64, kP = lds_pitch<kPFK>();
+    constexpr uint32_t kPTW = 2, kPTA = 4, NTHR = 8 * kWave;
+    const uint32_t ash = (mode >> 3) & 1u;
+
+    __shared__ __attribute__((aligned(16))) union {
+        uint8_t  a[2][kPFM * kP];
+        uint16_t gu[2][16][136];
+    } s_mem;
+    __shared__ float   s_as[2][kPFM];
+    __shared__ float   s_ws[2][kPFN];
+    __shared__ int32_t s_tok[kPFM];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(tid >> 5));
+    const bool     is_up = (wave >= 4u);
+    const uint32_t ww_loc = wave & 3u;
+    const uint32_t lc = lane & 15u, lh = lane >> 4;
+
+    if (blockIdx.x >= map[0]) return;
+    const uint32_t* ent = map + 1 + 2 * blockIdx.x;
+    const uint32_t e_al = ent[0];
+    const uint32_t r0   = ent[1];
+    const uint32_t grp  = blockIdx.y;
+    const uint32_t j0   = grp * 128u;
+    const uint32_t live = (uint32_t)off[n_expert];
+
+    auto zero_rows = [&](uint32_t r_start, uint32_t r_end) {
+        if (r_end <= r_start) return;
+        const uint32_t nr_z = r_end - r_start;
+        for (uint32_t x = tid; x < nr_z * 32u; x += NTHR) {
+            const uint32_t r = r_start + (x >> 5);
+            const uint32_t l = x & 31u;
+            *(uint32_t*)(Q + (size_t)r * q_ld + j0 + l * 4u) = 0u;
+            if (l == 0u) Qs[(size_t)r * qs_ld + grp] = 1.0f;
+        }
+    };
+
+    if (e_al == kMapTail) {
+        const uint32_t rT = (r0 + kPFM < T) ? (r0 + kPFM) : T;
+        zero_rows(r0 > live ? r0 : live, rT);
+        return;
+    }
+
+    const uint32_t oe = (uint32_t)off[e_al + 1];
+    const uint32_t al_end = oe < T ? oe : T;
+    const uint32_t rlim = al_end < live ? al_end : live;
+    const uint32_t rN = (r0 + kPFM < rlim) ? (r0 + kPFM) : rlim;
+    if (rN <= r0) return;
+
+    const MoeCls C = (e_al & 1u) ? c_odd : c_even;
+    const uint32_t fc = C.n >> 1;
+    if (C.n == 0u || j0 >= fc) {
+        zero_rows(r0, rN);
+        return;
+    }
+
+    if (tid < kPFM) {
+        const uint32_t i = r0 + tid;
+        int32_t t = -1;
+        if (i < rN) {
+            const int32_t f = sorted[i];
+            t = f < 0 ? -1 : (f / (int32_t)top_k);
+        }
+        s_tok[tid] = t;
+    }
+    lds_barrier();
+
+    const uint32_t K = C.k, w_ld = C.w_ld, ws_ld = C.s_ld;
+    const uint32_t nkb = K / kBlock;
+    const uint8_t*  Wp  = uw_ptr<true>(wtab_at(C.w, C.w_s0, e_al >> 1));
+    const uint16_t* Wsp = uw_ptr<true>((const uint16_t*)wtab_at(C.s, C.s_s0, e_al >> 1));
+
+    /* 256 threads / 64 rows = 4 threads/row, 16 B/thread. */
+    constexpr uint32_t kATpr = NTHR / kPFM;
+    const uint32_t sr = tid / kATpr, sc = (tid % kATpr) * (kPFK / kATpr);
+    const int32_t  stok_sr = s_tok[sr];
+    const bool     aok_sr  = (stok_sr >= 0);
+    const uint8_t* asrc    = Aq + (size_t)(aok_sr ? stok_sr : 0) * a_ld + sc;
+
+    /* All 256 threads stage 1 weight scale each; tid < 64 also stages 1 activation scale. */
+    const bool     is_as  = (tid < kPFM);
+    const int32_t  stok_s = is_as ? s_tok[tid] : 0;
+    const bool     as_ok  = is_as && (stok_s >= 0);
+    const float*   as_src = As + (size_t)(as_ok ? stok_s : 0) * as_ld;
+    const uint32_t ws_row = (tid < 128u) ? (j0 + tid) : (fc + j0 + (tid - 128u));
+    const uint16_t* ws_src = Wsp + (size_t)ws_row * ws_ld;
+
+    const uint8_t* wsrc[kPTW];
+#pragma unroll
+    for (uint32_t i = 0; i < kPTW; ++i) {
+        const uint32_t ln = (ww_loc * kPTW + i) * 16u + lc;
+        wsrc[i] = Wp + (size_t)((is_up ? fc : 0u) + j0 + ln) * w_ld + lh * 32u;
+    }
+
+    auto load_w = [&](uint32_t i, uint32_t c0) -> Stage8 {
+        const r4d_moe_u4v v0 = *(r4d_moe_gu4)(wsrc[i] + c0);
+        const r4d_moe_u4v v1 = *(r4d_moe_gu4)(wsrc[i] + c0 + 16u);
+        Stage8 s;
+        s.v = make_uint4(v0.x, v0.y, v0.z, v0.w);
+        s.w = make_uint4(v1.x, v1.y, v1.z, v1.w);
+        return s;
+    };
+
+    f8v raw[kPTW][kPTA], out[kPTW][kPTA];
+#pragma unroll
+    for (uint32_t i = 0; i < kPTW; ++i)
+#pragma unroll
+        for (uint32_t j = 0; j < kPTA; ++j) {
+            raw[i][j] = acc_zero();
+            out[i][j] = acc_zero();
+        }
+
+    r4d_moe_u4v pa4 = *(r4d_moe_gu4)asrc;
+    Stage8 w0[kPTW], w1[kPTW];
+#pragma unroll
+    for (uint32_t i = 0; i < kPTW; ++i) w0[i] = load_w(i, 0u);
+    if (is_as) s_as[0][tid] = as_ok ? as_src[0] : 0.0f;
+    s_ws[0][tid] = bscale(u16_load_w<true>(ws_src));
+    float    as_nxt = 0.0f;
+    uint32_t ws_nxt = 0u;
+    if (1u < nkb) {
+        if (is_as) as_nxt = as_src[1u >> ash];
+        ws_nxt = u16_load_w<true>(ws_src + 1u);
+    }
+
+    auto sub_tile = [&](uint32_t kb, uint32_t half, Stage8 (&cur)[kPTW], Stage8 (&nxt)[kPTW]) {
+        const r4d_moe_u4v z = {0u, 0u, 0u, 0u};
+        *(r4d_moe_u4v*)(s_mem.a[half] + (size_t)sr * kP + sc) = aok_sr ? pa4 : z;
+        if (half == 1u && kb + 1u < nkb) {
+            const uint32_t nbuf = (kb + 1u) & 1u;
+            if (is_as) s_as[nbuf][tid] = as_ok ? as_nxt : 0.0f;
+            s_ws[nbuf][tid] = bscale(ws_nxt);
+        }
+        lds_barrier();
+        const uint32_t c1_raw = kb * kBlock + (half + 1u) * kPFK;
+        const uint32_t c1 = c1_raw < K ? c1_raw : (K - kPFK);
+        pa4 = *(r4d_moe_gu4)(asrc + c1);
+#pragma unroll
+        for (uint32_t i = 0; i < kPTW; ++i) nxt[i] = load_w(i, c1);
+        if (half == 1u && kb + 2u < nkb) {
+            const uint32_t kb2 = kb + 2u;
+            if (is_as) as_nxt = as_src[kb2 >> ash];
+            ws_nxt = u16_load_w<true>(ws_src + kb2);
+        }
+        const uint8_t* const sa_base = s_mem.a[half] + lc * kP + lh * 32u;
+#pragma unroll
+        for (uint32_t ks = 0; ks < 4u; ++ks) {
+            i2v bf[kPTA];
+#pragma unroll
+            for (uint32_t j = 0; j < kPTA; ++j) {
+                const uint2 v = *(const uint2*)(sa_base + j * 16u * kP + ks * 8u);
+                bf[j][0] = (int)v.x;
+                bf[j][1] = (int)v.y;
+            }
+#pragma unroll
+            for (uint32_t i = 0; i < kPTW; ++i) {
+                const i2v af = r4d_fp8::frag_of(cur[i], ks);
+#pragma unroll
+                for (uint32_t j = 0; j < kPTA; ++j)
+                    raw[i][j] = mma8<true>(af, bf[j], (half == 0u && ks == 0u) ? acc_zero() : raw[i][j]);
+            }
+        }
+    };
+
+    for (uint32_t kb = 0; kb < nkb; ++kb) {
+        sub_tile(kb, 0u, w0, w1);
+        sub_tile(kb, 1u, w1, w0);
+        const uint32_t sbuf = kb & 1u;
+        float ws[kPTW][8];
+#pragma unroll
+        for (uint32_t i = 0; i < kPTW; ++i) {
+            const float* wp = s_ws[sbuf] + (wave * kPTW + i) * 16u + lh * 8u;
+            const float4 lo = *(const float4*)(wp + 0);
+            const float4 hi = *(const float4*)(wp + 4);
+            ws[i][0] = lo.x; ws[i][1] = lo.y; ws[i][2] = lo.z; ws[i][3] = lo.w;
+            ws[i][4] = hi.x; ws[i][5] = hi.y; ws[i][6] = hi.z; ws[i][7] = hi.w;
+        }
+#pragma unroll
+        for (uint32_t j = 0; j < kPTA; ++j) {
+            const float as = s_as[sbuf][j * 16u + lc];
+#pragma unroll
+            for (uint32_t i = 0; i < kPTW; ++i) {
+#pragma unroll
+                for (uint32_t t = 0; t < 8u; ++t)
+                    out[i][j][t] += acc_val<true>(raw[i][j][t]) * as * ws[i][t];
+            }
+        }
+    }
+
+    /* Fused SiLU + FWHT-128 + int8 quant epilogue in 4 passes of 16 rows (2 rows/wave) reusing
+     * s_mem (zero extra LDS). Rounding matches moe_i8_pf_kernel + gated_had_quant_i8g bit-for-bit. */
+    lds_barrier();
+#pragma unroll
+    for (uint32_t j = 0; j < kPTA; ++j) {
+        const uint32_t row_w = r0 + j * 16u + lc;
+        if (row_w < rN) {
+#pragma unroll
+            for (uint32_t i = 0; i < kPTW; ++i) {
+                const uint32_t c0 = (ww_loc * kPTW + i) * 16u + lh * 8u;
+                const uint32_t p0 = bf16x2_rne(out[i][j][0], out[i][j][1]);
+                const uint32_t p1 = bf16x2_rne(out[i][j][2], out[i][j][3]);
+                const uint32_t p2 = bf16x2_rne(out[i][j][4], out[i][j][5]);
+                const uint32_t p3 = bf16x2_rne(out[i][j][6], out[i][j][7]);
+                *(uint4*)(&s_mem.gu[is_up ? 1u : 0u][lc][c0]) = make_uint4(p0, p1, p2, p3);
+            }
+        }
+        lds_barrier();
+#pragma unroll
+        for (uint32_t h = 0; h < 2u; ++h) {
+            const uint32_t rloc_r = h * 8u + wave;
+            const uint32_t row_r  = r0 + j * 16u + rloc_r;
+            if (row_r < rN) {
+                const uint32_t c0 = lane * 4u;
+                const uint2 gv2 = *(const uint2*)(&s_mem.gu[0][rloc_r][c0]);
+                const uint2 uv2 = *(const uint2*)(&s_mem.gu[1][rloc_r][c0]);
+                const uint16_t gb[4] = { (uint16_t)gv2.x, (uint16_t)(gv2.x >> 16),
+                                         (uint16_t)gv2.y, (uint16_t)(gv2.y >> 16) };
+                const uint16_t ub[4] = { (uint16_t)uv2.x, (uint16_t)(uv2.x >> 16),
+                                         (uint16_t)uv2.y, (uint16_t)(uv2.y >> 16) };
+                float v[4];
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    const float g = __uint_as_float((uint32_t)gb[t] << 16);
+                    const float u = __uint_as_float((uint32_t)ub[t] << 16);
+                    const uint16_t act_h = f32_to_bf16((g / (1.0f + expf(-g))) * u);
+                    v[t] = __uint_as_float((uint32_t)act_h << 16);
+                }
+                r4d_fwht_wave<128>(v, (int)lane);
+                float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+                m = r4d_wave_max(m);
+                const float sc = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
+                if (lane == 0u) Qs[(size_t)row_r * qs_ld + grp] = sc;
+                *(uint32_t*)(Q + (size_t)row_r * q_ld + j0 + c0) =
+                    q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / sc);
+            }
+        }
+        if (j + 1u < kPTA) lds_barrier();
+    }
+}
+
 /* One or a few routed rows at I4 with BF16 scales per 128 K (signed or a 16-entry codebook).
  * A block owns one sorted row and 64 columns;
  * the two halves of each wave read the same activation row and their own eight K bytes directly
@@ -3078,6 +3999,37 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
     /* The decode band's launch has a chained form (r4d_chain.h); the prefill forms have none. */
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     if ((form == 0 && r4d_moe_decode_band(T, n_expert)) || form == 2) {
+        /* Dedicated zero-s_b-LDS sdot4 decode kernel for W4 == 0, I8 gate_up (!a_sorted).
+         * Sorted down stays on moe_down_dec_kernel, which already hits 680-900 GB/s via IC. */
+        if constexpr (W4 == 0 && I8) {
+            bool wld16 = (a_ld & 15) == 0 && (y_ld & 1) == 0 && r4d_aligned(Aq->data, 16) &&
+                         r4d_aligned(Y->data, 4);
+            bool fc32  = (N % 32) == 0;
+            for (int q = 0; q < ncls; ++q) {
+                wld16 = wld16 && (cl[q].w_ld & 15u) == 0u;
+                fc32  = fc32 && ((cl[q].n / (uint32_t)parts) % 32u == 0u);
+            }
+            if (!a_sorted && form == 0 && g_moe_down_dec_pin == 0 &&
+                n_expert <= (long long)kMaxExpert && wld16 && fc32) {
+                const unsigned slots = (unsigned)(std::min(T, n_expert) + (T + 3) / 4);
+                const uint32_t g_gu = (T <= 64 ? 1u : 4u);
+                const unsigned groups = (unsigned)((N + 32u * g_gu - 1u) / (32u * g_gu));
+#define R4D_MOE_SGU(CH_)                                                                         \
+                emit_rc = R4D_EMIT(stream, moe_i8_sdot_gu_kernel<CH_>,                           \
+                                   dim3(slots + 1u, groups), dim3(4 * kWave), 0,                 \
+                                   (const uint8_t*)Aq->data, (const float*)As->data,             \
+                                   ce, co, c2, c3, (const int32_t*)sorted->data,                 \
+                                   (const int32_t*)off->data, (uint16_t*)Y->data,                \
+                                   (uint32_t)T, (uint32_t)N, (uint32_t)n_expert,                 \
+                                   (uint32_t)top_k, g_gu, (uint32_t)a_ld,                        \
+                                   (uint32_t)as_ld, (uint32_t)y_ld, mode)
+                if (chain) R4D_MOE_SGU(r4dchain); else R4D_MOE_SGU(R4dUnchained);
+#undef R4D_MOE_SGU
+                if (emit_rc != RAD_OK) return emit_rc;
+                R4D_MOE_CHK();
+                return RAD_OK;
+            }
+        }
         /* The decode grid is (tile, run) wide (the kernel's ES note); decode has one tile of rows,
          * which alone would give only N/64 workgroups. */
         const unsigned tiles = (unsigned)((T + 15) / 16);
@@ -3165,6 +4117,43 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
         const long long dfm = dmt * 16;
         const long long dcap = dmt == 2 ? cap : r4d_blockmap_cap(T, n_expert, dfm);
         if (map) {
+            if constexpr (W4 == 0 && I8) {
+                bool wld16 = (a_ld & 15) == 0 && r4d_aligned(Aq->data, 16);
+                for (int q = 0; q < ncls; ++q) wld16 = wld16 && (cl[q].w_ld & 15u) == 0u;
+                if (form == 0 && wide_n && tpin == 0 && g_moe_down_mt_pin <= 0 &&
+                    T >= 32 * n_expert && wld16) {
+                    const long long pf_cap = r4d_blockmap_cap(T, n_expert, 128);
+                    emit_rc = R4D_EMIT(stream, moe_blockmap_kernel<R4dUnchained>, dim3(1),
+                                       dim3(256), 0, (const int32_t*)off->data, (uint32_t)n_expert,
+                                       (uint32_t)T, 128u, (uint32_t)pf_cap, map);
+                    if (emit_rc != RAD_OK) return emit_rc;
+                    if (dn_wide) {
+                        emit_rc = R4D_EMIT(stream, moe_i8_pf_kernel<256u>,
+                                           dim3((unsigned)pf_cap, (unsigned)(N / 256)),
+                                           dim3(16 * kWave), 0,
+                                           (const uint8_t*)Aq->data, (const float*)As->data,
+                                           ce, co, c2, c3,
+                                           (const int32_t*)sorted->data, (const int32_t*)off->data,
+                                           (uint16_t*)Y->data, (const uint32_t*)map,
+                                           (uint32_t)T, (uint32_t)N, (uint32_t)n_expert,
+                                           (uint32_t)top_k, (uint32_t)a_ld, (uint32_t)as_ld,
+                                           (uint32_t)y_ld, mode);
+                    } else {
+                        emit_rc = R4D_EMIT(stream, moe_i8_pf_kernel<128u>,
+                                           dim3((unsigned)pf_cap, nyw), dim3(8 * kWave), 0,
+                                           (const uint8_t*)Aq->data, (const float*)As->data,
+                                           ce, co, c2, c3,
+                                           (const int32_t*)sorted->data, (const int32_t*)off->data,
+                                           (uint16_t*)Y->data, (const uint32_t*)map,
+                                           (uint32_t)T, (uint32_t)N, (uint32_t)n_expert,
+                                           (uint32_t)top_k, (uint32_t)a_ld, (uint32_t)as_ld,
+                                           (uint32_t)y_ld, mode);
+                    }
+                    if (emit_rc != RAD_OK) return emit_rc;
+                    R4D_MOE_CHK();
+                    return RAD_OK;
+                }
+            }
             emit_rc = R4D_EMIT(stream, moe_blockmap_kernel<R4dUnchained>, dim3(1), dim3(256), 0,
                                (const int32_t*)off->data, (uint32_t)n_expert, (uint32_t)T,
                                (uint32_t)dfm, (uint32_t)dcap, map);
@@ -3306,6 +4295,118 @@ static int moe_gemm_w4a8i8(const RadArgs* a, RadStream stream, int ncls) {
 }
 extern "C" int r4d_rad_moe_gemm_i8a8(const RadArgs* a, RadStream s) {
     return moe_gemm_launch<0, true>(a, s);
+}
+extern "C" int r4d_rad_moe_gemm_i8a8_gated(const RadArgs* a, RadStream stream) {
+    int emit_rc = RAD_OK;
+    const RadTensor* Aq     = r4d_opt(a, 0);
+    const RadTensor* As     = r4d_opt(a, 1);
+    const RadTensor* Wc[2]  = { r4d_opt(a, 2), r4d_opt(a, 6) };
+    const RadTensor* Wsc[2] = { r4d_opt(a, 3), r4d_opt(a, 7) };
+    const RadTensor* sorted = r4d_opt(a, 4);
+    const RadTensor* off    = r4d_opt(a, 5);
+    const RadTensor* Q      = r4d_opt(a, 8);
+    const RadTensor* Qs     = r4d_opt(a, 9);
+    if (!Aq || !As || !Wc[0] || !Wc[1] || !Wsc[0] || !Wsc[1] || !sorted || !off || !Q || !Qs)
+        return R4D_NO(RAD_E_INVAL);
+    if (!Aq->data || !As->data || !sorted->data || !off->data || !Q->data || !Qs->data)
+        return R4D_NO(RAD_E_INVAL);
+
+    const long long N0 = r4d_geti_or(a, "N", 0), K0 = r4d_geti_or(a, "K", 0);
+    const long long N1 = r4d_geti_or(a, "N_odd", N0), K1 = r4d_geti_or(a, "K_odd", K0);
+    const long long parts = r4d_geti_or(a, "parts", 2);
+    const long long n_expert = r4d_geti_or(a, "n_expert", 0);
+    const long long top_k = r4d_geti_or(a, "top_k", 0);
+    const long long group = r4d_geti_or(a, "group", kBlock);
+    const long long a_group = r4d_geti_or(a, "a_group", kBlock);
+    if (parts != 2 || n_expert <= 0 || n_expert > (long long)kMaxExpert || top_k <= 0 ||
+        group != (long long)kBlock)
+        return R4D_NO(RAD_E_SHAPE);
+    if (a_group != (long long)kBlock && a_group != 2 * (long long)kBlock)
+        return R4D_NO(RAD_E_UNSUPPORTED);
+    if (N0 <= 0 || N1 <= 0 || K0 <= 0 || K1 <= 0 || (N0 % 256) || (N1 % 256) ||
+        (K0 % a_group) || (K1 % a_group))
+        return R4D_NO(RAD_E_SHAPE);
+    const char* ord = r4d_gets(a, "a_order");
+    if (ord && std::strcmp(ord, "token")) return R4D_NO(RAD_E_UNSUPPORTED);
+
+    const long long N = N0 > N1 ? N0 : N1, K = K0 > K1 ? K0 : K1, ff = N / 2;
+    if (Aq->dtype != RAD_I8 || As->dtype != RAD_F32 || Q->dtype != RAD_I8 || Qs->dtype != RAD_F32 ||
+        sorted->dtype != RAD_I32 || off->dtype != RAD_I32)
+        return R4D_NO(RAD_E_DTYPE);
+
+    long long T = 0, Tqs = 0, M = 0, Ms = 0;
+    const long long q_ld  = r4d_rows_pitch(Q, ff, &T);
+    const long long qs_ld = r4d_rows_pitch(Qs, ff / 128, &Tqs);
+    const long long a_ld  = r4d_rows_pitch(Aq, K, &M);
+    const long long as_ld = r4d_rows_pitch(As, K / a_group, &Ms);
+    if (q_ld < 0 || qs_ld < 0 || a_ld < 0 || as_ld < 0 || T <= 0 || Tqs < T || M <= 0 || Ms < M)
+        return R4D_NO(RAD_E_STRIDE);
+    if ((a_ld & 15) || !r4d_aligned(Aq->data, 16) || (q_ld & 3) || !r4d_aligned(Q->data, 4))
+        return R4D_NO(RAD_E_STRIDE);
+    if (r4d_numel(sorted) < T || r4d_numel(off) < n_expert + 1 || M < (T + top_k - 1) / top_k)
+        return R4D_NO(RAD_E_SHAPE);
+
+    MoeCls cl[2]{};
+    const long long Nc[2] = { N0, N1 }, Kc[2] = { K0, K1 };
+    for (int q = 0; q < 2; ++q) {
+        const long long count = (n_expert + 1 - q) / 2;
+        long long w_ld = 0, ws_ld = 0;
+        size_t w_s0 = 0, s_s0 = 0;
+        int rc = wtab_of(Wc[q], RAD_I8, 8, count, Nc[q], Kc[q], &cl[q].w, &w_s0, &w_ld);
+        if (rc != RAD_OK) return rc;
+        rc = wtab_of(Wsc[q], RAD_BF16, 16, count, Nc[q], Kc[q] / kBlock, &cl[q].s, &s_s0, &ws_ld);
+        if (rc != RAD_OK) return rc;
+        if (w_s0 > 0xFFFFFFFFull || s_s0 > 0xFFFFFFFFull || (w_ld & 15))
+            return R4D_NO(RAD_E_STRIDE);
+        cl[q].w_s0 = (uint32_t)w_s0;
+        cl[q].s_s0 = (uint32_t)s_s0;
+        cl[q].n = (uint32_t)Nc[q];
+        cl[q].k = (uint32_t)Kc[q];
+        cl[q].w_ld = (uint32_t)w_ld;
+        cl[q].s_ld = (uint32_t)ws_ld;
+    }
+
+    const uint32_t mode = (1u << 1) | (a_group != (long long)kBlock ? 8u : 0u) | (2u << 8);
+    const long long pf_cap = r4d_blockmap_cap(T, n_expert, 64);
+    uint32_t* map = (a->scratch && a->scratch_bytes >= r4d_blockmap_bytes(pf_cap))
+                        ? (uint32_t*)a->scratch : nullptr;
+
+    /* sdot4 decode up to ~6 rows/expert (covers all decode batches) or when no map scratch is
+     * provided; 8-wave 64x(128+128) WMMA prefill above. Only chain in the decode band (core sets
+     * chain=1 at op selection for all M). */
+    const bool use_sdot = (!map || T <= 6 * n_expert);
+    const bool chain = use_sdot && r4d_geti_or(a, "chain", 0) != 0 && T <= 1024;
+    if (use_sdot) {
+        const unsigned slots = (unsigned)(std::min(T, n_expert) + (T + 3) / 4);
+        const uint32_t ng_tot = (uint32_t)(ff / 128);
+        const uint32_t g_grp = (T <= 64 ? 1u : 2u);
+        const unsigned gy = (unsigned)((ng_tot + g_grp - 1u) / g_grp);
+#define R4D_MOE_SG(CH_)                                                                          \
+        emit_rc = R4D_EMIT(stream, (moe_i8_sdot_gu_gated_kernel<8u, CH_>),                       \
+                           dim3(slots + 1u, gy), dim3(8u * kWave), 0,                            \
+                           (const uint8_t*)Aq->data, (const float*)As->data, cl[0], cl[1],       \
+                           (const int32_t*)sorted->data, (const int32_t*)off->data,              \
+                           (uint8_t*)Q->data, (float*)Qs->data, (uint32_t)T, (uint32_t)N,        \
+                           (uint32_t)n_expert, (uint32_t)top_k, g_grp,                           \
+                           (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)q_ld, (uint32_t)qs_ld, mode)
+        if (chain) R4D_MOE_SG(r4dchain); else R4D_MOE_SG(R4dUnchained);
+#undef R4D_MOE_SG
+    } else {
+        emit_rc = R4D_EMIT(stream, moe_blockmap_kernel<R4dUnchained>, dim3(1), dim3(256), 0,
+                           (const int32_t*)off->data, (uint32_t)n_expert, (uint32_t)T, 64u,
+                           (uint32_t)pf_cap, map);
+        if (emit_rc != RAD_OK) return emit_rc;
+        emit_rc = R4D_EMIT(stream, moe_i8_pf_gated_kernel,
+                           dim3((unsigned)pf_cap, (unsigned)(ff / 128)), dim3(8 * kWave), 0,
+                           (const uint8_t*)Aq->data, (const float*)As->data, cl[0], cl[1],
+                           (const int32_t*)sorted->data, (const int32_t*)off->data,
+                           (uint8_t*)Q->data, (float*)Qs->data, (const uint32_t*)map,
+                           (uint32_t)T, (uint32_t)N, (uint32_t)n_expert, (uint32_t)top_k,
+                           (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)q_ld, (uint32_t)qs_ld, mode);
+    }
+    if (emit_rc != RAD_OK) return emit_rc;
+    R4D_MOE_CHK();
+    return RAD_OK;
 }
 extern "C" int r4d_rad_moe_gemm_i8a8_mod4(const RadArgs* a, RadStream s) {
     return moe_gemm_launch<0, true>(a, s, 4);

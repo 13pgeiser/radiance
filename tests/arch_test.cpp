@@ -15494,7 +15494,7 @@ TEST(qwen4exp_feeds_its_routed_arm_int8_under_an_int8_trunk) {
     int gu = 0, dn = 0, reads_rot = 0;
     for (const RecOp& o : b.ops) {
         if (o.op == "hc_read" && pint(&o, "rotate") == 1) reads_rot += in(o.writes, hr);
-        if (o.op.rfind("moe_gemm_q", 0) != 0) continue;
+        if (o.op != "moe_gemm_q" && o.op != "moe_gemm_q_mod4") continue;
         CHECK_EQ(pstr(&o, "dtype"), std::string("w4a8i8h"));
         CHECK_EQ(pint(&o, "a_group"), 128);
         const bool token = pstr(&o, "a_order") == "token";
@@ -15546,7 +15546,7 @@ TEST(qwen4exp_takes_each_layers_expert_encoding_under_an_int8_routed_arm) {
     CHECK(qwen4exp_fp8::g_model[0].arm8);
     int n8 = 0, n4 = 0;
     for (const RecOp& o : b.ops) {
-        if (o.op.rfind("moe_gemm_q", 0) != 0) continue;
+        if (o.op != "moe_gemm_q" && o.op != "moe_gemm_q_mod4") continue;
         REQUIRE(!o.w.empty());
         const RecWeight& w0 = b.weights[(size_t)o.w[0] - 1];
         const bool down = pstr(&o, "a_order") == "sorted";
@@ -19810,7 +19810,8 @@ TEST(dflash2_fuses_i8a8h_multi_gemm_up_to_16_rows_and_falls_back) {
             CHECK_EQ(count_issued(cops, "gemm_nt_q_multi"), L);
             CHECK_EQ(count_issued(cops, "gemm_nt_q"), 1);          /* fc only */
             CHECK_EQ(count_issued(qops, "gemm_nt_q_multi"), L);
-            CHECK_EQ(count_issued(qops, "gemm_nt_q"), 3 * L + 1);  /* o, gate_up, down + draft_head */
+            CHECK_EQ(count_issued(qops, "gemm_nt_q_gated"), L);    /* gate_up fused */
+            CHECK_EQ(count_issued(qops, "gemm_nt_q"), 2 * L + 1);  /* o, down + draft_head */
         }
 
         /* M = 24 (three 8-row sequences): exceeds kMultiMaxM (16), falls back on both passes. */
@@ -19825,7 +19826,8 @@ TEST(dflash2_fuses_i8a8h_multi_gemm_up_to_16_rows_and_falls_back) {
             CHECK_EQ(count_issued(cops, "gemm_nt_q_multi"), 0);
             CHECK_EQ(count_issued(cops, "gemm_nt_q"), 1 + 2 * L);
             CHECK_EQ(count_issued(qops, "gemm_nt_q_multi"), 0);
-            CHECK_EQ(count_issued(qops, "gemm_nt_q"), 6 * L + 1);
+            CHECK_EQ(count_issued(qops, "gemm_nt_q_gated"), L);
+            CHECK_EQ(count_issued(qops, "gemm_nt_q"), 5 * L + 1);
         }
     }
 
@@ -19855,7 +19857,8 @@ TEST(dflash2_fuses_i8a8h_multi_gemm_up_to_16_rows_and_falls_back) {
         CHECK_EQ(count_issued(issued_ops(b, *v[1]), "gemm_nt_q_multi"), 0);
         CHECK_EQ(count_issued(issued_ops(b, *v[1]), "gemm_nt_q"), 1 + 2 * L);
         CHECK_EQ(count_issued(issued_ops(b, *v[2]), "gemm_nt_q_multi"), 0);
-        CHECK_EQ(count_issued(issued_ops(b, *v[2]), "gemm_nt_q"), 6 * L + 1);
+        CHECK_EQ(count_issued(issued_ops(b, *v[2]), "gemm_nt_q_gated"), L);
+        CHECK_EQ(count_issued(issued_ops(b, *v[2]), "gemm_nt_q"), 5 * L + 1);
     }
 }
 

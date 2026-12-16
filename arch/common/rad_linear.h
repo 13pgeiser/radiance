@@ -2341,6 +2341,23 @@ inline rad_op decl_gated_fold_iqr(RadBuilder* b, int64_t rows, int64_t N, int64_
     return op;
 }
 
+/* Same fold over a plain rotated int8 [2n, K] gate_up weight (i8a8h, group 128), up to 64 rows. */
+inline rad_op decl_gated_fold_i8(RadBuilder* b, int64_t rows, int64_t N, int64_t K, rad_weight w,
+                                 rad_weight ws, std::initializer_list<rad_buf> reads,
+                                 std::initializer_list<rad_buf> writes, int64_t* gated_rows) {
+    if (rows <= 0 || N % 256 || K % RAD_SCALE_GROUP) return 0;
+    const int64_t hi = rows < 64 ? rows : 64;
+    const rad_op op = rw(b, RAD_OP_OPT(b, "gemm_nt_q_gated",
+                             RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
+                                        RAD_INT("group", RAD_SCALE_GROUP),
+                                        RAD_STR("dtype", "i8a8h"),
+                                        RAD_STR("act", "silu")),
+                             RAD_WEIGHTS(w, ws)),
+                         reads, writes);
+    if (op) *gated_rows = hi;
+    return op;
+}
+
 /* ================================================== a calibration tap */
 /* One tap of the GPTQ calibration (calib_dir): the Gram of a linear's bf16 input, summed over the
  * corpus in a PERSIST [K, K] f32 buffer that calib_write() saves. The buffer is arena memory, which

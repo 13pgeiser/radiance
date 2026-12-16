@@ -4109,11 +4109,11 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
     /* And the pair wrote something: its codes are not all zero. */
     int64_t live = 0;
     for (uint8_t x : qa) live += x != 0;
-    /* The zero-LDS QSA pair/quad fast path (r4d_attn_qsa_pair_i8.hip) fires for unchained
-     * i8 ghq at gqa in {4, 8}, block_size 4, S >= 32; its unsplit single-pass softmax and
-     * post-dot scale fold change rounding order relative to split-KV attn_decode, so check
-     * tight numeric parity on out, scales, and dequantised rotated codes instead of memcmp. */
-    const bool qsa_fast = S >= 32 && rot && kvq == 3 && (nq == 4 || nq == 8) && !chain;
+    /* The zero-LDS QSA pair/quad fast path (r4d_attn_qsa_pair_{i8,bf16}.hip) fires for unchained
+     * i8 or bf16 ghq at gqa in {4, 8}, block_size 4, S >= 32; its unsplit single-pass softmax and
+     * native bf16/post-dot scale fold change rounding order relative to split-KV attn_decode, so
+     * check tight numeric parity on out, scales, and dequantised rotated codes instead of memcmp. */
+    const bool qsa_fast = S >= 32 && rot && (bf16 || kvq == 3) && (nq == 4 || nq == 8) && !chain;
     if (qsa_fast) {
         double o_num = 0, o_den = 0, o_max = 0;
         int64_t o_nf = 0;
@@ -18645,6 +18645,106 @@ static void iqr_gated_case(const Plugin& pl, int B, int64_t M, int64_t n, int64_
     ok(nm, dq == 0 && ds == 0 && dy == 0, fmt("%zu codes, %zu scales, %zu products differ", dq, ds, dy));
 }
 
+/* gemm_i8a8_gated against its unfused chain (gemm_i8a8_nt_m16 + gated_had_quant_i8g):
+ * byte-identical when both run KW=4 (ff <= 1024, K >= 1024), and tight FP32-reassoc agreement
+ * across all KW/NT shapes (with and without the optional bf16 product operand). */
+static void i8a8_gated_case(const Plugin& pl, int64_t M, int64_t n, int64_t K, bool with_yb) {
+    if (!sel("gemm_i8a8_gated") && !sel("gemm_i8a8_nt_m16")) return;
+    const int64_t N = 2 * n, nkb = K / 128;
+    char nm[160];
+    std::snprintf(nm, sizeof nm, "gemm_i8a8_gated M=%lld n=%lld K=%lld yb=%d",
+                  (long long)M, (long long)n, (long long)K, with_yb ? 1 : 0);
+    const RadKernelInfo* rg = find(pl, "gemm_i8a8_gated");
+    const RadKernelInfo* rm = find(pl, "gemm_i8a8_nt_m16");
+    const RadKernelInfo* rq = find(pl, "gated_had_quant_i8g");
+    if (!rg || !rm || !rq) { ok(nm, false, "rows absent"); return; }
+    StXorShift64 rnd(0x18A86A7Eu + (uint64_t)(M * 131 + n * 17 + K));
+    std::vector<float> wf((size_t)(N * K));
+    for (auto& v : wf) v = (float)((int)(rnd() % 61) - 30) / 37.0f;
+    Planes p = int8_planes(wf, N, K, RAD_BF16);
+    rad_enc_copy_str(p.enc.transform, "fwht128");
+    std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("group", 128), PS("dtype", "i8a8h") };
+    std::vector<uint8_t> wq, wsc, wq2, wsc2;
+    RadLayout lw, ls;
+    if (stored(rg, lp, 2, p, { "codes" }, &wq, &lw) != RAD_OK ||
+        stored(rg, lp, 3, p, { "scale" }, &wsc, &ls) != RAD_OK ||
+        stored(rm, lp, 2, p, { "codes" }, &wq2) != RAD_OK ||
+        stored(rm, lp, 3, p, { "scale" }, &wsc2) != RAD_OK) {
+        ok(nm, false, "relayout refused");
+        return;
+    }
+    ok((std::string(nm) + ": weight layout matches gemm_i8a8_nt_m16").c_str(),
+       wq == wq2 && wsc == wsc2);
+    std::vector<int8_t> ha((size_t)(M * K));
+    std::vector<float> has((size_t)(M * nkb));
+    for (auto& v : ha) v = (int8_t)((int)(rnd() % 255) - 127);
+    for (auto& v : has) v = std::ldexp(1.0f + (float)(rnd() % 256) / 256.0f, -5);
+    void* d_a = dput(ha), *d_as = dput(has);
+    void* d_w = dput(wq), *d_s = dput(wsc);
+    void* d_q = dalloc((size_t)(M * n)), *d_sc = dalloc((size_t)(M * (n / 128)) * 4);
+    void* d_yb = dalloc((size_t)(M * n) * 2), *d_y = dalloc((size_t)(M * N) * 2);
+    void* d_q2 = dalloc((size_t)(M * n)), *d_sc2 = dalloc((size_t)(M * (n / 128)) * 4);
+    void* d_yb2 = dalloc((size_t)(M * n) * 2);
+    if (!d_a || !d_as || !d_w || !d_s || !d_q || !d_sc || !d_yb || !d_y || !d_q2 || !d_sc2 || !d_yb2) {
+        ok(nm, false, "hipMalloc failed");
+        return;
+    }
+    auto launch = [](const RadKernelInfo* k, std::vector<RadTensor> ts, std::vector<RadParam> ps) {
+        return st_r4d_launch(k, std::move(ts), std::move(ps));
+    };
+    const RadTensor tw = T(d_w, lw.dtype, { N, K }), ts = T(d_s, ls.dtype, { N, nkb });
+    std::vector<RadTensor> tg = { T(d_a, RAD_I8, { M, K }), T(d_as, RAD_F32, { M, nkb }), tw, ts,
+        T(d_q, RAD_I8, { M, n }), T(d_sc, RAD_F32, { M, n / 128 }),
+        T(with_yb ? d_yb : nullptr, RAD_BF16, { M, n }) };
+    if (!with_yb) absent(tg[6]);
+    int r1 = RAD_OK;
+    /* Twice so the second call verifies group arrival counters reset to zero. */
+    for (int rep = 0; rep < 2 && r1 == RAD_OK; ++rep)
+        r1 = launch(rg, tg, { PI("M", M), PI("N", N), PI("K", K), PI("group", 128),
+                              PS("dtype", "i8a8h"), PS("act", "silu") });
+    std::vector<RadTensor> tm = { T(d_a, RAD_I8, { M, K }), T(d_as, RAD_F32, { M, nkb }), tw, ts,
+        T(d_y, RAD_BF16, { M, N }), T(nullptr, RAD_F32, { 1 }), T(nullptr, RAD_U8, { 1 }) };
+    absent(tm[5]); absent(tm[6]);
+    const int r2 = launch(rm, tm, { PI("M", M), PI("N", N), PI("K", K), PI("group", 128), PS("dtype", "i8a8h") });
+    const int r3 = r2 == RAD_OK
+        ? launch(rq, { T(d_y, RAD_BF16, { M, N }), T(d_q2, RAD_I8, { M, n }),
+                       T(d_sc2, RAD_F32, { M, n / 128 }), T(d_yb2, RAD_BF16, { M, n }) },
+                 { PI("M", M), PI("n", n), PI("group", 128), PS("dtype", "bf16"), PS("act", "silu") })
+        : r2;
+    if (r1 != RAD_OK || r3 != RAD_OK) {
+        ok(nm, false, "rc " + std::to_string(r1) + " (chain " + std::to_string(r3) + ")");
+        return;
+    }
+    std::vector<int8_t> q((size_t)(M * n)), q2(q.size());
+    std::vector<float> sc((size_t)(M * (n / 128))), sc2(sc.size());
+    std::vector<uint16_t> yb((size_t)(M * n)), yb2(yb.size());
+    dget_into(d_q, q); dget_into(d_q2, q2);
+    dget_into(d_sc, sc); dget_into(d_sc2, sc2);
+    dget_into(d_yb, yb); dget_into(d_yb2, yb2);
+    const bool same_kw = (n <= 1024 && nkb >= 8 && (M <= 48 || N < 8192));
+    size_t dq = 0, ds = 0, dy = 0;
+    double num = 0.0, den = 0.0;
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t j = 0; j < n; ++j) {
+            const size_t idx = (size_t)(m * n + j);
+            const size_t gidx = (size_t)(m * (n / 128) + j / 128);
+            dq += q[idx] != q2[idx];
+            const double a1 = (double)q[idx] * (double)sc[gidx];
+            const double a2 = (double)q2[idx] * (double)sc2[gidx];
+            num += (a1 - a2) * (a1 - a2);
+            den += a2 * a2;
+            if (with_yb) dy += yb[idx] != yb2[idx];
+        }
+    }
+    for (size_t i = 0; i < sc.size(); ++i) ds += std::memcmp(&sc[i], &sc2[i], 4) != 0;
+    const double rel = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    if (same_kw)
+        ok(nm, dq == 0 && ds == 0 && dy == 0,
+           fmt("%zu codes, %zu scales, %zu products differ (rel %.3e)", dq, ds, dy, rel));
+    else
+        ok(nm, rel < 5e-3, fmt("rel_l2 %.3e (%zu codes, %zu scales differ)", rel, dq, ds));
+}
+
 /* --perfiqr: the IQR row at one shape over the V4 trunk's form (a 2^16-state computed trellis of
  * B-bit codes in 256-row runs, one f32 scale a row, fwht128) with random codes, the weight streamed
  * from DRAM (rotated copies), then the MXFP4 rows at the same shape (--perfmxd). Timing only. */
@@ -26998,6 +27098,120 @@ static void moe_w4_gemm(const Plugin& pl, int64_t Tr, const MoeW4Shape& sh, int 
     moe_aligned_down_tile(pl, r4, a4, d_y, d_map, map_bytes, (size_t)(Tr * N), two_cls[1],
                           dn_wide, ne, what4);
     moe_dec_variants(pl, r4, a4, d_y, (size_t)(Tr * N), fk2, what4);
+}
+
+/* moe_gemm_i8a8_gated against moe_gemm_i8a8 + gated_had_quant_i8g in both decode (sdot4) and
+ * prefill (WMMA) bands, including dropped tail rows (live < T) verified strictly zero. */
+static void moe_i8a8_gated_case(const Plugin& pl, int64_t Tr, int64_t N, int64_t K, int64_t ne,
+                                int64_t top_k) {
+    if (!sel("moe_gemm_i8a8_gated") && !sel("moe_gemm_i8a8")) return;
+    const int64_t ff = N / 2, kb = K / 128, M = Tr / top_k;
+    char nm[160];
+    std::snprintf(nm, sizeof nm, "moe_gemm_i8a8_gated T=%lld N=%lld K=%lld ne=%lld",
+                  (long long)Tr, (long long)N, (long long)K, (long long)ne);
+    const RadKernelInfo* rg = find(pl, "moe_gemm_i8a8_gated");
+    const RadKernelInfo* rm = find(pl, "moe_gemm_i8a8");
+    const RadKernelInfo* rq = find(pl, "gated_had_quant_i8g");
+    if (!rg || !rm || !rq) { ok(nm, false, "rows absent"); return; }
+    const int64_t nec[2] = { (ne + 1) / 2, ne / 2 };
+    std::vector<uint8_t> wq[2];
+    std::vector<uint16_t> ws[2];
+    std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("N_odd", N), PI("K_odd", K),
+                                 PI("group", 128), PS("dtype", "i8a8h") };
+    for (int c = 0; c < 2; ++c) {
+        wq[c].assign((size_t)(nec[c] * N * K), 0);
+        ws[c].assign((size_t)(nec[c] * N * kb), 0);
+        std::vector<float> wsrc((size_t)(N * K));
+        for (int64_t x = 0; x < nec[c]; ++x) {
+            const int64_t e = 2 * x + c;
+            for (int64_t n = 0; n < N; ++n)
+                for (int64_t k = 0; k < K; ++k)
+                    wsrc[(size_t)(n * K + k)] = (float)(((e * 7 + n * 31 + k * 17) % 61) - 30) / 37.0f;
+            Planes p = int8_planes(wsrc, N, K, RAD_BF16);
+            std::memcpy(wq[c].data() + (size_t)(x * N * K), p.data[0].data(), (size_t)(N * K));
+            std::memcpy(ws[c].data() + (size_t)(x * N * kb), p.data[1].data(), (size_t)(N * kb) * 2);
+        }
+    }
+    StXorShift64 rnd(0xC0DE6A7Eu + (uint64_t)(Tr * 97 + N + K));
+    std::vector<int8_t> ha((size_t)(M * K));
+    std::vector<float> has((size_t)(M * kb));
+    for (auto& v : ha) v = (int8_t)((int)(rnd() % 255) - 127);
+    for (auto& v : has) v = std::ldexp(1.0f + (float)(rnd() % 256) / 256.0f, -5);
+    /* Leave the last 3 rows dropped so both kernels' zero-tail path is exercised. */
+    const int64_t live = Tr > 8 ? Tr - 3 : Tr;
+    std::vector<int32_t> off((size_t)(ne + 1), 0), cnt((size_t)ne, 0), sorted((size_t)Tr, -1);
+    for (int64_t i = 0; i < live; ++i) cnt[(size_t)(rnd() % (uint64_t)ne)]++;
+    for (int64_t e = 0; e < ne; ++e) off[(size_t)(e + 1)] = off[(size_t)e] + cnt[(size_t)e];
+    std::vector<int32_t> cur = off;
+    for (int64_t i = 0; i < live; ++i) {
+        const int64_t e = (int64_t)(rnd() % (uint64_t)ne);
+        int64_t ee = e;
+        while (cur[(size_t)ee] >= off[(size_t)(ee + 1)]) ee = (ee + 1) % ne;
+        sorted[(size_t)cur[(size_t)ee]++] = (int32_t)i;
+    }
+    void* d_a = dput(ha), *d_as = dput(has);
+    void* d_w0 = dput(wq[0]), *d_s0 = dput(ws[0]);
+    void* d_w1 = dput(wq[1]), *d_s1 = dput(ws[1]);
+    void* d_s = dput(sorted), *d_o = dput(off);
+    void* d_q = dalloc((size_t)(Tr * ff)), *d_qs = dalloc((size_t)(Tr * (ff / 128)) * 4);
+    void* d_y = dalloc((size_t)(Tr * N) * 2);
+    void* d_q2 = dalloc((size_t)(Tr * ff)), *d_qs2 = dalloc((size_t)(Tr * (ff / 128)) * 4);
+    if (!d_a || !d_as || !d_w0 || !d_s0 || !d_w1 || !d_s1 || !d_s || !d_o ||
+        !d_q || !d_qs || !d_y || !d_q2 || !d_qs2) {
+        ok(nm, false, "hipMalloc failed");
+        return;
+    }
+    /* Poison outputs so dropped tail rows must be explicitly zeroed. */
+    {
+        std::vector<uint8_t> jq((size_t)(Tr * ff), 0x5Au);
+        std::vector<float> js((size_t)(Tr * (ff / 128)), 99.0f);
+        dput_into(d_q, jq); dput_into(d_qs, js);
+    }
+    std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K), PI("N_odd", N), PI("K_odd", K),
+        PI("parts", 2), PI("n_expert", ne), PI("top_k", top_k), PI("group", 128),
+        PS("a_order", "token"), PS("dtype", "i8a8h"), PI("a_group", 128) };
+    std::vector<RadTensor> tg = { T(d_a, RAD_I8, { M, K }), T(d_as, RAD_F32, { M, kb }),
+        T(d_w0, RAD_I8, { nec[0], N, K }), T(d_s0, RAD_BF16, { nec[0], N, kb }),
+        T(d_s, RAD_I32, { Tr }), T(d_o, RAD_I32, { ne + 1 }),
+        T(d_w1, RAD_I8, { nec[1], N, K }), T(d_s1, RAD_BF16, { nec[1], N, kb }),
+        T(d_q, RAD_I8, { Tr, ff }), T(d_qs, RAD_F32, { Tr, ff / 128 }) };
+    std::vector<RadTensor> tm = { tg[0], tg[1], tg[2], tg[3], tg[4], tg[5], tg[6], tg[7],
+        T(d_y, RAD_BF16, { Tr, N }) };
+    const int r1 = st_r4d_launch(rg, tg, ps);
+    const int r2 = st_r4d_launch(rm, tm, ps);
+    const int r3 = r2 == RAD_OK
+        ? st_r4d_launch(rq, { T(d_y, RAD_BF16, { Tr, N }), T(d_q2, RAD_I8, { Tr, ff }),
+                              T(d_qs2, RAD_F32, { Tr, ff / 128 }) },
+                        { PI("M", Tr), PI("n", ff), PI("group", 128), PS("dtype", "bf16"), PS("act", "silu") })
+        : r2;
+    if (r1 != RAD_OK || r3 != RAD_OK) {
+        ok(nm, false, "rc " + std::to_string(r1) + " (chain " + std::to_string(r3) + ")");
+        return;
+    }
+    std::vector<int8_t> q((size_t)(Tr * ff)), q2(q.size());
+    std::vector<float> qs((size_t)(Tr * (ff / 128))), qs2(qs.size());
+    dget_into(d_q, q); dget_into(d_q2, q2);
+    dget_into(d_qs, qs); dget_into(d_qs2, qs2);
+    size_t tail_nz = 0;
+    for (int64_t t = live; t < Tr; ++t) {
+        for (int64_t j = 0; j < ff; ++j) tail_nz += q[(size_t)(t * ff + j)] != 0;
+        for (int64_t g = 0; g < ff / 128; ++g)
+            tail_nz += qs[(size_t)(t * (ff / 128) + g)] != qs2[(size_t)(t * (ff / 128) + g)];
+    }
+    double num = 0.0, den = 0.0;
+    for (int64_t t = 0; t < live; ++t) {
+        for (int64_t j = 0; j < ff; ++j) {
+            const size_t idx = (size_t)(t * ff + j);
+            const size_t gidx = (size_t)(t * (ff / 128) + j / 128);
+            const double a1 = (double)q[idx] * (double)qs[gidx];
+            const double a2 = (double)q2[idx] * (double)qs2[gidx];
+            num += (a1 - a2) * (a1 - a2);
+            den += a2 * a2;
+        }
+    }
+    const double rel = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    ok(nm, tail_nz == 0 && rel < 5e-3,
+       fmt("tail_nz=%zu rel_l2=%.3e", tail_nz, rel));
 }
 
 static void moe_w6_cases(const Plugin& pl) {
@@ -38898,6 +39112,12 @@ static void device_phase(const Plugin& pl) {
         i8a8h_rot(pl, "gemm_i8a8_nt_m16", 1, 256, 1024);
         i8a8h_rot(pl, "gemm_i8a8_nt_m16", 16, 256, 1024);
         i8a8h_rot(pl, "gemm_i8a8_tiled", 200, 256, 1024);
+        i8a8_gated_case(pl, 1, 256, 2048, false);
+        i8a8_gated_case(pl, 5, 256, 2048, true);
+        i8a8_gated_case(pl, 37, 256, 2048, false);
+        i8a8_gated_case(pl, 64, 256, 256, true);
+        i8a8_gated_case(pl, 12, 1024, 512, false);
+        i8a8_gated_case(pl, 5, 2048, 2048, false);
         iq8r_numeric(pl);
         w8a16_numeric(pl, "gemm_w8a16_nt_m64", 5, 272, 384, RAD_F16);
         w8a16_numeric(pl, "gemm_w8a16_nt_m64", 64, 2560, 6144, RAD_F16);
@@ -39744,6 +39964,10 @@ static void device_phase(const Plugin& pl) {
                     if (w8 || w8m) moe_w4_gemm(pl, t, sh, 0, false, w8m, 2, 2, ag);
                 }
             }
+        moe_i8a8_gated_case(pl, 40, 512, 512, 16, 8);
+        moe_i8a8_gated_case(pl, 160, 512, 256, 16, 8);
+        moe_i8a8_gated_case(pl, 640, 512, 512, 8, 8);
+        moe_i8a8_gated_case(pl, 640, 512, 256, 8, 8);
     }
 
     if (sel("glm_index_layout")) glm_index_layout_check(pl);

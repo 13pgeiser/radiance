@@ -632,7 +632,15 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_gq_h256_gqa, _bf16)(const RadArgs* a, 
     if (gc != RAD_OK) return gc;
     return g8_decode_launch<256, 1>(&r, stream, &gq);
 }
+extern "C" int r4d_try_attn_qsa_pair_ghq_bf16(const RadArgs*, RadStream);
+
 extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h256_gqa, _bf16)(const RadArgs* a, RadStream stream) {
+    if constexpr (G8_BLOCK_SIZE == 4 && (G8_GQA == 4 || G8_GQA == 8)) {
+        if (!r4d_geti_or(a, "chain", 0)) {
+            const int qrc = r4d_try_attn_qsa_pair_ghq_bf16(a, stream);
+            if (qrc != RAD_E_UNSUPPORTED) return qrc;
+        }
+    }
     R4DArgs r;
     const int rc = g8_decode_common(a, &r, 256);
     if (rc != RAD_OK) return rc;

@@ -476,4 +476,18 @@ inline int gen_emit(RadStream stream, void (*kernel)(P...), dim3 grid, dim3 bloc
     gen_emit((stream), (kernel), (grid), (block), (uint32_t)(lds), __VA_ARGS__)
 #endif
 
+/* LDS-only workgroup barrier: avoids gfx12 global L0/L1 invalidation on __syncthreads(). */
+__device__ __forceinline__ void gen_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+#if defined(__GFX12__)
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+#endif
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
 #endif  /* GEN_COMMON_H */

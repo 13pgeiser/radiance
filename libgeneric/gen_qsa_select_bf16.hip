@@ -99,13 +99,13 @@ __device__ __forceinline__ void bin_suffix(const uint32_t* hist, uint32_t* suf, 
         x = gen_wave_suffix_u32(hist[t], lane);
         if (lane == 0) wt[wave] = x;
     }
-    __syncthreads();
+    gen_lds_barrier();
     if (t < kBins) {
         uint32_t above = 0;
         for (int w = wave + 1; w < kBins / kWave; ++w) above += wt[w];
         suf[t] = x + above;
     }
-    __syncthreads();
+    gen_lds_barrier();
 }
 
 /* 32-lane subwarp ballot mask: on wave32 this is the raw ballot; on wave64 each hardware
@@ -154,10 +154,10 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
     const int lane = t & (kWave - 1), wave = t >> 5;
 
     if (t == 0) sh_seq = 0;
-    __syncthreads();
+    gen_lds_barrier();
     for (int i = t; i < nseq; i += kThreads)
         if (m >= cu[i] && m < cu[i + 1]) sh_seq = i;
-    __syncthreads();
+    gen_lds_barrier();
     const int seq = sh_seq;
     const int p   = pos ? pos[m] : 0;
     const int own = (p + 1) / ratio;            /* blocks entirely in THIS query's past */
@@ -175,7 +175,7 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
             const int b = b0 + t;
             if (b < n) sh_key[b] = keyof<Signed>(sc[b], tb[b]);
         }
-        __syncthreads();
+        gen_lds_barrier();
     }
 
     /* ---- the threshold: T is the exact key of the topk-th largest and `need` how many entries
@@ -185,14 +185,14 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
         uint32_t fixed = 0, want = (uint32_t)topk;
         for (int shift = 24; shift >= 0; shift -= 8) {
             for (int i = t; i < kBins; i += kThreads) hist[i] = 0;
-            __syncthreads();
+            gen_lds_barrier();
             const uint32_t mask = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
             for (int b = t; b < n; b += kThreads) {
                 const uint32_t k = cached ? sh_key[b] : keyof<Signed>(sc[b], tb[b]);
                 if (k != 0u && (k & mask) == (fixed & mask))
                     atomicAdd(&hist[(k >> shift) & 255u], 1u);
             }
-            __syncthreads();
+            gen_lds_barrier();
             /* ---- the digit: the largest bin whose suffix sum reaches `want`, found by a parallel
              * suffix scan instead of a serial walk from bin 255 (real scores occupy a few adjacent
              * exponents, so the walk mostly crosses empty bins). About a third faster at decode,
@@ -202,7 +202,7 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
              * bin. The t == 0 preset covers fewer live keys than `want` (enough padding). */
             bin_suffix<kThreads>(hist, suf, wsum);
             if (t == 0) { sh_T = fixed; sh_need = want - suf[0]; }
-            __syncthreads();
+            gen_lds_barrier();
             {
                 const uint32_t after = (t + 1 < kBins) ? suf[t + 1] : 0u;
                 if (suf[t] >= want && after < want) {
@@ -210,7 +210,7 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
                     sh_need = want - after;
                 }
             }
-            __syncthreads();
+            gen_lds_barrier();
             /* topk or fewer live keys: every one is taken, in block order, as libref takes them,
              * and T = 0 says so. Only the first digit counts every live key (a later one counts
              * one bin, which holds at least `want`, often exactly), and no later digit may run:
@@ -223,9 +223,9 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
         }
         T = fixed; need = want;
     }
-    __syncthreads();
+    gen_lds_barrier();
     if (t == 0) sh_out = 0;
-    __syncthreads();
+    gen_lds_barrier();
 
     /* ---- the emit. Entries strictly above the threshold are always in; entries equal to it are
      * in while slots remain, lowest block index first. Slots come from a workgroup prefix count,
@@ -244,13 +244,13 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
         const uint32_t rh = (uint32_t)__popc(mh & ((1u << lane) - 1u));
         const uint32_t re = (uint32_t)__popc(me & ((1u << lane) - 1u));
         if (lane == 0) wsum[wave] = (uint32_t)__popc(mh);
-        __syncthreads();
+        gen_lds_barrier();
         uint32_t before_h, tot_h;
         counts_before<kWaves>(wsum, lane, wave, &before_h, &tot_h);
         const uint32_t base_h = sh_out + before_h;
-        __syncthreads();
+        gen_lds_barrier();
         if (lane == 0) wsum[wave] = (uint32_t)__popc(me);
-        __syncthreads();
+        gen_lds_barrier();
         uint32_t before_e, tot_e;
         counts_before<kWaves>(wsum, lane, wave, &before_e, &tot_e);
         const uint32_t base_e = taken_eq + before_e;
@@ -266,10 +266,10 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
                 ou[slot] = tb[b];
             }
         }
-        __syncthreads();
+        gen_lds_barrier();
         if (t == 0) sh_out += tot_h;
         taken_eq += tot_e;
-        __syncthreads();
+        gen_lds_barrier();
     }
 
     /* ---- the partial page, appended last. bt[n] is the page the query lives in, present exactly
@@ -388,16 +388,16 @@ __device__ __forceinline__ void lds_kth(const uint32_t* keys, int cnt, uint32_t 
     uint32_t fixed = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (int i = t; i < kBins; i += kThreads) hist[i] = 0;
-        __syncthreads();
+        gen_lds_barrier();
         const uint32_t mask = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
         for (int i = t; i < cnt; i += kThreads) {
             const uint32_t k = keys[i];
             if (k != 0u && (k & mask) == (fixed & mask)) atomicAdd(&hist[(k >> shift) & 255u], 1u);
         }
-        __syncthreads();
+        gen_lds_barrier();
         bin_suffix<kThreads>(hist, suf, wsum);
         if (t == 0) { *sh_T = fixed; *sh_need = want - suf[0]; }
-        __syncthreads();
+        gen_lds_barrier();
         {
             const uint32_t after = (t + 1 < kBins) ? suf[t + 1] : 0u;
             if (suf[t] >= want && after < want) {
@@ -405,7 +405,7 @@ __device__ __forceinline__ void lds_kth(const uint32_t* keys, int cnt, uint32_t 
                 *sh_need = want - after;
             }
         }
-        __syncthreads();
+        gen_lds_barrier();
         /* `want` or fewer live keys stop at T = 0, as in the single-workgroup kernel. */
         const bool every = shift == 24 && suf[0] <= want;
         fixed = every ? 0u : *sh_T;
@@ -445,10 +445,10 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
     constexpr int kWideShift = WideKey<Signed>::kWideShift;
 
     if (t == 0) sh_seq = 0;
-    __syncthreads();
+    gen_lds_barrier();
     for (int i = t; i < nseq; i += kThreads)
         if (m >= cu[i] && m < cu[i + 1]) sh_seq = i;
-    __syncthreads();
+    gen_lds_barrier();
     const int seq = sh_seq;
     const int p   = pos ? pos[m] : 0;
     const int own = (p + 1) / ratio;
@@ -469,7 +469,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
             const long b = (long)r * (n - kSampRun) / (kSampRuns - 1) + j;
             samp[i] = keyof<Signed>(sc[b], tb[b]);
         }
-        __syncthreads();
+        gen_lds_barrier();
         uint32_t ms = (uint32_t)(((uint64_t)topk * 2u * kSamp + (uint64_t)n - 1u) / (uint64_t)n) + 8u;
         if (ms > (uint32_t)kSamp) ms = (uint32_t)kSamp;
         uint32_t lo, lo_need;
@@ -503,7 +503,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
             for (int e = 0; e < kPer; ++e) mine += (kk[e] != 0u && kk[e] >= lo) ? 1u : 0u;
             const uint32_t inc = gen_wave_prefix_u32(mine, lane);
             if (lane == kWave - 1) wsum[wave] = inc;
-            __syncthreads();
+            gen_lds_barrier();
             uint32_t before, tot;
             counts_before<kWaves>(wsum, lane, wave, &before, &tot);
             uint32_t j = cnt + before + inc - mine;
@@ -514,7 +514,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                 ++j;
             }
             cnt += tot;
-            __syncthreads();
+            gen_lds_barrier();
         }
 
         /* ---- the table from the list, when the list holds the answer. */
@@ -532,7 +532,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                     wsum[wave]  = (uint32_t)__popc(mh);
                     wsum2[wave] = (uint32_t)__popc(me);
                 }
-                __syncthreads();
+                gen_lds_barrier();
                 uint32_t before_h, tot_h, before_e, tot_e;
                 counts_before<kWaves>(wsum,  lane, wave, &before_h, &tot_h);
                 counts_before<kWaves>(wsum2, lane, wave, &before_e, &tot_e);
@@ -544,21 +544,21 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                 if (eq && ep < need) ou[(uint32_t)topk - need + ep] = tb[lblk[i]];
                 hbase += tot_h;
                 ebase += tot_e;
-                __syncthreads();
+                gen_lds_barrier();
             }
             sampled = true;
         }
-        __syncthreads();
+        gen_lds_barrier();
     }
     if (n > topk && !sampled) {
         /* ---- the first digit, over global memory. */
         for (int i = t; i < kWideBins; i += kThreads) wide[i] = 0;
-        __syncthreads();
+        gen_lds_barrier();
         for (int b = t; b < n; b += kThreads) {
             const uint32_t k = keyof<Signed>(sc[b], tb[b]);
             if (k != 0u) atomicAdd(&wide[k >> kWideShift], 1u);
         }
-        __syncthreads();
+        gen_lds_barrier();
 
         /* The bin holding the topk-th largest key: the largest bin whose suffix count reaches
          * topk. A thread owns kWidePer consecutive bins, gets the count above them by a suffix
@@ -569,7 +569,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
         for (int j = 0; j < kWidePer; ++j) { loc[j] = wide[t * kWidePer + j]; mine += loc[j]; }
         const uint32_t x = gen_wave_suffix_u32(mine, lane);
         if (lane == 0) wsum[wave] = x;
-        __syncthreads();
+        gen_lds_barrier();
         uint32_t above = 0, live = 0;
         for (int w = 0; w < kWaves; ++w) {
             live += wsum[w];
@@ -577,7 +577,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
         }
         uint32_t run = x - mine + above;
         if (t == 0) { sh_bin = 0xFFFFFFFFu; sh_T = 0; sh_need = 0; }
-        __syncthreads();
+        gen_lds_barrier();
         if (live > (uint32_t)topk) {
 #pragma unroll
             for (int j = kWidePer - 1; j >= 0; --j) {
@@ -589,7 +589,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                 run += loc[j];
             }
         }
-        __syncthreads();
+        gen_lds_barrier();
         const uint32_t B = sh_bin;
 
         if (B != 0xFFFFFFFFu) {
@@ -598,9 +598,9 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
              * in block order, when those fit too (merged form); else its keys alone. */
             merged = sh_cnt <= (uint32_t)kMergeCand && topk <= kMergeAbove;
             const bool inlds = sh_cnt <= (uint32_t)kWideCand;
-            __syncthreads();
+            gen_lds_barrier();
             if (t == 0) sh_cnt = 0;
-            __syncthreads();
+            gen_lds_barrier();
             uint32_t n_abv = 0;
             if (merged) {
                 uint32_t n_in = 0;
@@ -614,7 +614,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                         wsum[wave]  = (uint32_t)__popc(ma);
                         wsum2[wave] = (uint32_t)__popc(mi);
                     }
-                    __syncthreads();
+                    gen_lds_barrier();
                     uint32_t before_a, tot_a, before_i, tot_i;
                     counts_before<kWaves>(wsum,  lane, wave, &before_a, &tot_a);
                     counts_before<kWaves>(wsum2, lane, wave, &before_i, &tot_i);
@@ -629,16 +629,16 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                     }
                     n_abv += tot_a;
                     n_in  += tot_i;
-                    __syncthreads();
+                    gen_lds_barrier();
                 }
                 if (t == 0) sh_cnt = n_in;
-                __syncthreads();
+                gen_lds_barrier();
             } else if (inlds) {
                 for (int b = t; b < n; b += kThreads) {
                     const uint32_t k = keyof<Signed>(sc[b], tb[b]);
                     if (k != 0u && (k >> kWideShift) == B) cand[atomicAdd(&sh_cnt, 1u)] = k;
                 }
-                __syncthreads();
+                gen_lds_barrier();
             }
             const int ncand = (merged || inlds) ? (int)sh_cnt : n;
             const uint32_t* const keys = merged ? mkey : cand;
@@ -652,15 +652,15 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                 const uint32_t dm    = (1u << widths[d]) - 1u;
                 const uint32_t hm    = 0xFFFFFFFFu << (shift + widths[d]);
                 for (int i = t; i < kBins; i += kThreads) hist[i] = 0;
-                __syncthreads();
+                gen_lds_barrier();
                 for (int i = t; i < ncand; i += kThreads) {
                     const uint32_t k = (merged || inlds) ? keys[i] : keyof<Signed>(sc[i], tb[i]);
                     if (k != 0u && (k & hm) == (fixed & hm)) atomicAdd(&hist[(k >> shift) & dm], 1u);
                 }
-                __syncthreads();
+                gen_lds_barrier();
                 bin_suffix<kThreads>(hist, suf, wsum);
                 if (t == 0) { sh_T = fixed; sh_need = want - suf[0]; }
-                __syncthreads();
+                gen_lds_barrier();
                 {
                     const uint32_t after = (t + 1 < kBins) ? suf[t + 1] : 0u;
                     if (suf[t] >= want && after < want) {
@@ -668,7 +668,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                         sh_need = want - after;
                     }
                 }
-                __syncthreads();
+                gen_lds_barrier();
                 fixed = sh_T;
                 want  = sh_need;
             }
@@ -691,7 +691,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                         wsum[wave]  = (uint32_t)__popc(mh);
                         wsum2[wave] = (uint32_t)__popc(me);
                     }
-                    __syncthreads();
+                    gen_lds_barrier();
                     uint32_t before_h, tot_h, before_e, tot_e;
                     counts_before<kWaves>(wsum,  lane, wave, &before_h, &tot_h);
                     counts_before<kWaves>(wsum2, lane, wave, &before_e, &tot_e);
@@ -707,7 +707,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                     }
                     hbase += tot_h;
                     ebase += tot_e;
-                    __syncthreads();
+                    gen_lds_barrier();
                 }
                 for (uint32_t j = (uint32_t)t; j < n_abv; j += kThreads) {
                     const uint32_t b = mabv[j];
@@ -719,9 +719,9 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
             T = sh_T; need = sh_need;
         }
     }
-    __syncthreads();
+    gen_lds_barrier();
     if (t == 0) sh_out = 0;
-    __syncthreads();
+    gen_lds_barrier();
 
     /* ---- the emit, identical to the kernel above. */
     uint32_t taken_eq = 0;
@@ -736,13 +736,13 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
         const uint32_t rh = (uint32_t)__popc(mh & ((1u << lane) - 1u));
         const uint32_t re = (uint32_t)__popc(me & ((1u << lane) - 1u));
         if (lane == 0) wsum[wave] = (uint32_t)__popc(mh);
-        __syncthreads();
+        gen_lds_barrier();
         uint32_t before_h, tot_h;
         counts_before<kWaves>(wsum, lane, wave, &before_h, &tot_h);
         const uint32_t base_h = sh_out + before_h;
-        __syncthreads();
+        gen_lds_barrier();
         if (lane == 0) wsum[wave] = (uint32_t)__popc(me);
-        __syncthreads();
+        gen_lds_barrier();
         uint32_t before_e, tot_e;
         counts_before<kWaves>(wsum, lane, wave, &before_e, &tot_e);
         const uint32_t base_e = taken_eq + before_e;
@@ -758,10 +758,10 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
                 ou[slot] = tb[b];
             }
         }
-        __syncthreads();
+        gen_lds_barrier();
         if (t == 0) sh_out += tot_h;
         taken_eq += tot_e;
-        __syncthreads();
+        gen_lds_barrier();
     }
 
     /* ---- the partial page, appended last, as above. */
@@ -847,17 +847,17 @@ __device__ __forceinline__ void radix_thresh(const uint32_t* __restrict__ key, i
     uint32_t fixed = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (int i = t; i < kBins; i += NT) hist[i] = 0;
-        __syncthreads();
+        gen_lds_barrier();
         const uint32_t mask = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
         for (int b = t; b < n; b += NT) {
             const uint32_t k = key[b];
             if (k != 0u && (k & mask) == (fixed & mask))
                 atomicAdd(&hist[(k >> shift) & 255u], 1u);
         }
-        __syncthreads();
+        gen_lds_barrier();
         bin_suffix<NT>(hist, suf, wt);
         if (t == 0) { *sh_T = fixed; *sh_need = want - suf[0]; }
-        __syncthreads();
+        gen_lds_barrier();
         if (t < kBins) {
             const uint32_t after = (t + 1 < kBins) ? suf[t + 1] : 0u;
             if (suf[t] >= want && after < want) {
@@ -865,11 +865,11 @@ __device__ __forceinline__ void radix_thresh(const uint32_t* __restrict__ key, i
                 *sh_need = want - after;
             }
         }
-        __syncthreads();
+        gen_lds_barrier();
         /* Only the first digit counts every live key (see the single-workgroup kernel). */
         if (every_at_want && shift == 24 && suf[0] <= want) {
             if (t == 0) { *sh_T = 0u; *sh_need = 0u; }
-            __syncthreads();
+            gen_lds_barrier();
             break;
         }
         fixed = *sh_T;
@@ -903,10 +903,10 @@ __device__ __forceinline__ uint32_t run_prefix(uint32_t mine, uint32_t* wsum, in
     constexpr int NW = NT / kWave;
     const uint32_t inc = gen_wave_prefix_u32(mine, lane);
     if (lane == kWave - 1) wsum[wave] = inc;
-    __syncthreads();
+    gen_lds_barrier();
     uint32_t before, tot;
     counts_before<NW>(wsum, lane, wave, &before, &tot);
-    __syncthreads();
+    gen_lds_barrier();
     *total = tot;
     return before + inc - mine;
 }
@@ -959,10 +959,10 @@ __device__ __forceinline__ void qsa_local_body(QSA_LOCAL_PARAMS) {
     const int t = (int)threadIdx.x, lane = t & (kWave - 1), wave = t >> 5;
 
     if (t == 0) { sh_seq = 0; cc[(size_t)m * kParWMax + c] = 0; }
-    __syncthreads();
+    gen_lds_barrier();
     for (int i = t; i < nseq; i += LT)
         if (m >= cu[i] && m < cu[i + 1]) sh_seq = i;
-    __syncthreads();
+    gen_lds_barrier();
     const int seq = sh_seq;
     const int p   = pos ? pos[m] : 0;
     const int own = (p + 1) / ratio;
@@ -994,7 +994,7 @@ __device__ __forceinline__ void qsa_local_body(QSA_LOCAL_PARAMS) {
             if (i < cn) sh_key[i] = keyof<Signed>(sv[u], pv[u]);
         }
     }
-    __syncthreads();
+    gen_lds_barrier();
 
     const bool all = cn <= topk;
     uint32_t T = 0u, need = 0u;
@@ -1058,10 +1058,10 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_merge_kernel(
     const int t = (int)threadIdx.x, lane = t & (kWave - 1), wave = t >> 5;
 
     if (t == 0) sh_seq = 0;
-    __syncthreads();
+    gen_lds_barrier();
     for (int i = t; i < nseq; i += NT)
         if (m >= cu[i] && m < cu[i + 1]) sh_seq = i;
-    __syncthreads();
+    gen_lds_barrier();
     const int seq = sh_seq;
     const int p   = pos ? pos[m] : 0;
     const int own = (p + 1) / ratio;
@@ -1079,7 +1079,7 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_merge_kernel(
         if (t == nchunk - 1) { sh_off[nchunk] = (int)inc; sh_tot = inc; }
         if (t == 0) sh_over = ov != 0u ? 1u : 0u;
     }
-    __syncthreads();
+    gen_lds_barrier();
     const int tot = (int)sh_tot;
 
     /* The candidates into LDS in list order. A thread's keys (every NT-th of the list) are all
@@ -1104,7 +1104,7 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_merge_kernel(
             if (i < tot) sh_key[i] = kv[u];
         }
     }
-    __syncthreads();
+    gen_lds_barrier();
 
     /* Everything, in block order, exactly when the single-workgroup kernel takes everything: at
      * most topk blocks, or topk or fewer live. With no chunk over topk the candidates are every

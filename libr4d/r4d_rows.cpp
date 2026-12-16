@@ -35,6 +35,10 @@
 extern "C" {
 int r4d_rad_ar_mhc_wide_init(const RadParam*, int, int rank, int world, void** out);
 int r4d_rad_ar_mhc_wide_host_init(const RadParam*, int, int rank, int world, void** out);
+int r4d_rad_moe_gemm_i8a8_gated(const RadArgs*, RadStream);
+int r4d_shape_moe_gemm_i8_gated(const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_rad_gemm_i8a8_gated(const RadArgs*, RadStream);
+int64_t r4d_rad_gemm_i8a8_gated_scratch(const RadArgs*);
 }
 
 #include <cstdlib>
@@ -1780,6 +1784,11 @@ static const RadConstraint cMoeGemmI8[] = {
     C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8 i8a8h"),
     C_IN("a_group", "128 256"),
 };
+static const RadConstraint cMoeGemmI8Gated[] = {
+    C_GE("M", 1), C_DIV("N", 256), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_EQ("group", 128), C_EQ("parts", 2),
+    C_IN("a_order", "token"), C_IN("dtype", "i8a8h"), C_IN("a_group", "128 256"),
+};
 /* The op over experts stored as IQR weights (r4d_iqr.h's computed trellis under one f32 scale a
  * row), against the rotated int8 activation: `i8a8h` as the int8 experts', the layout hook
  * telling the two encodings apart. A class's rows are whole 16-row tiles a part. */
@@ -1947,6 +1956,10 @@ static const RadConstraint cGemmNtIqrM64[] = {
  * number of 128-column groups, silu only (gated_had_quant_i8g's mode the fold compiles). */
 static const RadConstraint cGemmNtQGatedIqr[] = {
     C_LE("M", 16), C_DIV("K", 256), C_DIV("N", 256), C_EQ("group", R4D_I8_GROUP),
+    C_IN("dtype", "i8a8h"), C_IN("act", "silu"),
+};
+static const RadConstraint cGemmNtQGatedI8[] = {
+    C_LE("M", 64), C_DIV("K", R4D_I8_GROUP), C_DIV("N", 256), C_EQ("group", R4D_I8_GROUP),
     C_IN("dtype", "i8a8h"), C_IN("act", "silu"),
 };
 static const RadConstraint cGemmNtIqrTiled[] = {
@@ -4942,6 +4955,12 @@ ROW_DEV_NOTUNE("gemm_i8a8_multi_m16", "gemm_nt_q_multi", "gemm",
     "gemm_i8a8_nt_m16's: i8 A with an f32 scale per (row, 128 K), i8 W with a bf16 scale per ROW per 128 K, bf16 C",
     R4D_PRIO_ONLY, cGemmNtQMultiI8, r4d_rad_gemm_i8a8_multi, nullptr, r4d_rad_layout_i8_multi, r4d_rad_relayout_i8_multi, nullptr, r4d_rad_unrelayout_i8_multi),
 
+ROW_DEV_NOTUNE("gemm_i8a8_gated", "gemm_nt_q_gated", "gemm",
+    "K-parallel int8 gate_up GEMM with fused SiLU + FWHT-128 + int8 group-128 quantisation: a block per 16-column tile runs KW waves on gate and KW on up, stages bf16(silu(g)*u) to scratch, and the 8th block of each 128-column group rotates and quantises into (q, q_scale)",
+    "M <= 64; K a multiple of 128; N a multiple of 256; group 128; dtype i8a8h; act silu",
+    "i8 A with f32 scale per (row, 128 K), fragment-order i8 W with bf16 scale per (row, 128 K), rotated int8 codes and f32 scales out; byte-identical to K-parallel gemm_i8a8 + gated_had_quant_i8g",
+    R4D_PRIO_ONLY, cGemmNtQGatedI8, r4d_rad_gemm_i8a8_gated, r4d_rad_gemm_i8a8_gated_scratch, r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block, nullptr, r4d_rad_unrelayout_i8_block),
+
 ROW_DEV_NOTUNE("gemm_i8a8_tiled", "gemm_nt_q", "gemm",
     "the int8 prefill GEMM: a 128x128 tile with the iu8 WMMA and the weight's scale per row, eight a lane a tile in the fold",
     "any M; K and N multiples of 128",
@@ -5114,6 +5133,12 @@ ROW_DEV_NOTUNE("moe_gemm_i8a8", "moe_gemm_q", "moe",
     "N a multiple of 64, K a multiple of 128, group 128; the down projection's 256-column tile where every class is whole ones",
     "i8 activation with an f32 scale per (row, 128 of K), i8 weight row-major with a bf16 scale per (row, 128 of K), bf16 out. dtype i8a8h: the weight rotated by a 128-wide Hadamard along K, the 1/128 in its scale, against had_quant_act_i8g's activation",
     R4D_PRIO_ONLY, cMoeGemmI8, r4d_rad_moe_gemm_i8a8, r4d_rad_moe_gemm_q_scratch, r4d_rad_layout_moe_i8, nullptr, r4d_shape_moe_gemm_i8),
+
+ROW_DEV_NOTUNE("moe_gemm_i8a8_gated", "moe_gemm_q_gated", "moe",
+    "fused moe_gemm_i8a8 gate_up + SiLU + FWHT-128 + int8 group-128 quantisation: sdot4 gate+up paired in decode and 8-wave 64x(128+128) WMMA in prefill, eliminating the intermediate bf16 plane and gated_had_quant_i8g launch",
+    "N a multiple of 256 (parts 2), K a multiple of 128, group 128, n_expert <= 512, a_order token, dtype i8a8h",
+    "byte-identical to moe_gemm_i8a8 followed by gated_had_quant_i8g: int8 rotated codes [T, N/2] and f32 scales [T, N/256]",
+    R4D_PRIO_ONLY, cMoeGemmI8Gated, r4d_rad_moe_gemm_i8a8_gated, r4d_rad_moe_gemm_q_scratch, r4d_rad_layout_moe_i8, nullptr, r4d_shape_moe_gemm_i8_gated),
 
 ROW_DEV_NOTUNE("moe_gemm_i8a8_mod4", "moe_gemm_q_mod4", "moe",
     "moe_gemm_i8a8 over four classes of experts by number mod 4: the same kernel, each run reading its class's table",
@@ -6259,7 +6284,7 @@ extern "C" int rad_kernel_chain(int i) {
                 "add_rmsnorm_bf16",
                 "dflash_conv_had_quant_i8g_bf16", "dflash_conv_add_rmsnorm_bf16",
         /* several int8 linears in one K-parallel launch (gemm_nt_q_multi) */
-        "gemm_i8a8_multi_m16",
+        "gemm_i8a8_multi_m16", "gemm_i8a8_gated",
         /* IQ8R's decode chain: the narrow GEMM, the activation quantiser and the fused norm,
          * gated and gate producers. Of their 128-group twins the gated and gate producers are
          * in (below, beside the trellis GEMMs they feed); the other two stay out: a quantiser
@@ -6315,7 +6340,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* the routed GEMM's other formats at decode heights (r4d_moe.hip's decode band, the
          * sorted operand's down kernel among them) */
         "moe_gemm_w4a8", "moe_gemm_w4a8_mod4",
-        "moe_gemm_i8a8", "moe_gemm_i8a8_mod4", "moe_gemm_w4a8i8", "moe_gemm_w4a8i8_mod4",
+        "moe_gemm_i8a8", "moe_gemm_i8a8_gated", "moe_gemm_i8a8_mod4", "moe_gemm_w4a8i8", "moe_gemm_w4a8i8_mod4",
         /* the sparse-attention layers' selection: the pages' work list and tail store, the block
          * keys, the WMMA score, the per-query select (its split forms stay plain), and the
          * norm-rope-gate producers in front of the selection and of the attention */

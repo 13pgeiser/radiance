@@ -653,4 +653,35 @@ extern "C" int r4d_shape_hc_cast_tgate_add(const RadParam* p, int n_p, int opera
     };
     R4D_PICK(l);
 }
+extern "C" int r4d_shape_moe_gemm_i8_gated(const RadParam* p, int n_p, int operand,
+                                           RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t N0 = pi(p, n_p, "N"), K0 = pi(p, n_p, "K");
+    const int64_t N1 = pi(p, n_p, "N_odd", N0), K1 = pi(p, n_p, "K_odd", K0);
+    const int64_t ne = pi(p, n_p, "n_expert");
+    const int64_t k  = pi(p, n_p, "top_k");
+    int64_t g = pi(p, n_p, "group", 128);
+    if (M <= 0 || ne <= 0 || k <= 0 || N0 <= 0 || K0 <= 0 || N1 <= 0 || K1 <= 0)
+        return RAD_E_UNSUPPORTED;
+    if (g <= 0) g = 128;
+    const int64_t N = N0 > N1 ? N0 : N1, K = K0 > K1 ? K0 : K1;
+    if (N % 256 || K % g) return RAD_E_UNSUPPORTED;
+    const int64_t ne0 = (ne + 1) / 2, ne1 = ne / 2;
+    const int64_t ag = pi(p, n_p, "a_group", g) > 0 ? pi(p, n_p, "a_group", g) : g;
+    const int64_t ff = N / 2;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_I8, M, K),
+        opd((uint32_t)RAD_F32, M, (K + ag - 1) / ag),
+        opd((uint32_t)RAD_I8, ne0, N0, K0),
+        opd((uint32_t)RAD_BF16, ne0, N0, (K0 + g - 1) / g),
+        opd_idx(M * k, 0, M * k, -1),
+        opd_idx(ne + 1, 0, M * k + 1, -1),
+        opd((uint32_t)RAD_I8, ne1, N1, K1),
+        opd((uint32_t)RAD_BF16, ne1, N1, (K1 + g - 1) / g),
+        opd((uint32_t)RAD_I8, M * k, ff),
+        opd((uint32_t)RAD_F32, M * k, ff / 128),
+        opd_none(),
+    };
+    R4D_PICK(l);
+}
 #undef R4D_PICK

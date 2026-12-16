@@ -237,8 +237,7 @@ __global__ void r4d_ar_hc_write_kernel(
 // beforehand, and the block count stays the all-reduce's. The gather's reads then overlap the push
 // of words already summed. The arithmetic is identical to the table form.
 
-/* inv[f] = i for every sorted row i holding slot f, -1 for a slot no row holds. One block, so the
- * clear and the scatter are separated by a barrier. */
+/* inv[f] = i for every sorted row i holding slot f, -1 for a slot no row holds. */
 __global__ void r4d_ar_gather_inv_kernel(int* __restrict__ inv, const int* __restrict__ sorted,
                                          int T) {
   for (int x = threadIdx.x; x < T; x += blockDim.x) inv[x] = -1;
@@ -246,6 +245,30 @@ __global__ void r4d_ar_gather_inv_kernel(int* __restrict__ inv, const int* __res
   for (int i = threadIdx.x; i < T; i += blockDim.x) {
     const int f = sorted[i];
     if (f >= 0 && f < T) inv[f] = i;
+  }
+}
+
+__global__ void r4d_ar_gather_inv_clear_kernel(int* __restrict__ inv, int T) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < T) inv[i] = -1;
+}
+
+__global__ void r4d_ar_gather_inv_scatter_kernel(int* __restrict__ inv,
+                                                 const int* __restrict__ sorted, int T) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < T) {
+    const int f = sorted[i];
+    if (f >= 0 && f < T) inv[f] = i;
+  }
+}
+
+static inline void r4d_launch_gather_inv(int* inv, const int* sorted, int T, hipStream_t st) {
+  if (T > 4096) {
+    const int nb = (T + 255) / 256;
+    r4d_ar_gather_inv_clear_kernel<<<nb, 256, 0, st>>>(inv, T);
+    r4d_ar_gather_inv_scatter_kernel<<<nb, 256, 0, st>>>(inv, sorted, T);
+  } else {
+    r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>(inv, sorted, T);
   }
 }
 
@@ -1132,7 +1155,7 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
         n16, (int)n, (int)hc, irow, hrow, (int)slot_stride16, (int)drain, (int)acq, nbw, G,    \
         inv_, (long long*)gate, (unsigned int*)gate_ctr, stg)
     if (by_inv) {
-      r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
+      r4d_launch_gather_inv((int*)inv, (const int*)sorted, G.T, st);
       R4D_ARGHWS(2, R4dUnchained, (const int*)inv);
     } else if (chain) {
       R4D_ARGHWS(1, r4dchain, nullptr);
@@ -1149,7 +1172,7 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
         n16, (int)n, (int)hc, irow, hrow, (int)slot_stride16, (int)drain, (int)acq, nbw, G,    \
         inv_, (long long*)gate, (unsigned int*)gate_ctr)
     if (by_inv) {
-      r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
+      r4d_launch_gather_inv((int*)inv, (const int*)sorted, G.T, st);
       R4D_ARGHWC(2, R4dUnchained, (const int*)inv);
     } else if (chain) {
       R4D_ARGHWC(1, r4dchain, nullptr);
@@ -1169,7 +1192,7 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
     if (chain) R4D_ARGHWR(r4dchain); else R4D_ARGHWR(R4dUnchained);
 #undef R4D_ARGHWR
   } else if (by_inv) {
-    r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
+    r4d_launch_gather_inv((int*)inv, (const int*)sorted, G.T, st);
     R4D_ARGHW(true, R4dUnchained, (const int*)inv);
   } else if (chain) {
     R4D_ARGHW(false, r4dchain, nullptr);
@@ -1184,8 +1207,7 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
  * kernel and launch as above. */
 int r4d_ar_gather_inv(long inv, long sorted, long T, long stream_i) {
   if (!inv || !sorted || T < 1) return -1;
-  r4d_ar_gather_inv_kernel<<<1, 1024, 0, (hipStream_t)stream_i>>>((int*)inv, (const int*)sorted,
-                                                                  (int)T);
+  r4d_launch_gather_inv((int*)inv, (const int*)sorted, (int)T, (hipStream_t)stream_i);
   return (int)hipGetLastError();
 }
 

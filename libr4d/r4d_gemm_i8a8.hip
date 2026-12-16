@@ -29,6 +29,7 @@
 #include "r4d_emit.h"
 #include "r4d_chain.h"
 #include "r4d_fp8_wmma.h"
+#include "r4d_q8.h"
 
 #include <algorithm>
 #include <atomic>
@@ -276,7 +277,7 @@ __device__ __forceinline__ void gemm_i8a8_narrow_body(
 #pragma unroll
         for (uint32_t r = 0; r < kASPer; ++r)
             if (tid + r * MW * kWave < kAS) s_as[tid + r * MW * kWave] = qas[r];
-        __syncthreads();
+        lds_barrier();
         const uint32_t c1 = c0 + FK;
         if (c1 < kend) {
             const bool live = Full || (c1 + sk + kSeg <= cols);
@@ -345,7 +346,7 @@ __device__ __forceinline__ void gemm_i8a8_narrow_body(
         // overwritten. The prefetched fragments become current.
 #pragma unroll
         for (uint32_t p = 0; p < kAF; ++p) pf[p] = pfn[p];
-        __syncthreads();
+        lds_barrier();
     }
 
     // Split-K writes an f32 partial plane; without it the store is the final bf16 C.
@@ -430,7 +431,7 @@ __device__ __forceinline__ void gemm_i8a8_narrow_body(
         if (tid == 0)
             s_arrived = __hip_atomic_fetch_add(&Ctr[blockIdx.x], 1u, __ATOMIC_ACQ_REL,
                                                __HIP_MEMORY_SCOPE_AGENT);
-        __syncthreads();
+        lds_barrier();
         if (s_arrived + 1u == gridDim.z) {
             if (tid == 0)
                 __hip_atomic_store(&Ctr[blockIdx.x], 0u, __ATOMIC_RELAXED,
@@ -627,7 +628,7 @@ __device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS, uint32_t rt
         for (uint32_t j = 0; j < NT; ++j)
 #pragma unroll
             for (uint32_t t = 0; t < 8; ++t) s_red[wave][j][t * kWave + lane] = out[j][t];
-        __syncthreads();
+        lds_barrier();
         if (wave != 0u) return;
 #pragma unroll
         for (uint32_t j = 0; j < NT; ++j)
@@ -684,6 +685,176 @@ void gemm_i8_kpar_multi_kernel(I8KparSlices S, uint32_t cols, uint32_t M) {
     gemm_i8_kpar_body<KW, SB, NT>(S.w[s], S.ws[s], S.a[s], S.as[s], S.c[s], S.rows[s], cols, M,
                                   S.a_ld[s], S.sa_ld[s], b - beg);
     if (CH::on) r4d_chain_done();
+}
+
+/* Fused i8a8h gate_up (K-parallel 16-row tile) + SiLU + FWHT-128 + int8 group-128 quantisation:
+ * block `rt` computes 16 gated columns (KW waves on gate tile `rt`, KW waves on up tile
+ * `rt + ff/16`), writes bf16(silu(bf16(g)) * bf16(u)) into scratch `H` (and optional `Yb`), and
+ * the 8th block of each 128-column group to arrive runs r4d_fwht_wave<128> + q8_pack4<true> into
+ * `(Q, S)`. Eliminates the [M, 2*ff] bf16 plane and gated_had_quant_i8g launch. */
+template <uint32_t KW, uint32_t NT, class CH>
+__global__ __launch_bounds__(2 * KW * kWave)
+void gemm_i8_kpar_gated_kernel(
+    const uint8_t* __restrict__ Ap, const uint16_t* __restrict__ Sa,
+    const int8_t* __restrict__ Bp, const float* __restrict__ Sb,
+    uint16_t* __restrict__ H, uint16_t* __restrict__ Yb,
+    uint8_t* __restrict__ Q, float* __restrict__ S,
+    unsigned int* __restrict__ ctr,
+    uint32_t ff, uint32_t cols, uint32_t M,
+    uint32_t b_ld, uint32_t sb_ld, uint32_t q_ld, uint32_t s_ld, uint32_t y_ld) {
+    if constexpr (CH::on) r4d_chain_wait_vec();
+    __shared__ float s_red[2][KW][NT][8 * kWave];
+    __shared__ unsigned s_last;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & (kWave - 1u);
+    const uint32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const uint32_t is_up = (wave >= KW) ? 1u : 0u;
+    const uint32_t kw_id = is_up ? (wave - KW) : wave;
+    const uint32_t rt    = blockIdx.x;
+    const uint32_t wrt   = rt + (is_up ? (ff >> 4) : 0u);
+    const uint32_t ngrp  = cols / kBlock;
+    const uint32_t ksuper = cols / r4d_fp8::kSuperK;
+    const uint32_t col   = frag_c(lane);
+
+    const int8_t* xrow[NT];
+    const float*  xsr[NT];
+#pragma unroll
+    for (uint32_t j = 0; j < NT; ++j) {
+        const uint32_t tok = min(j * 16u + col, M - 1u);
+        xrow[j] = Bp + (size_t)tok * b_ld + frag_k0(lane);
+        xsr[j]  = Sb + (size_t)tok * sb_ld;
+    }
+    const uint8_t* const arow = Ap + (size_t)wrt * ksuper * r4d_fp8::kTileBytes +
+                                (size_t)lane * r4d_fp8::kLaneBytes;
+    auto aload = [&](uint32_t u, Stage8 (&a)[2]) {
+#pragma unroll
+        for (uint32_t p = 0; p < 2u; ++p)
+            a[p] = stage8_load(arow + (size_t)(2u * u + p) * r4d_fp8::kTileBytes, true);
+    };
+    auto bload = [&](uint32_t j, uint32_t u, i2v (&b)[8]) {
+#pragma unroll
+        for (uint32_t ks = 0; ks < 8u; ++ks) {
+            const uint2 v = *(const uint2*)(xrow[j] + u * kBlock + ks * kK);
+            b[ks][0] = (int)v.x;
+            b[ks][1] = (int)v.y;
+        }
+    };
+
+    f8v out[NT];
+#pragma unroll
+    for (uint32_t j = 0; j < NT; ++j) out[j] = acc_zero();
+    Stage8 ac[2], an[2];
+    i2v bc[8], bn[8], bq[2][8];
+    if (kw_id < ngrp) {
+        aload(kw_id, ac);
+        bload(0u, kw_id, bc);
+    }
+    for (uint32_t g = kw_id; g < ngrp; g += KW) {
+        f8v raw[NT];
+#pragma unroll
+        for (uint32_t j = 0; j < NT; ++j) raw[j] = acc_zero();
+        const uint32_t gn = g + KW;
+        if (gn < ngrp) {
+            aload(gn, an);
+            bload(0u, gn, bn);
+        }
+#pragma unroll
+        for (uint32_t ks = 0; ks < 8u; ++ks) bq[0][ks] = bc[ks];
+#pragma unroll
+        for (uint32_t j = 0; j < NT; ++j) {
+            if (j + 1u < NT) bload(j + 1u, g, bq[(j + 1u) & 1u]);
+#pragma unroll
+            for (uint32_t ks = 0; ks < kBlock / kK; ++ks)
+                raw[j] = mma_i8(frag_of(ac[ks / 4u], ks % 4u), bq[j & 1u][ks], raw[j]);
+        }
+#pragma unroll
+        for (uint32_t p = 0; p < 2u; ++p) ac[p] = an[p];
+#pragma unroll
+        for (uint32_t ks = 0; ks < 8u; ++ks) bc[ks] = bn[ks];
+
+        const uint4 q4 = *(const uint4*)(Sa + ((size_t)wrt * ngrp + g) * 16u + acc_row(lane, 0));
+        const uint32_t qd[4] = { q4.x, q4.y, q4.z, q4.w };
+#pragma unroll
+        for (uint32_t j = 0; j < NT; ++j) {
+            const float as = xsr[j][g];
+#pragma unroll
+            for (uint32_t t = 0; t < 4u; ++t) {
+                out[j][2 * t] = __builtin_fmaf(acc_i32(raw[j][2 * t]),
+                                               __uint_as_float(qd[t] << 16) * as, out[j][2 * t]);
+                out[j][2 * t + 1] = __builtin_fmaf(acc_i32(raw[j][2 * t + 1]),
+                                                   __uint_as_float(qd[t] & 0xFFFF0000u) * as,
+                                                   out[j][2 * t + 1]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (uint32_t j = 0; j < NT; ++j)
+#pragma unroll
+        for (uint32_t t = 0; t < 8u; ++t) s_red[is_up][kw_id][j][t * kWave + lane] = out[j][t];
+    lds_barrier();
+
+    const bool yb_vec = Yb && ((y_ld & 7u) == 0u) && ((((uintptr_t)Yb) & 15u) == 0u);
+    for (uint32_t j = wave; j < NT; j += 2u * KW) {
+        const uint32_t tok = j * 16u + col;
+        if (tok >= M) continue;
+        uint16_t hv[8];
+#pragma unroll
+        for (uint32_t t = 0; t < 8u; ++t) {
+            float gv = 0.0f, uv = 0.0f;
+#pragma unroll
+            for (uint32_t w = 0; w < KW; ++w) {
+                gv += s_red[0][w][j][t * kWave + lane];
+                uv += s_red[1][w][j][t * kWave + lane];
+            }
+            const float gf = __uint_as_float((uint32_t)f32_to_bf16(gv) << 16);
+            const float uf = __uint_as_float((uint32_t)f32_to_bf16(uv) << 16);
+            hv[t] = f32_to_bf16((gf / (1.0f + expf(-gf))) * uf);
+        }
+        const uint4 v4 = make_uint4((uint32_t)hv[0] | ((uint32_t)hv[1] << 16),
+                                    (uint32_t)hv[2] | ((uint32_t)hv[3] << 16),
+                                    (uint32_t)hv[4] | ((uint32_t)hv[5] << 16),
+                                    (uint32_t)hv[6] | ((uint32_t)hv[7] << 16));
+        const uint32_t rbase = rt * 16u + acc_row(lane, 0);
+        *(uint4*)(H + (size_t)tok * ff + rbase) = v4;
+        if (yb_vec) {
+            *(uint4*)(Yb + (size_t)tok * y_ld + rbase) = v4;
+        } else if (Yb) {
+#pragma unroll
+            for (uint32_t t = 0; t < 8u; ++t) Yb[(size_t)tok * y_ld + rbase + t] = hv[t];
+        }
+    }
+
+    __threadfence();
+    __syncthreads();
+    const uint32_t grp = rt >> 3;
+    if (tid == 0u)
+        s_last = __hip_atomic_fetch_add(&ctr[grp], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT)
+                 + 1u == 8u;
+    lds_barrier();
+    if (!s_last) { if constexpr (CH::on) r4d_chain_done(); return; }
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+
+    const uint32_t j0 = grp * 128u;
+    const uint32_t c0 = lane * 4u;
+    for (uint32_t tok = wave; tok < M; tok += 2u * KW) {
+        const uint2 raw = *(const uint2*)(H + (size_t)tok * ff + j0 + c0);
+        float v[4];
+        v[0] = __uint_as_float((raw.x & 0xFFFFu) << 16);
+        v[1] = __uint_as_float(raw.x & 0xFFFF0000u);
+        v[2] = __uint_as_float((raw.y & 0xFFFFu) << 16);
+        v[3] = __uint_as_float(raw.y & 0xFFFF0000u);
+        r4d_fwht_wave<128>(v, (int)lane);
+        float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+        m = r4d_wave_max(m);
+        const float sc = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
+        if (lane == 0u) S[(size_t)tok * s_ld + grp] = sc;
+        *(uint32_t*)(Q + (size_t)tok * q_ld + j0 + c0) =
+            q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / sc);
+    }
+    lds_barrier();
+    if (tid == 0u) __hip_atomic_store(&ctr[grp], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    if constexpr (CH::on) r4d_chain_done();
 }
 
 // Sum the split-K partials into bf16 C, in fixed z order with no atomics. Latency bound, so eight
@@ -1096,6 +1267,86 @@ extern "C" int64_t r4d_rad_gemm_i8a8_m16_scratch(const RadArgs* a) {
     if (M < 1 || N < 1 || K < 1) return 0;
     if (M > r4d_gemm_i8a8_nt_m16_max_m()) return 0;
     return (int64_t)m16_scratch((int)M, (int)K, (int)N, (int)sn);
+}
+
+extern "C" int64_t r4d_rad_gemm_i8a8_gated_scratch(const RadArgs* a) {
+    const long long M = r4d_geti_or(a, "M", 0), N = r4d_geti_or(a, "N", 0);
+    if (M < 1 || N < 2) return 0;
+    return (int64_t)(((M * (N / 2) * 2) + 255) & ~255LL);
+}
+
+extern "C" int r4d_rad_gemm_i8a8_gated(const RadArgs* a, RadStream stream) {
+    const RadTensor* at = r4d_opt(a, 0);
+    const RadTensor* as = r4d_opt(a, 1);
+    const RadTensor* wt = r4d_opt(a, 2);
+    const RadTensor* ws = r4d_opt(a, 3);
+    const RadTensor* qt = r4d_opt(a, 4);
+    const RadTensor* qs = r4d_opt(a, 5);
+    const RadTensor* yb = r4d_opt(a, 6);
+    if (!at || !as || !wt || !ws || !qt || !qs) return R4D_NO(RAD_E_INVAL);
+    if (!at->data || !as->data || !wt->data || !ws->data || !qt->data || !qs->data)
+        return R4D_NO(RAD_E_INVAL);
+    if (at->dtype != RAD_I8 || as->dtype != RAD_F32 || wt->dtype != RAD_I8 ||
+        ws->dtype != RAD_BF16 || qt->dtype != RAD_I8 || qs->dtype != RAD_F32)
+        return R4D_NO(RAD_E_DTYPE);
+    if (yb && (!yb->data || yb->dtype != RAD_BF16)) return R4D_NO(RAD_E_DTYPE);
+    const long long N = r4d_geti_or(a, "N", 0), K = r4d_geti_or(a, "K", 0);
+    const long long group = r4d_geti_or(a, "group", kBlock);
+    const char* act = r4d_gets(a, "act");
+    if (N <= 0 || K <= 0 || (N % 256) || (K % kBlock) || group != (long long)kBlock)
+        return R4D_NO(RAD_E_SHAPE);
+    if (act && std::strcmp(act, "silu")) return R4D_NO(RAD_E_UNSUPPORTED);
+    const long long ff = N / 2;
+    long long M = 0, Ms = 0, Mq = 0, Mqs = 0, My = 0;
+    const long long a_ld  = r4d_rows_pitch(at, K, &M);
+    const long long sa_ld = r4d_rows_pitch(as, K / kBlock, &Ms);
+    const long long q_ld  = r4d_rows_pitch(qt, ff, &Mq);
+    const long long s_ld  = r4d_rows_pitch(qs, ff / 128, &Mqs);
+    const long long y_ld  = yb ? r4d_rows_pitch(yb, ff, &My) : 0;
+    if (a_ld < 0 || sa_ld < 0 || q_ld < 0 || s_ld < 0 || y_ld < 0 ||
+        M < 1 || M > 64 || Ms < M || Mq < M || Mqs < M || (yb && My < M))
+        return R4D_NO(RAD_E_STRIDE);
+    if ((a_ld & 7) || (q_ld & 3) || !r4d_aligned(at->data, 8) || !r4d_aligned(wt->data, 16) ||
+        !r4d_aligned(qt->data, 4))
+        return R4D_NO(RAD_E_ALIGN);
+    const long long need = ((M * ff * 2) + 255) & ~255LL;
+    if (!a->scratch || (long long)a->scratch_bytes < need) return R4D_NO(RAD_E_SCRATCH);
+    unsigned int* ctr = split_ctr(stream, qt->data);
+    if (!ctr || ff / 128 > (long long)kMaxCtr) return R4D_NO(RAD_E_DEVICE);
+
+    const uint32_t nt = (uint32_t)((M + 15) / 16);
+    const uint32_t ngrp = (uint32_t)(K / kBlock);
+    const uint32_t kw = (ff <= 1024 && ngrp >= 8u) ? 4u : ((ngrp >= 4u) ? 2u : 1u);
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const dim3 gr((unsigned)(ff / 16));
+    int rc = RAD_OK;
+#define R4D_I8G_EMIT(KW_, NT_, CH_)                                                              \
+    rc = R4D_EMIT(stream, (gemm_i8_kpar_gated_kernel<KW_, NT_, CH_>), gr,                        \
+                  dim3(2u * (KW_) * kWave), 0,                                                   \
+                  (const uint8_t*)wt->data, (const uint16_t*)ws->data,                           \
+                  (const int8_t*)at->data, (const float*)as->data,                               \
+                  (uint16_t*)a->scratch, yb ? (uint16_t*)yb->data : nullptr,                     \
+                  (uint8_t*)qt->data, (float*)qs->data, ctr,                                     \
+                  (uint32_t)ff, (uint32_t)K, (uint32_t)M,                                        \
+                  (uint32_t)a_ld, (uint32_t)sa_ld, (uint32_t)q_ld, (uint32_t)s_ld, (uint32_t)y_ld)
+#define R4D_I8G_NT(KW_, CH_) do {                                                                \
+    if (nt == 1u)      R4D_I8G_EMIT(KW_, 1u, CH_);                                               \
+    else if (nt == 2u) R4D_I8G_EMIT(KW_, 2u, CH_);                                               \
+    else if (nt == 3u) R4D_I8G_EMIT(KW_, 3u, CH_);                                               \
+    else               R4D_I8G_EMIT(KW_, 4u, CH_);                                               \
+} while (0)
+#define R4D_I8G_KW(CH_) do {                                                                     \
+    if (kw == 4u)      R4D_I8G_NT(4u, CH_);                                                      \
+    else if (kw == 2u) R4D_I8G_NT(2u, CH_);                                                      \
+    else               R4D_I8G_NT(1u, CH_);                                                      \
+} while (0)
+    if (chain) R4D_I8G_KW(r4dchain);
+    else       R4D_I8G_KW(R4dUnchained);
+#undef R4D_I8G_KW
+#undef R4D_I8G_NT
+#undef R4D_I8G_EMIT
+    if (rc != RAD_OK) return rc;
+    return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
 }
 
 extern "C" int r4d_rad_gemm_i8a8_m16(const RadArgs* a, RadStream stream) {
