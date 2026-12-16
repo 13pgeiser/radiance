@@ -635,7 +635,14 @@ struct SpeechFormat {
     /* (ISO 639-1 code, the model's name for it) */
     std::vector<std::pair<std::string, std::string>> languages;
 
+    /* Forced alignment (RadAudioFormat::align_prompt): {audio} and {words}, each word followed
+     * by the marker twice (its start, then its end), one class `align_unit_ms` long a marker. */
+    std::string align_prompt;
+    int32_t     align_marker = -1;   /* the marker's one token */
+    int32_t     align_unit_ms = 0;
+
     bool transcribes() const { return !transcribe_prompt.empty(); }
+    bool aligns() const { return !align_prompt.empty() && align_marker >= 0 && align_unit_ms > 0; }
     /* The model's name for `lang`, which may be a code or a name in any case; "" when the model
      * names no such language. */
     std::string language_name(const std::string& lang) const;
@@ -672,10 +679,19 @@ struct ImageGenInfo {
     /* A reference picture is shrunk to `ref_area` only when larger, then centre-cropped to the
      * size multiple; otherwise resized to `ref_area` at its aspect. */
     bool    ref_shrink_only = false;
+    /* A request under this many pixels is made on a canvas of this area and resized back
+     * (RadGeneratorDecl::min_gen_area); 0: none. */
+    int64_t min_gen_area = 0;
+    /* RadGeneratorDecl's short-edge reference sizing: 0 for none. */
+    int64_t ref_short_min = 0, ref_short_max = 0, vit_short_min = 0, vit_short_max = 0;
+    bool    ref_crop_top_left = false;
     /* A prompt of fewer tokens after the drop prefix is padded with `pad_token` up to this many
      * (RadGeneratorDecl::min_tokens); 0: no minimum. */
     int64_t min_tokens = 0;
     int32_t pad_token = 0;
+    /* A prompt of more tokens after the drop prefix is cut to this many, as the reference
+     * tokenizer's truncation does (RadGeneratorDecl::max_text_tokens); 0: no cut. */
+    int64_t max_text_tokens = 0;
     /* The prompt is also read through the model's second tokenizer (IImageGen::encode_aux), at
      * most `aux_max_tokens` ids of it. */
     bool    aux_tokens = false;

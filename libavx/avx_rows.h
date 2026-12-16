@@ -58,6 +58,7 @@ struct RowGather {
     int64_t        n_ahead;
     int            rank, world_size;
     const RowScale* row_scale = nullptr;   /* a scale a table row instead of `scale` */
+    void*          instance = nullptr;     /* kernel instance from avx_init_ngram, or null */
 };
 
 /* The gather, through the row cache when a file backs the table and from the table's memory when
@@ -72,6 +73,7 @@ extern "C" int avx_layout_ngram(const RadParam*, int, int, const RadEncoding*, c
 
 /* Refuses, with the reason on stderr, when this process may not create an io_uring ring and so
  * cannot read the table's rows (avx_ngram.cpp). */
-extern "C" int avx_init_ngram(const RadParam*, int, int, int, void**);
+extern "C" int  avx_init_ngram(const RadParam*, int, int, int, void**);
+extern "C" void avx_fini_ngram(void*);
 
 #endif /* RAD_AVX_ROWS_H */

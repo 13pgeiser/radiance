@@ -22,6 +22,27 @@ using gen_u16 = uint16_t;
 #endif
 #define GEN_NTILE    16
 
+/* Streamed KV store claim (banked QFN cd7ecdb3): when writing a block's first row and the block
+ * is not resident yet, claim its own identity slot if free or already holding it (kv_resolve step 4
+ * rule). Idempotent across threads; a slot held by another block is left alone for kv_resolve. */
+__device__ __forceinline__ bool gen_kv_stream_first(const int32_t* __restrict__ slot,
+                                                    uint32_t tok, int32_t s, uint32_t off) {
+    return off == 0u || (tok >= off && slot[tok - off] == s - (int32_t)off);
+}
+
+__device__ __forceinline__ int32_t gen_kv_stream_claim(int32_t* __restrict__ res,
+                                                       int32_t* __restrict__ slot_block,
+                                                       uint32_t blk, uint32_t slots, int32_t rs,
+                                                       bool first) {
+    if (!slot_block || !first || (rs >= 0 && (uint32_t)rs < slots) || blk >= slots) return rs;
+    const int32_t own = atomicCAS(&slot_block[blk], -1, (int32_t)blk);
+    if (own != -1 && own != (int32_t)blk) return rs;
+    const int32_t r = atomicCAS(&res[blk], -1, (int32_t)blk);
+    if (r == -1 || r == (int32_t)blk) return (int32_t)blk;
+    if (own == -1) atomicCAS(&slot_block[blk], (int32_t)blk, -1);
+    return r;
+}
+
 struct GenSpecDraw {
     uint32_t tok;
     uint32_t tok_excl;
@@ -197,27 +218,18 @@ __device__ __forceinline__ uint32_t gen_f32_to_e4m3(float f) {
     return s | ((uint32_t)ee << 3) | q;
 }
 
-/* Portable software E4M3-fn -> f32 (matches abi/rad_plugin.h rad_fp8e4m3_to_f32). */
+/* Portable software E4M3-fn -> f32 (matches abi/rad_plugin.h rad_fp8e4m3_to_f32 bit for bit,
+ * all 256 codes). Branch-free, for cards with no FP8 conversion (Vega 20): a normal code's
+ * exponent and mantissa are the f32's shifted into place with the bias moved by 120, a
+ * subnormal's value is its mantissa times 2^-9 (exact, so no f32 denormal is ever formed), and
+ * 0x7f / 0xff are NaN. */
 __device__ __forceinline__ float gen_e4m3_to_f32(uint32_t b) {
-    const uint32_t s = ((b >> 7) & 1u) << 31;
-    const uint32_t e = (b >> 3) & 0xfu;
-    uint32_t m = b & 0x7u;
-    uint32_t u;
-    if (e == 0u) {
-        if (m == 0u) {
-            u = s;
-        } else {
-            int sh = 0;
-            while (!(m & 0x8u)) { m <<= 1; ++sh; }
-            m &= 0x7u;
-            u = s | ((uint32_t)(127 - 6 - sh) << 23) | (m << 20);
-        }
-    } else if (e == 0xfu && m == 0x7u) {
-        u = s | 0x7fc00000u;
-    } else {
-        u = s | ((e - 7u + 127u) << 23) | (m << 20);
-    }
-    return __uint_as_float(u);
+    const uint32_t em = b & 0x7fu;
+    const float nrm = __uint_as_float((em + (120u << 3)) << 20);
+    const float sub = (float)em * 0x1p-9f;
+    uint32_t u = __float_as_uint(em < 8u ? sub : nrm);
+    u = em == 0x7fu ? 0x7fc00000u : u;
+    return __uint_as_float(u | ((b & 0x80u) << 24));
 }
 
 __device__ __forceinline__ float gen_bscale(uint32_t b) {
@@ -439,6 +451,11 @@ inline int gen_emit(RadStream stream, void (*kernel)(P...), dim3 grid, dim3 bloc
     std::tuple<P...> vals(static_cast<P>(args)...);
     void* params[sizeof...(P) + 1];
     std::apply([&](P&... v) {
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_clear_padding)
+        (__builtin_clear_padding(&v), ...);
+#endif
+#endif
         int i = 0;
         ((params[i++] = (void*)&v), ...);
     }, vals);

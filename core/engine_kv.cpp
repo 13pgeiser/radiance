@@ -116,9 +116,7 @@ int Engine::configure_kv() {
         if (cfg_.checkpoint_slots > 0) {
             int64_t slot = 0;
             for (auto& r : ranks_) slot += r->kv.checkpoint_bytes();
-            still += cfg_.checkpoint_dir.empty()
-                         ? slot * cfg_.checkpoint_slots
-                         : CheckpointStore::staging_bytes_for(slot, (int)cfg_.checkpoint_staging_slots);
+            still += slot * cfg_.checkpoint_slots;
         }
         RAD_TRY(kvstream_host_gate(stream_host, (int)ranks_.size(), still, host_headroom_bytes()));
     }
@@ -215,75 +213,39 @@ int Engine::configure_kv() {
         if (sized_auto) RAD_TRY(size_checkpoint_store(slot, what, stored));
         const int64_t n = cfg_.checkpoint_slots > 0 ? cfg_.checkpoint_slots : 0;
         if (slot > 0 && n > 0 && cfg_.prefix_cache) {
-            if (!cfg_.checkpoint_dir.empty()) {
-                const int64_t stride = align_up(slot, DirectFile::alignment());
-                const bool sized = n <= INT64_MAX / stride;
-                const int64_t stage_bytes =
-                    CheckpointStore::staging_bytes_for(slot, (int)cfg_.checkpoint_staging_slots);
-                auto refuse_disk = [&](const std::string& reason, int err = RAD_E_NOMEM) {
-                    RAD_ERR("checkpoint slots: %lld %s snapshot(s)%s of %s in %s (%s on disk, "
-                            "%s pinned staging): %s", (long long)n, what,
-                            sized_auto ? " (auto)" : "", humanb(slot).c_str(),
-                            cfg_.checkpoint_dir.c_str(),
-                            sized ? humanb(stride * n).c_str() : "more than 8 EiB",
-                            humanb(stage_bytes).c_str(), reason.c_str());
-                    return err;
-                };
-                if (!sized) return refuse_disk("exceeds addressable file size");
-                std::string why, guard_why;
-                const int64_t marg = host_reserve_for_floor(
-                    stage_bytes, lockable_bytes(0, host_headroom_bytes(), &guard_why),
-                    host_headroom_bytes());
-                if (!lockable_room(stage_bytes, 0, marg, false, &why))
-                    return refuse_disk("staging ring does not fit in pinned host memory: " + why);
-                const bool force_buffered = cfg_.checkpoint_io == "buffered";
-                const int drc = ck_store_.open_disk(cfg_.checkpoint_dir.c_str(), slot, n,
-                                                    (int)cfg_.checkpoint_staging_slots,
-                                                    /*allow_buffered=*/true, force_buffered);
-                if (drc != RAD_OK)
-                    return refuse_disk(std::string("could not open disk checkpoint store: ") +
-                                       rad_strerror(drc), drc);
-                if (!sized_auto)
-                    RAD_INFO("checkpoint slots: %lld %s snapshot(s) of %s in %s (%s on disk, "
-                             "%s pinned staging, %s)%s", (long long)n, what, humanb(slot).c_str(),
-                             cfg_.checkpoint_dir.c_str(), humanb(ck_store_.cap_bytes()).c_str(),
-                             humanb(ck_store_.pinned_bytes()).c_str(),
-                             ck_store_.direct() ? "O_DIRECT" : "buffered", stored.c_str());
-            } else {
-                /* Pinned all at once and outside every pool. A store larger than the memory left would
-                 * push the process into reclaim, which stalls it without a word; one that cannot be had
-                 * would leave every prefix hit on this model prefilling from the start, which no counter
-                 * makes visible. Either stops startup. */
-                const bool sized = n <= INT64_MAX / slot;
-                auto refuse = [&](const std::string& reason) {
-                    RAD_ERR("checkpoint slots: %lld %s snapshot(s)%s of %s are %s of pinned host "
-                            "memory, which %s. Lower --checkpoint-slots (a larger "
-                            "--checkpoint-interval needs fewer for the same context), or pass "
-                            "--checkpoint-slots 0 to serve with no %s snapshot, every prefix hit on "
-                            "this model then prefilling from the start", (long long)n, what,
-                            sized_auto ? " (auto)" : "",
-                            humanb(slot).c_str(), sized ? humanb(slot * n).c_str() : "more than 8 EiB",
-                            reason.c_str(), what);
-                    return RAD_E_NOMEM;
-                };
-                if (!sized) return refuse("no host has");
-                std::string why;
-                /* The same reserve rule the sizing used, or a count that auto could fit by giving the
-                 * reserve back would be refused a few lines after it was chosen. */
-                std::string guard_why;
-                const int64_t want_bytes = slot * n;
-                const int64_t marg = host_reserve_for_floor(
-                    want_bytes, lockable_bytes(0, host_headroom_bytes(), &guard_why),
-                    host_headroom_bytes());
-                if (!lockable_room(want_bytes, 0, marg, false, &why))
-                    return refuse("does not fit: " + why);
-                if (ck_store_.open(slot, slot * n) != RAD_OK)
-                    return refuse(std::string("the host did not pin: ") + rad_dev_last_error());
-                if (!sized_auto)
-                    RAD_INFO("checkpoint slots: %lld %s snapshot(s) of %s in pinned host memory (%s), "
-                             "none of it on the card%s", (long long)n, what, humanb(slot).c_str(),
-                             humanb(ck_store_.cap_bytes()).c_str(), stored.c_str());
-            }
+            /* Pinned all at once and outside every pool. A store larger than the memory left would
+             * push the process into reclaim, which stalls it without a word; one that cannot be had
+             * would leave every prefix hit on this model prefilling from the start, which no counter
+             * makes visible. Either stops startup. */
+            const bool sized = n <= INT64_MAX / slot;
+            auto refuse = [&](const std::string& reason) {
+                RAD_ERR("checkpoint slots: %lld %s snapshot(s)%s of %s are %s of pinned host "
+                        "memory, which %s. Lower --checkpoint-slots (a larger "
+                        "--checkpoint-interval needs fewer for the same context), or pass "
+                        "--checkpoint-slots 0 to serve with no %s snapshot, every prefix hit on "
+                        "this model then prefilling from the start", (long long)n, what,
+                        sized_auto ? " (auto)" : "",
+                        humanb(slot).c_str(), sized ? humanb(slot * n).c_str() : "more than 8 EiB",
+                        reason.c_str(), what);
+                return RAD_E_NOMEM;
+            };
+            if (!sized) return refuse("no host has");
+            std::string why;
+            /* The same reserve rule the sizing used, or a count that auto could fit by giving the
+             * reserve back would be refused a few lines after it was chosen. */
+            std::string guard_why;
+            const int64_t want_bytes = slot * n;
+            const int64_t marg = host_reserve_for_floor(
+                want_bytes, lockable_bytes(0, host_headroom_bytes(), &guard_why),
+                host_headroom_bytes());
+            if (!lockable_room(want_bytes, 0, marg, false, &why))
+                return refuse("does not fit: " + why);
+            if (ck_store_.open(slot, slot * n) != RAD_OK)
+                return refuse(std::string("the host did not pin: ") + rad_dev_last_error());
+            if (!sized_auto)
+                RAD_INFO("checkpoint slots: %lld %s snapshot(s) of %s in pinned host memory (%s), "
+                         "none of it on the card%s", (long long)n, what, humanb(slot).c_str(),
+                         humanb(ck_store_.cap_bytes()).c_str(), stored.c_str());
         } else if (slot > 0 && cfg_.prefix_cache && !sized_auto) {
             RAD_INFO("checkpoint slots: --checkpoint-slots 0 keeps no %s snapshot, so every "
                      "prefix hit on this model prefills from the start", what);
@@ -649,7 +611,19 @@ int Engine::configure_kv() {
                                     p0.ck_dtype ? p0.ck_dtype : ki0.decl.dtype, 1);
                                 const int layer0 = ki0.layers.empty() ? -1 : ki0.layers[0];
                                 std::vector<std::vector<int64_t>> rk_parts(ranks_.size());
-                                bool all_parts_ok = (layer0 >= 0 && sg.conv_width > 0);
+                                /* A window every rank declares whole (head span [0, all)) is
+                                 * replicated, with no conv weight to read that from. */
+                                bool whole = true;
+                                for (size_t r = 0; r < ranks_.size(); ++r) {
+                                    const KVGroupPlan* pr = ranks_[r]->kv.plan((int32_t)g);
+                                    if (!pr || pr->head_off != 0 || pr->n_head_all <= 0 ||
+                                        g >= ranks_[r]->program.kv_groups.size() ||
+                                        ranks_[r]->program.kv_groups[g].decl.n_head_kv !=
+                                            pr->n_head_all)
+                                        whole = false;
+                                }
+                                if (whole) sg.replicated = true;
+                                bool all_parts_ok = !whole && (layer0 >= 0 && sg.conv_width > 0);
                                 for (size_t r = 0; r < ranks_.size() && all_parts_ok; ++r) {
                                     if (g >= ranks_[r]->program.kv_groups.size()) {
                                         all_parts_ok = false;

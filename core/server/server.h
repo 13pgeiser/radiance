@@ -22,6 +22,8 @@
 #include "adapters/laya.h"
 #include "adapters/readout.h"
 #include "adapters/mica.h"
+#include "adapters/decider.h"
+#include "adapters/d1set.h"
 #include "liveview.h"
 #include "metrics.h"
 #include "oai.h"
@@ -161,6 +163,8 @@ struct ServerOptions {
     bool        audio_model = false;
     /* --voice-dir: the voice library of a model that clones a voice (audio_gen.cpp). Empty: none. */
     std::string voice_dir;
+    /* --aligner: the fleet model asked for word times (audio_gen.cpp). Empty: none. */
+    std::string aligner;
     /* A video generator (rad_declare_video_generator) generates no text either: the text
      * endpoints answer 501 naming /v1/videos. */
     bool        video_model = false;
@@ -192,6 +196,10 @@ struct ServerOptions {
     /* readout: the template, temperature and answer codes from the container header
      * (decision.readout.*, written by rad-convert from decision_config.json). */
     ReadoutSettings readout;
+    /* decider (roudone Decider-4B): the pointer head's biases and temperature (decision.decider.*). */
+    DeciderSettings decider;
+    /* d1set (LiquidAI d1-2B): its prompt settings and calibration (decision.d1set.*). */
+    D1SetSettings d1set;
     /* hsdecide: the release's request limit, from the container header
      * (decision.hsdecide.max_request_tokens, written by rad-convert from decision.json). */
     int64_t     hsdecide_max_request_tokens = 131072;
@@ -288,7 +296,13 @@ struct ServerOptions {
     std::function<int(const std::vector<std::pair<std::string, double>>&, int32_t*,
                       std::shared_ptr<void>*, std::string*, std::string*)> gen_lora_acquire;
     std::function<std::map<std::string, std::string>()> gen_loras;
+    /* The generator's slots and their rank (--max-loras, --max-lora-rank), stated on its card as
+     * max_loras and max_lora_rank. */
+    int gen_max_loras = 0, gen_max_lora_rank = 0;
     std::function<int(const std::vector<std::pair<std::string, double>>&, std::string*)> gen_lora_validate;
+    /* --lora-merge: the weights hold one combination at a time, so a request with no adapters
+     * also goes through gen_lora_acquire (with none) and waits its turn for the base. */
+    bool gen_lora_merge = false;
 
     std::string api_key;
     /* Extra Host authorities the keyless "loopback only" guards accept (--allow-host): names an
@@ -421,6 +435,8 @@ private:
     HttpResponse handle_clef(const HttpRequest& req);
     HttpResponse handle_laya(const HttpRequest& req);
     HttpResponse handle_readout(const HttpRequest& req);
+    HttpResponse handle_decider(const HttpRequest& req);
+    HttpResponse handle_d1set(const HttpRequest& req);
     HttpResponse handle_mica(const HttpRequest& req);
     HttpResponse handle_hsdecide(const HttpRequest& req);
     std::optional<HttpResponse> run_scoring_requests(
@@ -438,6 +454,9 @@ private:
                               const char* object);
     /* OpenAI's /v1/audio/transcriptions, from the model's own RadAudioFormat (speech.cpp). */
     HttpResponse handle_transcription(const HttpRequest& req);
+    /* Where each word of a known transcript is spoken, from an aligner's RadAudioFormat
+     * (speech_align.cpp). */
+    HttpResponse handle_align(const HttpRequest& req);
     /* OpenAI's realtime transcription session over a WebSocket at /v1/realtime: audio streamed
      * in, the transcript streamed out while it is spoken (realtime.cpp). */
     void handle_realtime(const HttpRequest& req, WsConn& ws);
@@ -476,6 +495,10 @@ private:
     /* The plan's next piece submitted, its ticket at *t: 1, 0 when none is left, or the
      * generator's refusal (< 0, with *why). */
     int speech_next(SpeechPlan& p, std::shared_ptr<gen::AudioTicket>* t, std::string* why);
+    /* timestamp_granularities: the words of piece `piece` (whose samples the plan holds), timed
+     * by the fleet's aligner and placed in the whole response, appended to *out. */
+    int speech_words(SpeechPlan& p, size_t piece, int64_t rate, int64_t channels,
+                     const std::function<bool()>& closed, json* out, std::string* why);
     HttpResponse stream_speech(std::shared_ptr<SpeechPlan> plan,
                                std::shared_ptr<gen::AudioTicket> ticket, const AudioGenInfo& info,
                                uint64_t seed, bool sse, bool wav);

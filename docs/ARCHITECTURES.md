@@ -1,6 +1,6 @@
 # Supported Architectures
 
-Radiance loads architecture `.so` plugins from `$RADIANCE_HOME/architectures/` (current ABI: **50**). Every plugin is selected by `(arch_id, quant_descriptor)` from the container or checkpoint metadata.
+Radiance loads architecture `.so` plugins from `$RADIANCE_HOME/architectures/` (current ABI: **51**). Every plugin is selected by `(arch_id, quant_descriptor)` from the container or checkpoint metadata.
 
 Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers are refused at startup (`linear_retired` in `arch/common/rad_linear.h`). Serve BF16, IQ8R, IQR-V4, EXL3-V3, W4A8 or GGUF containers instead.
 
@@ -26,7 +26,8 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 | `arch/flint` | `flint` | Recursive Flint 39.8B-A2.5B, sink attention + 513 sliding window, IQ8R |
 | `arch/inkling2` | `inkling2` | Inkling 2 Mini loop backbone, relative attention (`RADIANCE_REL_COMPACT_MIN`), vision, DFlash2, `hc=1` control vector |
 | `arch/museglimmer`, `museglimmer_ct` | `museglimmer` | Meta Muse Glimmer 30B (BF16, W4A8, IQ8R, IQR-V4), windowed ViT + video, DFlash2 |
-| `arch/llama_fp8`, `llama_dense_fp8` | `llama` | LLaMA-family & MiniCPM5-2B (BF16, IQ8R, DSpark / DFlash2 drafters) |
+| `arch/llama_fp8`, `llama_dense_fp8` | `llama`, `nanbeige` | LLaMA-family, MiniCPM5-2B, Nanbeige 4.3 33B & 3B (looped `num_loops=2`, BF16, IQ8R, DSpark / DFlash2 drafters) |
+| `arch/laguna` | `laguna` | Poolside Laguna S 2.1 (118B-A8B): 48 hybrid global/SWA layers, per-head softplus gates, sigmoid top-10 over 256 experts plus a shared expert. BF16 with a GPTQ-calibrated IQR-V4 expert recipe and a DFlash drafter |
 | `arch/spark25_bf16`, `spark25_w8a8` | `spark25` | Spark X2.6 4B (BF16, IQ8R, thinking + tool calls, DSpark drafter, TP 1/2/3/4/8) |
 | `arch/lfm2_bf16`, `lfm3_bf16` | `lfm2`, `lfm3` | LiquidAI LFM2 / LFM2-VL and LFM3-1.7B (BF16 / IQ8R) |
 | `arch/hyv3` | `hyv3` | Tencent Hy-Memory-30B-A3B (BF16, W4 GPTQ, GGUF) |
@@ -34,9 +35,40 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 | `arch/raon1mini` | `raon1mini` | KRAFTON Raon-1 mini 30B-A4B sparse MoE (BF16 / MXFP8 import, DFlash2 drafter) |
 | `arch/unlimitedocr_bf16` | `unlimitedocr` | Baidu Unlimited-OCR with DeepEncoder vision tower |
 | `arch/clef`, `arch/laya` | `clef`, `laya` | Decision / SystemOne models (`/v1/systemone`, `/v1/decisions`); hs-decide-1-flash too, served by the `qwen35` plugins with `--set decision.type=hsdecide` |
+| `arch/d1set` | `d1set` | LiquidAI d1-2B (`d1_attention: set`) on the LFM3 trunk (BF16 / IQ8R): the state and up to 16 questions in one pooled pass, the full-attention layers reading d1's set mask (`attn_cross` over gathered keys); noul, choice (and `multiple`), score and number estimates on `/v1/systemone` with the release's calibration. Span reads (text / number / date without a range), boxes and media are refused by name |
 | `arch/readout_bf16`, `readout_w8a8` | `readout` | 255-code readout decision models on the Qwen3.5 / 3.8 trunk (BF16 / IQ8R, TP1 or TP2): full attention over the whole prompt, recurrent depth, one prompt a question on the pooled path (templates below) |
+| `arch/decider` | `decider` | roudone Decider-4B (JEV pointer head on the Qwen3.5 text trunk, BF16 / IQ8R, TP1): one causal row a question, the head's q/k projections read off the logits row (see below) |
+
+### Decider (JEV pointer head)
+
+[roudone/Decider-4B](https://huggingface.co/roudone/Decider-4B) ships a bare `Qwen3_5TextModel` backbone and a
+`pointer_head.safetensors` (q/k Linear 2560 to 256, with bias). Re-key the backbone to `model.language_model.*` with
+`model_type qwen3_5`, rename the head to `decider_head.{q,k}.weight` (bf16), and pass its biases and the manifest's
+temperature as metadata:
+
+```sh
+rad-convert backbone-hf -o decider-iq8r.rad --arch decider --add decider_head.safetensors \
+  --set decision.type=decider --set decision.decider.temperature=1.0 \
+  --set "decision.decider.q_bias=<256 floats>" --set "decision.decider.k_bias=<256 floats>" \
+  --recipe decider-iq8r.recipe \
+  --set quantization_config.quant_method=w8a8 --set quantization_config.fmt=fwht128
+```
+
+`decider-iq8r.recipe` is the `blk.*` lines of `data/recipes/qwen35-readout-iq8r.recipe`.
+`/v1/systemone` takes the release's own request and answer form (`core/server/adapters/decider.cpp` ports its
+`schema.py` / `model.py` / `server.py`: render, the `<|name|>` escape, limits, 422s); `/healthz` is served for its
+clients. Each question is one row (`<|fim_prefix|>` state `<|fim_middle|>` instructions, then
+`<|box_start|>` option `<|box_end|>` each, `<|fim_suffix|>`); the first runs alone so the rest reuse the state from the
+prefix cache. The plugin keeps final-norm rows in its own paged group and writes `Wq h[decide]` and `Wk h[option_j]`
+(f32, 256 columns each) into the logits row as scored candidates (hence the 65536 cap); the server adds the biases and
+takes the dot products and softmax in double. Measured on one R9700 against the release's vLLM server, same requests:
+4.4x to 7.7x the throughput; against HF transformers, IQ8R flips 23 of 735 verdicts (bf16 18, vLLM 15).
+A converted container: [NeuralNotwerk/Decider-4B-Radiance-IQ8R](https://huggingface.co/NeuralNotwerk/Decider-4B-Radiance-IQ8R).
 
 ### Decision readout templates
+
+d1-2B: the language model as a plain `lfm3` checkpoint (`model.language_model.*` as `model.*`, `text_config` flattened), then `rad-convert <that> --arch d1set --set decision.type=d1set --set decision.d1set.calibration=<calibration.json> --set decision.d1set.specials=<the added special tokens, a JSON list> --set decision.d1set.codes=2 --set decision.d1set.numbers=1 --set decision.d1set.set_size=16` (IQ8R: add `--recipe data/recipes/lfm3-1.7b-iq8r.recipe`). The prompt strings are the release's, under the LFM Open License v1.0 (`core/server/adapters/LICENSE.lfm`).
+d1set's two ops beyond the LFM trunk, `attn_cross` (the set mask) and `lora_expand` (the answer slots' dot products), come from libr4d, libhalo or libcdna where those load, and from libgeneric's `attn_cross_bf16` / `lora_expand_scalar` on every other AMD GPU (libv20 on `gfx906`, libr2d on `gfx103x`, libr3d on `gfx110x`). Those rows have been checked on `gfx1201` with libgeneric loaded ahead of libr4d; Vega 20, RDNA2 and RDNA3 themselves are untested.
 
 `rad-convert <release> --arch readout --set decision.type=readout` (IQ8R: add `--recipe data/recipes/qwen35-readout-iq8r.recipe --set quantization_config.quant_method=w8a8 --set quantization_config.fmt=fwht128`) reads `decision_config.json` and adds `readout.safetensors`. `decision.readout.template` picks the release's prompt and answer form (`core/server/adapters/readout_<template>.cpp`): set from GLiDE's `prompt_format` and d3's `format_id` (`d3-code-readout-v1`), else given with `--set decision.readout.template=<template>`.
 
@@ -59,14 +91,19 @@ A readout container's `layer_types` is read as its layer schedule as written, so
 | `arch/qwenimageeditplus` | `/v1/images/edits` | Qwen-Image-Edit-2511 (multi-image instruction editing, Qwen2.5-VL ViT encoder, `flow_euler` renorm) |
 | `arch/mossimage` | `/v1/images/*` | MOSS-Image (prompt-to-image, FLUX.2 VAE decoder, BF16 / IQ8R / LoRA) |
 | `arch/krea2` | `/v1/images/*` | Krea 2 Raw & Turbo (IQ8R, text-to-image, instruction editing, registered outfill) |
+| `arch/flux2` | `/v1/images/*` | FLUX.2 [klein] 4B & 9B, base, distilled & finetunes (BF16 / IQ8R / LoRA, text-to-image and up to 10-ref edits) |
 | `arch/flux3` | `/v1/images/*` | FLUX.3 [klein] base & distilled (IQ8R, text-to-image and up to 10-ref edits) |
 | `arch/ideogram46` | `/v1/images/*` | Ideogram 4.6 [dev] (BF16 / IQ8R, text-to-image and up to 4-ref edits, logit-normal 12-step schedule, 2048x2048 default) |
 | `arch/sdxl` | `/v1/images/*` | Stable Diffusion XL & single-file finetunes (Illustrious, NoobAI, Pony) |
 | `arch/anima` | `/v1/images/*` | Anima (BF16) |
+| `arch/zimage` | `/v1/images/*` | Z-Image-Turbo & Z-Image (BF16 / IQ8R / LoRA, text-to-image, FLUX.1 VAE decoder, 8-step Turbo default) |
 | `arch/esrgan`, `realplksr`, `dat`, `kandinskyimagesr` | `/v1/images/edits` | Image filter upscalers: ESRGAN, RealPLKSR, DAT (BF16) and Kandinsky ImageSR 2.0 (BF16 / IQ8R, multi-scale & creativity levels) |
-| `arch/minimaxh3` | `/v1/videos` | MiniMax-H3 & FastH3 (int8/W4A8 DiT, stereo audio, optional 2x latent upscaler, ComfyUI node in `integrations/`) |
+| `arch/seedvr2` | `/v1/images/edits`, `/v1/videos` | SeedVR2 3B one-step restoration of pictures and clips (BF16 / block FP8) |
+| `arch/minimaxh3` | `/v1/videos`, `/v1/images/*` | MiniMax-H3 & FastH3 (int8/W4A8 DiT, stereo audio, optional 2x latent upscaler, ComfyUI node in `integrations/`); MiniMax-H3-Image (int8, text-to-image and up to 16-ref edits, distilled 6-step schedule, 2048x2048 default) |
+| `arch/kandinsky6sr` | `/v1/images/edits`, `/v1/videos` | Kandinsky 6.0 Video SR 2.0 distilled (BF16 restoration: two baked PiFlow steps, NABLA attention, clips & stills) |
 | `arch/ltx2` | `/v1/videos` | LTX-2.5 base & distilled (IQ8R, video + stereo audio, LoRA support) |
 | `arch/wan` | `/v1/videos` | Wan 2.2 TI2V-5B (text-to-video & first-frame I2V, 24 fps MP4, UniPC BH2) |
+| `arch/flashvsr` | `/v1/videos`, `/v1/images/edits` | FlashVSR+ turbo (BF16, streaming one-step video super-resolution) |
 | `arch/breeze` | `/v1/audio/speech`, WS | Breeze-TTS-2 (BF16, 24 kHz mono, streaming + live `/v1/audio/speech/stream`) |
 | `arch/fishomni` | `/v1/audio/speech` | Fish Audio drama-3 (int8, 44.1 kHz mono, speaker tags & voice cloning) |
 | `arch/ming3tts` | `/v1/audio/speech` | Ming-3.0-TTS 0.5B (BF16, 44.1 kHz mono, streaming; preset, IP and designed voices, `instructions`, `language`, zero-shot cloning from `references`; long inputs read 24 words a piece) |
@@ -82,11 +119,30 @@ A readout container's `layer_types` is read as its layer schedule as written, so
 | `arch/nemotron35_embed` | `/v1/embeddings`, `/v1/rerank` | Nemotron-3.5-Embed (1B/8B, text + Pixtral vision) & Rerank 8B |
 | `arch/nomicbert` | `/v1/embeddings` | `nomic-embed-text-v2-moe` (BF16) |
 | `arch/modernbert` | `/v1/embeddings`, `/classify` | ModernBERT encoders and sequence classifiers (BF16) |
-| `arch/qwen3asr_bf16` | `/v1/audio/transcriptions`, `/v1/realtime` | Qwen3-ASR 1.7B (BF16, 30 languages, batch & live WebSocket transcription) |
+| `arch/qwen3asr_bf16` | `/v1/audio/transcriptions`, `/v1/realtime`, `/v1/audio/align` | Qwen3-ASR 1.7B (BF16, 30 languages, batch & live WebSocket transcription); Qwen3-ForcedAligner-0.6B (word times of a known transcript, 11 languages, clips up to 300 s) |
 
 ---
 
 ## Per-Model Notes & Traps
+
+### Poolside Laguna S 2.1 (`laguna`)
+
+The plugin declares the BF16 checkpoint and one IQR form: `data/recipes/laguna-s2.1-iq4r-v4.recipe` quantises the 47 routed layers' experts to IQR-V4, leaving the attention trunk, layer 0, the shared expert, embeddings and head at BF16. That is the large win — the experts are most of the 118B — and the first recipe is uncalibrated (no `$CALIB`), so it is a starting point rather than the measured-quality recipe.
+
+```sh
+build/bin/rad-convert /srv/models/hf/Laguna-S-2.1 \
+  -o laguna-s2.1-iq4r.rad \
+  --recipe data/recipes/laguna-s2.1-iq4r-v4.recipe \
+  --set quantization_config.quant_method=w8a8 \
+  --set quantization_config.fmt=fwht128 \
+  --max-ctx 262144
+```
+
+The checkpoint's `tokenizer.json` uses `(?:\r?\n)+(?!\r?\n)`, a two-codepoint lookahead Radiance's tokenizer regex does not accept. Replace it with `(?:\r?\n)+(?!\r|\n)` and pass the file with `--tokenizer`; copy `tokenizer_config.json`, `special_tokens_map.json` and `chat_template.jinja` beside it so the BOS/EOS ids and chat template are baked.
+
+The DFlash drafter is bundled with `--draft-model /path/to/Laguna-S-2.1-DFlash` and `--max-spec 7` (the trained block is 16, so 1 anchor + up to 15 drafts; a shorter block is valid). It is BF16 and shares the target's embedding and lm_head.
+
+TP 1/2/4/8 splits query heads, experts and the dense layer-0 FFN; the router stays replicated. A calibrated IQR recipe and IQ8R trunk linears are not declared yet and are refused at declare. The full 1M context is a large KV commitment — at `kv-cache-dtype: i8` it is about 96 GiB — so 128K–262K is the practical starting point on four cards.
 
 ### Qwen3-VL (`qwen3vl`)
 Convert BF16 checkpoints with `data/recipes/qwen3vl-32b-w4a8.recipe` (`rad-convert <hf_dir> -o qwen3-vl-32b-w4a8.rad --recipe data/recipes/qwen3vl-32b-w4a8.recipe --max-ctx 262144`). Set `mm-max-patches: 0` in YAML for a text-only deployment; no speculative drafter is paired.
@@ -101,7 +157,7 @@ Convert with `data/recipes/flint-iq8r.recipe`, adding `data/flint-zero-bias.safe
 Its upstream chat template expects structured language-pair turns and rejects plain health-check turns at startup; set `override-chat-template: deploy/chat-templates/gemma3.jinja` and send formatted prompts to `/v1/completions` if needed.
 
 ### DeepSeek-V4.1-Flash (`deepseek41`) & GLM-5.3-Flash (`glm5next`)
-- **DeepSeek-V4.1:** Serve with `placement: expert_tiered`, `kv-cache-dtype: fp8`, `ngram-placement: disk`, `expert-profile: data/deepseek41-expert-profile.json`, and `expert-split` on asymmetric PCIe links.
+- **DeepSeek-V4.1:** Serve with `placement: expert_tiered`, `kv-cache-dtype: fp8`, `ngram-placement: disk`, `expert-profile: data/deepseek41-expert-profile.json`, and `expert-split` on asymmetric PCIe links. For DeepSeek-V4.1-Flash-1214 with vision (`vision-tower-placement: ram`) and native DSpark block speculation (`num-speculative-tokens: 5`, `dspark-walk: "on"`), use `AustinM731/deepseek-v4.1-flash-1214-iq2xxs-vision-dspark` (uniform `IQ2_XXS` routed experts, `IQ4_NL` DSpark/Engram, BF16/F32 vision tower).
 - **GLM-5.3:** Ensure `plugin/glm` is ahead of `libr4d` (`server.kernels: glm,libr4d,libavx,libref`) for fused SwiGLU and int8 MLA kernels. For native serial MTP speculative decoding (`num-speculative-tokens: 3`), use the MTP-enabled container (`AustinM731/glm-5.3-flash-iqr-v4-mtp`, which appends layer 45's 599 `mtp.*` weights to the base IQR-V4 container).
 
 ### Krea 2 Instruction Editing & Outfill (`krea2`)
@@ -110,8 +166,19 @@ Convert with `--set pipeline.krea_reference_encoder=1 --recipe data/recipes/krea
 ### Ideogram 4.6 [dev] (`ideogram46`)
 Convert the diffusers pipeline directory with `rad-convert <Ideogram-4.6-dev> --recipe data/recipes/ideogram-4.6-iq8r.recipe -o ideogram-4.6-dev-iq8r.rad` (or `ideogram-4.6-bf16.recipe`); the converter rewrites the pipeline's value orders into the plugin's (`transformer.radiance_layout = 1`), so a container from an older `rad-convert` is refused. It samples 12 Euler steps without guidance on the release's logit-normal schedule (mean `1.25 + 0.25 ln(px / 512^2)`), and references go to `POST /v1/images/edits` (up to 4, each shrunk to 2048x2048 of area and snapped to 32 px). Serves with `tp: 1` or `tp: 2`. The release's magic-prompt LoRA (a prompt rewriter for the text encoder) is not carried.
 
+### Z-Image (`zimage`)
+Convert the diffusers pipeline directory with `rad-convert <Z-Image-Turbo> --recipe data/recipes/z-image-turbo-iq8r.recipe -o z-image-turbo-iq8r.rad` (or `z-image-turbo-bf16.recipe`); the release stores its DiT and VAE f32, which an unconverted pipeline is refused for. Turbo samples 8 Euler steps without guidance at 1024x1024 by default. The base Z-Image converts the same way and wants `num_inference_steps: 50` and `true_cfg_scale: 4` in each request. LoRAs in ComfyUI's or diffusers' layout load at runtime (`max-lora-rank: 128` for rank-128 files). Serves with `tp: 1` or `tp: 2`.
+
+### Kandinsky 6.0 Video SR (`kandinsky6sr`)
+Convert with `rad-convert <Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers> --recipe data/recipes/kandinsky-6-vsr-bf16.recipe -o kandinsky-6-vsr-2.0-bf16.rad`; the optional latent upscaler is not converted. Serve with `tp: 1`. Pictures are restored in `restoration.tile_side` (512) tiles; a clip's scaled frames must have sides that are multiples of 128 (NABLA's 8x8 latent tiles) and at most that side, and run in windows of up to `restoration.clip_frames` (9) frames. Set either at conversion with `--set`. The K-VAE's temporal `k x 1 x 1` filters run as one GEMM a tap, so they round once a tap where the reference rounds once. NABLA's `vsa_select` and `attn_vsa` rows are in libr4d only, so on other cards startup refuses the model and names those ops.
 ### Wan 2.2 TI2V-5B (`wan`)
 Convert with `rad-convert <Wan2.2-TI2V-5B-Diffusers> --recipe data/recipes/wan-2.2-ti2v-5b-bf16.recipe -o wan-2.2-ti2v-5b-bf16.rad`. Serve with `tp: 1` and `max-num-batched-tokens: 32768`. Emits 24 fps MP4 (`4 * chunks - 3` frames, up to 31 chunks, max 1280x704, sides divisible by 32); pass `input_reference` for first-frame I2V.
+
+### SeedVR2 3B (`seedvr2`)
+Convert ComfyUI-SeedVR2's release as shipped: `rad-convert seedvr2_ema_3b_fp8_e4m3fn.safetensors --add ema_vae_fp16.safetensors --add pos_emb.pt --recipe data/recipes/seedvr2-3b-fp8.recipe --set seedvr2.tile_side=1024 --max-tok 4096 -o seedvr2-3b-fp8.rad` (or `seedvr2-3b-bf16.recipe`). `seedvr2.seed` fixes a still's noise. `--set restoration.clip_frames=N` also restores clips of up to N frames, with `--max-tok` at `58 + rows * (1 + (N + 2) / 4)` for `rows = (tile_side / 16)^2`. Serve with `max-num-batched-tokens` at the `--max-tok` it was converted with.
+
+### FlashVSR+ (`flashvsr`)
+Put the release's `turbo/dit.safetensors`, `turbo/lq_proj_in.safetensors` and `TCDecoder.ckpt` beside the FlashVSR_plus repository's `prompt_tensor/posi_prompt.pth` in one directory and convert it with `rad-convert <dir> --recipe data/recipes/flashvsr-plus-bf16.recipe -o flashvsr-plus-bf16.rad`. A clip on `/v1/videos` runs in windows of 16 frames, each reading the 5 frames before it and carrying the attention cache and decoder state into the next, so the windows join without cross-fades; frames are padded to multiples of 128 px, up to `flashvsr.tile_side` (1024) a side. A picture on `/v1/images/edits` runs as a one-frame clip a tile at a time.
 
 ### EXL3-V3 Plugins (`qwen35_exl3`, `gemma4_exl3`, out-of-tree)
 Target RDNA4 (`exl3i`, `^gfx12`) with the `mad` codebook. The EXL3-V3 kernel, quantiser and architecture plugins (`exl3i`, `exl3quant`, `qwen35_exl3`, `gemma4_exl3`) are maintained out of tree and built against an installed radiance prefix (see [`docs/PLUGIN.md`](PLUGIN.md)).

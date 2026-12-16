@@ -1,0 +1,10 @@
+# seedvr2-3b-bf16.recipe -- SeedVR2 3B (ComfyUI-SeedVR2's E4M3 release) at bf16: arch/seedvr2.
+#
+#   rad-convert seedvr2_ema_3b_fp8_e4m3fn.safetensors --add ema_vae_fp16.safetensors \
+#       --add pos_emb.pt --recipe data/recipes/seedvr2-3b-bf16.recipe \
+#       --set seedvr2.tile_side=1024 --max-tok 4096 -o seedvr2-3b-bf16.rad
+#
+# Every E4M3 value is exact in bf16. The rotary table stays f32; the converter's folded
+# modulations are bf16 values and store as such.
+dit.rope.table                       cast dtype=f32
+*                                    cast dtype=bf16

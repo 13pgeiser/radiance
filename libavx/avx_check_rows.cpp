@@ -31,6 +31,7 @@
 
 #include <cstddef>
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <linux/filter.h>
 #include <linux/io_uring.h>
@@ -102,7 +103,10 @@ bool ngram_init_case(const Lib& lib) {
             ::_exit(3);
         void* inst = nullptr;
         const int a = r->init(bf16, 2, 0, 1, &inst);
+        if (r->fini && inst) r->fini(inst);
+        inst = nullptr;
         const int b = r->init(f32, 2, 0, 1, &inst);
+        if (r->fini && inst) r->fini(inst);
         std::fflush(nullptr);
         ::_exit(a == RAD_OK && b == RAD_OK ? 0 : 1);
     }
@@ -135,6 +139,7 @@ bool ngram_init_case(const Lib& lib) {
     const bool here = ring_probe() == 0;
     void* inst = nullptr;
     const int st = r->init(bf16, 2, 0, 1, &inst);
+    if (r->fini && inst) r->fini(inst);
     const bool right = st == RAD_OK;
     std::printf("  %s, in this process (io_uring %s): %s\n", what, here ? "available" : "refused",
                 right ? "accepted" : "FAIL");
@@ -454,5 +459,165 @@ bool row_ahead_case(const Lib& lib, const std::string& dir, bool verbose) {
     if (!exact || verbose)
         std::printf("    rows wrong %lld/%lld, calls refused %lld/%lld\n", (long long)bad[0],
                     (long long)bad[1], (long long)refused[0], (long long)refused[1]);
+    return pass;
+}
+
+static int count_open_fds() {
+    DIR* d = ::opendir("/proc/self/fd");
+    if (!d) return -1;
+    int n = 0;
+    while (struct dirent* e = ::readdir(d))
+        if (e->d_name[0] != '.') ++n;
+    ::closedir(d);
+    return n;
+}
+
+/* Repeated init -> mmap -> gather (with read-ahead) -> fini -> munmap cycles alternating two
+ * distinct files: verifies that avx_fini_ngram closes the O_DIRECT fd and unmaps the RowCache
+ * (no FD leak across reloads) and that reusing the same VA never aliases the previous file. */
+bool row_lifecycle_case(const Lib& lib, const std::string& dir, bool verbose) {
+    const char* what = "embed_lookup_q init/fini lifecycle";
+    const RadKernelInfo* r = lib.row("embed_lookup_q");
+    if (!r || !r->init || !r->fini || !r->launch) {
+        std::printf("  %s: row missing init/fini/launch\n", what);
+        return false;
+    }
+    if (const int e = ring_probe()) {
+        std::printf("  %s: SKIPPED -- %s\n", what,
+                    e == ENOMEM ? kRingMemory
+                                : (std::string("io_uring is unavailable here (") +
+                                   std::strerror(e) + ")").c_str());
+        return true;
+    }
+    constexpr int64_t n = 40, V = 4096, M = 64;
+    const size_t bytes = (size_t)(V * n);
+    const float scale = 0.5f;
+    uint16_t lut[256];
+    for (int b = 0; b < 256; ++b) lut[b] = rad_f32_to_bf16(rad_fp8e4m3_to_f32((uint8_t)b) * scale);
+
+    std::string paths[2];
+    std::vector<uint8_t> data[2];
+    for (int f = 0; f < 2; ++f) {
+        paths[f] = dir + "/rad-avx-check-life.XXXXXX";
+        const int fd = ::mkostemp(paths[f].data(), O_CLOEXEC);
+        if (fd < 0) {
+            for (int k = 0; k < f; ++k) ::unlink(paths[k].c_str());
+            std::printf("  %s: mkostemp failed\n", what);
+            return false;
+        }
+        data[f].resize(bytes);
+        uint64_t x = f == 0 ? 0x1111222233334444ull : 0xaaaabbbbccccddddull;
+        for (size_t i = 0; i < bytes; ++i) {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            /* Keep finite E4M3 codes (avoid 0x7f / 0xff NaN). */
+            uint8_t v = (uint8_t)(x & 0x7eu);
+            data[f][i] = f == 0 ? v : (uint8_t)(v | 0x80u);
+        }
+        size_t off = 0;
+        while (off < bytes) {
+            const ssize_t w = ::write(fd, data[f].data() + off, bytes - off);
+            if (w <= 0) {
+                ::close(fd);
+                for (int k = 0; k <= f; ++k) ::unlink(paths[k].c_str());
+                std::printf("  %s: write failed\n", what);
+                return false;
+            }
+            off += (size_t)w;
+        }
+        ::close(fd);
+    }
+
+    /* Probe O_DIRECT support once; skip if filesystem refuses O_DIRECT. */
+    {
+        const int dfd = ::open(paths[0].c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+        if (dfd < 0) {
+            ::unlink(paths[0].c_str());
+            ::unlink(paths[1].c_str());
+            std::printf("  %s: SKIPPED -- %s has no O_DIRECT\n", what, dir.c_str());
+            return true;
+        }
+        ::close(dfd);
+    }
+
+    const int fds_before = count_open_fds();
+    int64_t bad = 0, failed = 0;
+
+    auto tensor = [](void* p, uint32_t dt, std::initializer_list<int64_t> shape) {
+        RadTensor t{};
+        t.data = p;
+        t.dtype = dt;
+        t.rank = (uint32_t)shape.size();
+        int i = 0;
+        for (int64_t s : shape) t.shape[i++] = s;
+        int64_t st = 1;
+        for (int k = (int)t.rank - 1; k >= 0; --k) { t.stride[k] = st; st *= t.shape[k]; }
+        return t;
+    };
+
+    RadParam init_p[2]{};
+    init_p[0].key = "n_embd"; init_p[0].kind = RAD_P_INT; init_p[0].ival = n;
+    init_p[1].key = "dtype";  init_p[1].kind = RAD_P_STR; init_p[1].sval = "bf16";
+
+    for (int cyc = 0; cyc < 8; ++cyc) {
+        const int f = cyc & 1;
+        const int fd = ::open(paths[f].c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) { ++failed; break; }
+        void* map = ::mmap(nullptr, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (map == MAP_FAILED) { ++failed; break; }
+
+        void* inst = nullptr;
+        if (r->init(init_p, 2, 0, 1, &inst) != RAD_OK || !inst) {
+            ::munmap(map, bytes);
+            ++failed;
+            break;
+        }
+
+        std::thread worker([&] {
+            std::vector<int32_t> ids(M), ahead(M);
+            for (int64_t m = 0; m < M; ++m) {
+                ids[(size_t)m] = (int32_t)((cyc * 37 + m * 13) % V);
+                ahead[(size_t)m] = (int32_t)((cyc * 37 + (m + M) * 13) % V);
+            }
+            uint16_t sc = rad_f32_to_bf16(scale);
+            std::vector<uint16_t> out((size_t)(M * n), 0xdead);
+            std::vector<RadTensor> ts = {
+                tensor(ids.data(), RAD_I32, {M}),
+                tensor(map, RAD_F8E4M3, {V, n}),
+                tensor(&sc, RAD_BF16, {1}),
+                tensor(out.data(), RAD_BF16, {M, n}),
+                tensor(ahead.data(), RAD_I32, {M})
+            };
+            RadParam ps[3]{};
+            ps[0].key = "M";       ps[0].kind = RAD_P_INT; ps[0].ival = M;
+            ps[1].key = "n_embd";  ps[1].kind = RAD_P_INT; ps[1].ival = n;
+            ps[2].key = "n_vocab"; ps[2].kind = RAD_P_INT; ps[2].ival = V;
+            RadArgs a{};
+            a.t = ts.data(); a.n_t = (int)ts.size();
+            a.p = ps; a.n_p = 3;
+            a.rank = 0; a.world_size = 1;
+            a.instance = inst;
+            if (r->launch(&a, nullptr) != RAD_OK) { ++failed; return; }
+            for (int64_t m = 0; m < M; ++m) {
+                const uint8_t* row = data[f].data() + (size_t)ids[(size_t)m] * (size_t)n;
+                for (int64_t i = 0; i < n; ++i)
+                    if (out[(size_t)(m * n + i)] != lut[row[i]]) { ++bad; break; }
+            }
+        });
+        worker.join();
+        r->fini(inst);
+        ::munmap(map, bytes);
+    }
+
+    ::unlink(paths[0].c_str());
+    ::unlink(paths[1].c_str());
+    const int fds_after = count_open_fds();
+    const bool fd_ok = fds_before < 0 || fds_after <= fds_before;
+    const bool pass = bad == 0 && failed == 0 && fd_ok;
+    std::printf("  %s in %s: 8 alternating cycles, rows wrong %lld, failed %lld, fds %d -> %d %s\n",
+                what, dir.c_str(), (long long)bad, (long long)failed, fds_before, fds_after,
+                pass ? "ok" : "FAIL");
+    if (!pass && verbose)
+        std::printf("    expected fds_after <= fds_before and zero wrong/failed rows\n");
     return pass;
 }

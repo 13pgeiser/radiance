@@ -52,12 +52,17 @@ set(R4D_UNITS
   # A DFlash2 drafter's sliding window at head_dim 128, 8 queries per KV head (Qwen4-35B-A3B's,
   # 16 over 2), windowed decode and prefill.
   "r4d_attn_paged_h128_gqa8w|"
+  # The same drafter at TP4: 4 queries per replicated KV head.
+  "r4d_attn_paged_h128_gqa4w|"
   # One query head per KV head at 128 wide: plain MHA, the Unlimited-OCR decoder (10 over 10).
   # Both legs, prefill and decode; see the file's header for why it is not a drafter-shaped unit.
   "r4d_attn_paged_h128_gqa1|"
   # Eight queries per KV head, one body instantiated at head_dim 256 (the routed 35B-A3B) and 128
   # (MiniCPM5-2B).
   "r4d_attn_paged_gqa8|"
+  # Nine queries per KV head at head_dim 128, sliding window: Laguna S 2.1's SWA layers and its
+  # DFlash drafter (72 over 8, window 512); 18 warps keep the prefill block at 32 query positions.
+  "r4d_attn_paged_h128_gqa9w|"
   # The gqa12, gqa4 and gqa6_bs4 units set the ratio and include the parameterised body above.
   # gqa12, head_dim 256: Qwen3.8-Flash-Next's QSA layers (24 query heads over 2).
   "r4d_attn_paged_h256_gqa12|"
@@ -70,6 +75,7 @@ set(R4D_UNITS
   # one or two (16 query heads over 2).
   "r4d_attn_paged_h256_gqa4_bs4|"
   "r4d_attn_paged_h256_gqa8_bs4|"
+  "r4d_attn_qsa_pair_i8|"
   # head_dim 128/256 and 512 at 1, 2, 4 or 8 queries per KV head with any window: Gemma 4's sliding
   # (h256/gqa2, window 1024) and full (h512, gqa 8 at TP1/TP2) layers and Unlimited-OCR's h128 MHA
   # decoder. One kernel per geometry covers every q_len and reads q at any row pitch
@@ -83,7 +89,10 @@ set(R4D_UNITS
   # Seven queries per KV head at head_dim 128: Nanbeige4.3-33B (56 over 8). Seven divides neither
   # 384 nor 64, so the unit runs 21 warps and caps a decode workgroup at 63 rows; see its header.
   "r4d_attn_paged_h128_gqa7|"
+  # Six queries per KV head at head_dim 128: Nanbeige4.3-3B (48 over 8) and its DFlash2 drafter.
+  "r4d_attn_paged_h128_gqa6|"
   "r4d_attn_vit_h72_bf16|"
+  "r4d_attn_embed_h64_bf16|"
   # An encoder's dense attention (bidirectional, GQA in the workgroup, a two-sided window) and
   # the small ops around it: act_mul, seg_mean, qk_norm_rope with a v norm, the f32 widening.
   "r4d_attn_dense_bf16|"
@@ -169,6 +178,7 @@ set(R4D_UNITS
   "r4d_dflash_conv_fused|"
   "r4d_gram_accum|"
   "r4d_qsa_score_bf16|"
+  "r4d_qsa_score_h16_bf16|"
   "r4d_qsa_work_bkey_tail_bf16|"
   "r4d_model_bf16|"
   # The windowed no-repeat-ngram ban: one block a row over the row's history.
@@ -217,6 +227,7 @@ set(R4D_UNITS
   "r4d_qsa_work_pool_tail_bf16|"
   "r4d_engram_bf16|"
   "r4d_ihc_bf16|"
+  "r4d_ar_ihc_junction|"
   "r4d_dfly|"
   "r4d_idx_util|"
 )

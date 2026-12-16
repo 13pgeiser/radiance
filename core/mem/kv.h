@@ -297,6 +297,17 @@ public:
     void note_stream_traffic(int64_t misses, int64_t bytes) {
         stream_.note_traffic(misses, bytes);
     }
+    void set_stream_gate(int32_t group, bool open) const { stream_.set_covered_gate(group, open); }
+    bool stream_gate(int32_t group) const                { return stream_.covered_gate(group); }
+    bool stream_identity(int32_t group) const            { return stream_.identity_intact(group); }
+    void reset_stream_identity(int32_t group) const      { stream_.reset_identity(group); }
+    void note_stream_past_ring(int32_t group, int parity, bool past) const {
+        stream_.note_stream_past_ring(group, parity, past);
+    }
+    bool stream_past_ring(int32_t group, int parity) const {
+        return stream_.stream_past_ring(group, parity);
+    }
+    void break_stream_identity(int32_t group)            { stream_.break_identity(group); }
     int     carve(Pool& kv_pool);
 
     const std::vector<KVGroupPlan>& plans() const { return plans_; }
@@ -656,13 +667,11 @@ public:
      *
      * Enqueued on `s`, so stream order puts a save after the step that produced the state and a
      * restore before the step that reads it. One pitched copy per stateful group, converting where
-     * the group is narrowed (checkpoint_dtype). RAD_E_INVAL on a bad slot or an unknown sequence.
-     * When `host_buf` is non-null (disk-backed staging), the rank reads/writes
-     * `host_buf + ck_rank_off_` instead of `ck_store_->at(ck_slot)`. */
+     * the group is narrowed (checkpoint_dtype). RAD_E_INVAL on a bad slot or an unknown sequence. */
     int checkpoint_save(const int32_t* state_slots, int n_slots, int32_t ck_slot, RadStream s,
-                        const std::vector<int32_t>* win = nullptr, void* host_buf = nullptr);
+                        const std::vector<int32_t>* win = nullptr);
     int checkpoint_restore(const int32_t* state_slots, int n_slots, int32_t ck_slot, RadStream s,
-                           const std::vector<int32_t>* win = nullptr, void* host_buf = nullptr);
+                           const std::vector<int32_t>* win = nullptr);
     /* checkpoint_save into memory the store does not own: a handoff's parcel (core/mem/parcel.h),
      * whose snapshot is laid out as a store slot is. `slot_base` is the whole slot's first byte
      * (pinned host memory, at least every rank's shard long); this rank writes its shard where it
@@ -708,9 +717,8 @@ public:
      * on `s`: the layers a step with a checkpoint inside it left alone. */
     int     checkpoint_stage_rest(const int32_t* state_slots, int n_slots, RadStream s,
                                   const std::function<bool(size_t, int64_t)>& skip);
-    /* The stage into checkpoint slot `ck` (or `host_buf + ck_rank_off_` when staged for disk), as
-     * one copy on `s`. */
-    int     checkpoint_stage_out(int32_t ck, RadStream s, void* host_buf = nullptr);
+    /* The stage into checkpoint slot `ck`, as one copy on `s`. */
+    int     checkpoint_stage_out(int32_t ck, RadStream s);
 
     /* ---------------- window snapshots (the sliding-window half of a prefix hit) ----------------
      * A WINDOW group keeps only the blocks its window can still read, so the prefix cache's block
@@ -764,7 +772,7 @@ private:
     /* One traversal serving both checkpoint directions; see checkpoint_save. `ck` is this rank's
      * shard of the slot; `ck_slot` only names it in messages (-1 for memory outside the store). */
     int checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t ck_slot, bool save,
-                        RadStream s, const std::vector<int32_t>* win, void* host_buf);
+                        RadStream s, const std::vector<int32_t>* win);
     int checkpoint_copy_at(char* ck, const int32_t* state_slots, int n_slots, int32_t ck_slot,
                            bool save, RadStream s, const std::vector<int32_t>* win);
 

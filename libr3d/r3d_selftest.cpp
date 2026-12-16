@@ -69,7 +69,9 @@
 
 #define NELEM(a) ((int)(sizeof(a) / sizeof((a)[0])))
 static int g_fail = 0;
-static void* g_h = nullptr;   /* the plugin, opened by main */
+static void* g_h = nullptr;      /* the plugin, opened by main */
+static void* g_h_gen = nullptr;  /* sibling libgeneric.so, when present */
+static void* g_h_ref = nullptr;  /* sibling libref.so, when present (shared op schemas) */
 static int g_skip = 0;
 static const char* g_case = nullptr;
 static const char* g_plugin = nullptr;
@@ -79,11 +81,40 @@ static int (*P_count)(void) = nullptr;
 static const RadKernelInfo* (*P_at)(int) = nullptr;
 static int (*P_scount)(void) = nullptr;
 static const RadOpSchema* (*P_sat)(int) = nullptr;
+static int (*P_gen_count)(void) = nullptr;
+static const RadKernelInfo* (*P_gen_at)(int) = nullptr;
+static int (*P_ref_scount)(void) = nullptr;
+static const RadOpSchema* (*P_ref_sat)(int) = nullptr;
 
 static int rows() { return P_count ? P_count() : 0; }
 static const RadKernelInfo* row_at(int i) { return P_at ? P_at(i) : nullptr; }
 static int schemas() { return P_scount ? P_scount() : 0; }
 static const RadOpSchema* schema_at(int i) { return P_sat ? P_sat(i) : nullptr; }
+
+static void* sym_r3d_or_gen(const char* sym) {
+    if (!sym) return nullptr;
+    if (void* p = dlsym(g_h, sym)) return p;
+    if (g_h_gen && !std::strncmp(sym, "r3d_", 4)) {
+        const std::string gsym = std::string("gen_") + (sym + 4);
+        if (void* p = dlsym(g_h_gen, gsym.c_str())) return p;
+    }
+    return nullptr;
+}
+
+static const RadKernelInfo* find_row_any(const char* name) {
+    if (!name) return nullptr;
+    for (int i = 0; i < rows(); ++i) {
+        const RadKernelInfo* r = row_at(i);
+        if (r && r->name && !std::strcmp(r->name, name)) return r;
+    }
+    if (P_gen_count && P_gen_at) {
+        for (int i = 0; i < P_gen_count(); ++i) {
+            const RadKernelInfo* r = P_gen_at(i);
+            if (r && r->name && !std::strcmp(r->name, name)) return r;
+        }
+    }
+    return nullptr;
+}
 
 /* printf into a string, as the loader builds its messages. */
 static std::string fmt(const char* f, ...) {
@@ -115,6 +146,12 @@ static const RadOpSchema* find_schema(const char* op) {
     for (int i = 0; i < schemas(); ++i) {
         const RadOpSchema* s = schema_at(i);
         if (s && s->op && !std::strcmp(s->op, op)) return s;
+    }
+    if (P_ref_scount && P_ref_sat) {
+        for (int i = 0; i < P_ref_scount(); ++i) {
+            const RadOpSchema* s = P_ref_sat(i);
+            if (s && s->op && !std::strcmp(s->op, op)) return s;
+        }
     }
     return nullptr;
 }
@@ -206,10 +243,11 @@ static void check_table() {
             if (!k->layout || !k->relayout || vocab != (k->unrelayout != nullptr))
                 fail("row '%s' lacks its packed weight hooks", k->name);
         } else if (!std::strcmp(k->name, "hc_read_e4m3") || !std::strcmp(k->name, "mtp_enter_e4m3") ||
-                   !std::strcmp(k->name, "hc_write_read_e4m3")) {
-            /* libhalo's E4M3 mixing / fc weights (r3dh_hc_layout.cpp): a reversible row geometry. */
+                   !std::strcmp(k->name, "hc_write_read_e4m3") ||
+                   !std::strcmp(k->name, "conv2d_nhwc_bf16")) {
+            /* Reversible layout hooks (libhalo E4M3 mixing / tap-major NHWC conv2d). */
             if (!k->layout || !k->relayout || !k->unrelayout)
-                fail("row '%s' lacks its E4M3 weight hooks", k->name);
+                fail("row '%s' lacks its reversible weight hooks", k->name);
         } else if ((k->layout && !joined) || (k->layout && !k->relayout) || (k->relayout && !joined)
                    || (k->relayout && !k->layout)
                    || (k->unrelayout && 0 != std::strcmp(k->name, "moe_gemm_w4nl"))) {
@@ -624,6 +662,10 @@ static void check_shapes() {
                           PI("causal", 0), PI("window", 2048), PS("q_dtype", "bf16"),
                           PS("kv_dtype", "i8"), PI("n_head", 32), PI("max_seqs", 8),
                           PI("max_ctx", 262144) } },
+        { "attn_paged", { PI("q_len", 4), PI("head_dim", 128), PI("gqa", 8), PI("block_size", 16),
+                  PI("causal", 1), PI("window", 2048), PS("q_dtype", "bf16"),
+                  PS("kv_dtype", "i8"), PI("n_head", 16), PI("max_seqs", 1),
+                  PI("max_ctx", 132096) } },
         { "row_topk", { PI("M", 1792), PI("N", 130560), PI("R", 16), PS("dtype", "bf16") } },
         { "sample_argmax", { PI("M", 2048), PI("n_vocab", 130560) } },
         { "sample_temp", { PI("M", 2048), PI("n_vocab", 130560) } },
@@ -4138,7 +4180,7 @@ static void check_rope_numerics() {
     skip("built without HIP: rope is not run");
 #else
     using namespace moenum;
-    auto fn = (Launch)dlsym(g_h, "r3d_rad_rope");
+    auto fn = (Launch)sym_r3d_or_gen("r3d_rad_rope");
     if (!fn) { fail("r3d_rad_rope is missing"); return; }
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
@@ -4225,11 +4267,7 @@ static void check_rope_cache_numerics() {
     const long long width = (n_head + 2 * nkv) * hd;
     int nc = 0, nfail = 0;
     for (const Case& c : cases) {
-        const RadKernelInfo* k = nullptr;
-        for (int i = 0; i < rows() && !k; ++i) {
-            const RadKernelInfo* r = row_at(i);
-            if (r && r->name && !std::strcmp(r->name, c.row)) k = r;
-        }
+        const RadKernelInfo* k = find_row_any(c.row);
         char what[128];
         std::snprintf(what, sizeof(what), "%s %s ladder %s rotary_dim %lld", c.row, c.mode,
                       c.lad ? c.lad : "absent", c.rot);
@@ -4283,11 +4321,7 @@ static void check_rope_yarn_numerics() {
     skip("built without HIP: rope YaRN is not run");
 #else
     using namespace moenum;
-    const RadKernelInfo* k = nullptr;
-    for (int i = 0; i < rows() && !k; ++i) {
-        const RadKernelInfo* r = row_at(i);
-        if (r && r->name && !std::strcmp(r->name, "rope_bf16")) k = r;
-    }
+    const RadKernelInfo* k = find_row_any("rope_bf16");
     if (!k || !k->launch || !k->init || !k->fini) { fail("rope_bf16 or its init is missing"); return; }
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
@@ -4429,7 +4463,7 @@ static void check_rope_table_numerics() {
     skip("built without HIP: rope_table is not run");
 #else
     using namespace moenum;
-    auto fn = (Launch)dlsym(g_h, "r3d_rad_rope_table");
+    auto fn = (Launch)sym_r3d_or_gen("r3d_rad_rope_table");
     if (!fn) { fail("r3d_rad_rope_table is missing"); return; }
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
@@ -4893,7 +4927,7 @@ static void check_rope_mc_numerics() {
     skip("built without HIP: rope_mc is not run");
 #else
     using namespace moenum;
-    auto fn = (Launch)dlsym(g_h, "r3d_rad_rope_mc");
+    auto fn = (Launch)sym_r3d_or_gen("r3d_rad_rope_mc");
     if (!fn) { fail("r3d_rad_rope_mc is missing"); return; }
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
@@ -5054,7 +5088,7 @@ static void check_gated_had_g128_numerics() {
     if (!k || !k->launch) { fail("the row gated_had_quant_i8g_g128_bf16 is missing"); return; }
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
-    auto sfn = (Launch)dlsym(g_h, "r3d_rad_silu_mul");
+    auto sfn = (Launch)sym_r3d_or_gen("r3d_rad_silu_mul");
     auto qfn = (Launch)dlsym(g_h, "r3d_rad_had_quant_act_i8g");
     if (!sfn || !qfn) { fail("r3d_rad_silu_mul / r3d_rad_had_quant_act_i8g is missing"); return; }
     StLcg32 rng(0x9E37u); auto rnd = [&]() { return rng.next_u16_sym(); };
@@ -5162,11 +5196,7 @@ static void check_rope_axial_numerics() {
     skip("built without HIP: rope axial is not run");
 #else
     using namespace moenum;
-    const RadKernelInfo* k = nullptr;
-    for (int i = 0; i < rows() && !k; ++i) {
-        const RadKernelInfo* r = row_at(i);
-        if (r && r->name && !std::strcmp(r->name, "rope_axial_bf16")) k = r;
-    }
+    const RadKernelInfo* k = find_row_any("rope_axial_bf16");
     if (!k || !k->launch) { fail("rope_axial_bf16 is missing"); return; }
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
@@ -5572,7 +5602,7 @@ static void check_mul_weight_numerics() {
     skip("built without HIP: mul_weight is not run");
 #else
     using namespace moenum;
-    auto fn = (Launch)dlsym(g_h, "r3d_rad_mul_weight");
+    auto fn = (Launch)sym_r3d_or_gen("r3d_rad_mul_weight");
     if (!fn) { fail("r3d_rad_mul_weight is missing"); return; }
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
@@ -6561,7 +6591,7 @@ static void check_gated_had_numerics() {
 #else
     using namespace moenum;
     auto ffn = (Launch)dlsym(g_h, "r3d_rad_gated_had_quant_i8g");
-    auto sfn = (Launch)dlsym(g_h, "r3d_rad_silu_mul");
+    auto sfn = (Launch)sym_r3d_or_gen("r3d_rad_silu_mul");
     auto qfn = (Launch)dlsym(g_h, "r3d_rad_had_quant_act_i8g");
     if (!ffn || !sfn || !qfn) { fail("a gated / int8 entry point is missing"); return; }
     int ndev = 0;
@@ -6603,7 +6633,7 @@ static void check_gated_had_mg_numerics() {
 #else
     using namespace moenum;
     auto ffn = (Launch)dlsym(g_h, "r3dh_rad_gated_had_quant_i8g");
-    auto sfn = (Launch)dlsym(g_h, "r3d_rad_silu_mul");
+    auto sfn = (Launch)sym_r3d_or_gen("r3d_rad_silu_mul");
     auto qfn = (Launch)dlsym(g_h, "r3d_rad_had_quant_act_i8g");
     if (!ffn || !sfn || !qfn) { fail("a gated / int8 entry point is missing"); return; }
     int ndev = 0;
@@ -7124,6 +7154,9 @@ static void check_attn_decode_h256_i8() {
         { "attn_decode_h128_gqa4_i8", 4, 8, 1, nullptr, false, 1024, 128 },
         { "attn_decode_h128_gqa4_i8", 4, 5, 0, nullptr, false, 0, 128 },
         { "attn_decode_h128_gqa4_i8", 4, 8, 0, nullptr, false, 0, 128 },
+        { "attn_decode_h128_gqa8w_i8", 8, 1, 1, nullptr, false, 1, 128 },
+        { "attn_decode_h128_gqa8w_i8", 8, 4, 1, nullptr, false, 2048, 128 },
+        { "attn_decode_h128_gqa8w_i8", 8, 8, 1, nullptr, false, 31, 128 },
         { "attn_qrow_decode_h256_gqa2_bf16kv", 2, 1, 1, nullptr, true, 1024 },
         { "attn_qrow_decode_h256_gqa2_bf16kv", 2, 16, 1, nullptr, true, 1024 },
         { "attn_qrow_decode_h256_gqa2_i8", 2, 1, 1, nullptr, false, 1024 },
@@ -8076,10 +8109,15 @@ static void check_gemm_nt_bias_numerics() {
             const float u = 0.7978845608028654f * (t + 0.044715f * t * t * t);
             return 0.5f * t * (1.0f + std::tanh(u));
         }
+        if (act == 3) return t < 0.0f ? 0.2f * t : t;
+        if (act == 4) return t * std::tanh(t > 20.0f ? t : std::log1p(std::exp(t)));
+        if (act == 5) return 1.0f / (1.0f + std::exp(-t));
+        if (act == 6) return t < 0.0f ? 0.01f * t : t;
         return t;
     };
-    const struct { const char* act; int code; } acts[3] = { { "none", 0 }, { "gelu", 1 },
-                                                           { "gelu_tanh", 2 } };
+    const struct { const char* act; int code; } acts[7] = {
+        { "none", 0 }, { "gelu", 1 }, { "gelu_tanh", 2 }, { "lrelu", 3 }, { "mish", 4 },
+        { "sigmoid", 5 }, { "lrelu001", 6 } };
     const long long geom[3][3] = { { 3, 64, 64 }, { 17, 130, 200 }, { 130, 257, 72 } };
     for (int gi = 0; gi < 3; ++gi) {
         const long long M = geom[gi][0], N = geom[gi][1], K = geom[gi][2];
@@ -8093,7 +8131,7 @@ static void check_gemm_nt_bias_numerics() {
             biasb[(size_t)n] = rnd(1.0f);
             biasf[(size_t)n] = bf16_to_f32(biasb[(size_t)n]) * 0.5f;
         }
-        for (int ai = 0; ai < 3; ++ai)
+        for (int ai = 0; ai < 7; ++ai)
             for (int b32 = 0; b32 < 2; ++b32)
                 for (int with_res = 0; with_res < 2; ++with_res)
                     for (int inplace = 0; inplace < (with_res ? 2 : 1); ++inplace) {
@@ -8144,7 +8182,25 @@ static void check_gemm_nt_bias_numerics() {
                                     if (ga >= 0x7f80) ++nan; else ++worse;
                                     continue;
                                 }
-                                const int d = std::abs(ga - ra);
+                                int d = std::abs(ga - ra);
+                                /* The accumulator's order may put the pre-activation one bf16 ulp
+                                 * from the mirror's. An activation whose slope is not a power of
+                                 * two near zero (lrelu's 0.2, mish's ~0.6) carries that ulp into a
+                                 * lower binade as two, so a code within one ulp of the activation
+                                 * of a neighbouring pre-activation counts as one ulp. */
+                                if (d > 1 && acts[ai].code && !with_res) {
+                                    const float bv2 = b32 ? biasf[(size_t)n]
+                                                          : bf16_to_f32(biasb[(size_t)n]);
+                                    const uint16_t pre = f32_to_bf16((float)acc + bv2);
+                                    for (int dl = -1; dl <= 1 && d > 1; dl += 2) {
+                                        const uint16_t nb = (uint16_t)(pre + dl);
+                                        const uint16_t r2 = f32_to_bf16(
+                                            actf(acts[ai].code, bf16_to_f32(nb)));
+                                        if ((r2 >> 15) == (got >> 15) &&
+                                            std::abs(ga - (int)(r2 & 0x7fffu)) <= 1)
+                                            d = 1;
+                                    }
+                                }
                                 if (d == 1) ++off1; else if (d > 1) ++worse;
                             }
                         if (nan == 0 && worse == 0 && off1 * 1000 <= M * N)
@@ -8910,7 +8966,7 @@ static void check_kv_store_i8_numerics() {
     skip("built without HIP: not run");
 #else
     using namespace moenum;
-    auto fn = (Launch)dlsym(g_h, "r3d_rad_kv_store_i8");
+    auto fn = (Launch)sym_r3d_or_gen("r3d_rad_kv_store_i8");
     if (!fn) { fail("r3d_rad_kv_store_i8 is missing"); return; }
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) { skip("no device visible"); return; }
@@ -9593,6 +9649,21 @@ int main(int argc, char** argv) {
     if (!P_count || !P_at || !P_scount || !P_sat) {
         std::fprintf(stderr, "r3d_selftest: %s is not a kernel plugin\n", path);
         return 2;
+    }
+    {
+        const std::string p(path);
+        const size_t sl = p.find_last_of('/');
+        const std::string dir = sl == std::string::npos ? std::string() : p.substr(0, sl + 1);
+        g_h_gen = dlopen((dir + "libgeneric.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (g_h_gen) {
+            P_gen_count = (int (*)(void))dlsym(g_h_gen, "rad_kernel_count");
+            P_gen_at    = (const RadKernelInfo* (*)(int))dlsym(g_h_gen, "rad_kernel_at");
+        }
+        g_h_ref = dlopen((dir + "libref.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (g_h_ref) {
+            P_ref_scount = (int (*)(void))dlsym(g_h_ref, "rad_kernel_schema_count");
+            P_ref_sat    = (const RadOpSchema* (*)(int))dlsym(g_h_ref, "rad_kernel_schema_at");
+        }
     }
 
     if (g_perfrgs > 0) { router_perf_main(g_perfrgs); return 0; }

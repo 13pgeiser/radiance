@@ -532,6 +532,16 @@ inline RadNameMap map_base(const char* declared, int mode) {
     return m;
 }
 
+/* Columns [first, first + cols) of one checkpoint matrix (RAD_MAP_COLS). */
+inline int map_cols(RadBuilder* b, const char* declared, const char* src, int first, int64_t cols) {
+    RadNameMap m = map_base(declared, RAD_MAP_COLS);
+    m.n_src = 1;
+    m.src[0] = src;
+    m.src_index[0] = first;
+    m.src_rows[0] = cols;
+    return rad_decl_name_map(b, &m);
+}
+
 /* Row ranges of checkpoint tensors joined along dim 0 (RAD_MAP_ROWS): each piece is (source,
  * first row, rows). */
 struct RowPiece { const char* src; int first; int64_t rows; };
@@ -976,6 +986,13 @@ struct Geom {
     /* --kv-host-tokens (RadBuildCtx::kv_host_tokens), 0 when not set: the streamed group's id
      * space is this in whole blocks when that is under max_seqs x max_ctx (kv_resolve_declare). */
     int64_t kv_host_tokens = 0;
+    /* The layers the streamed group binds, as far as the architecture can count them before it
+     * binds them; 0 when it does not say. kv_resolve_declare lets the ring's ceiling reach
+     * `blocks / kv_stream_layers`, the depth the one-layer stage already reserves (the group's
+     * allocation is max(ring, stage), core/kvstream/plan.h), so the engine can carve a ring that
+     * deep for no VRAM. An undercount only declares a higher ceiling, which the engine clamps to
+     * the real stage; an overcount only lowers the free ring. */
+    int64_t kv_stream_layers = 0;
     int     max_spec   = 0;
     /* Most rows the sampler can want in one step: one per sequence, or one per draft position per
      * sequence at a speculative verify. Bounds the logits buffer (at a 248K vocab, 63 MiB rather
@@ -1493,14 +1510,23 @@ inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
     }
 
     int s;
-    /* The attention world (see Geom::attn_world): the world itself when it is at most the KV head
-     * count or a multiple of it, else the largest multiple below it, with the ranks past it
-     * attention-zero. */
+    /* The attention world (see Geom::attn_world): the world itself when it splits both head
+     * counts (at most the KV head count and dividing it, or a multiple of it) and divides the
+     * query heads; else the largest world below it that does, with the ranks past it
+     * attention-zero. Three ranks over two KV heads attend on two; six over two KV heads and
+     * sixteen query heads, which six does not divide, attend on four. */
     g.attn_world = g.world;
     g.attn_rank  = g.rank;
     g.attn_zero  = false;
-    if (attn_world_ok && g.world > g.n_head_kv_all && g.world % g.n_head_kv_all != 0) {
-        g.attn_world = (int)(g.n_head_kv_all * (g.world / g.n_head_kv_all));
+    auto attn_fits = [&](int aw) {
+        const int64_t kv = g.n_head_kv_all;
+        const bool kv_ok = aw <= kv ? kv % aw == 0 : aw % kv == 0;
+        return kv_ok && g.n_head_all % aw == 0;
+    };
+    if (attn_world_ok && g.n_head_kv_all > 0 && !attn_fits(g.world)) {
+        int aw = g.world - 1;
+        while (aw > 1 && !attn_fits(aw)) --aw;
+        g.attn_world = aw;
         g.attn_zero  = g.rank >= g.attn_world;
         g.attn_rank  = g.attn_zero ? g.attn_world - 1 : g.rank;
         fprintf(stderr, "radiance: world_size = %d over n_head_kv = %lld: attention on %d rank(s), "
@@ -1651,7 +1677,12 @@ inline rad_op kv_resolve_declare(RadBuilder* b, const Geom& g, rad_kvgroup kv, r
     if (bs <= 0 || bbytes <= 0 || blocks <= 0) return 0;
     const int64_t ring  = g.kv_resident > 0 ? (g.kv_resident + bs - 1) / bs : 0;
     const int64_t step  = g.max_seqs * (1 + (g.max_spec > 0 ? g.max_spec : 0)) * sel_pitch;
-    const int64_t want  = ring > 0 && step > ring ? step : ring;
+    int64_t want        = ring > 0 && step > ring ? step : ring;
+    /* The free ring: as deep as the one-layer stage the group carves beside it (Geom::
+     * kv_stream_layers). The engine raises --kv-resident to it (kvstream_ring) but never past
+     * this declaration. */
+    if (want > 0 && g.kv_stream_layers > 0 && blocks / g.kv_stream_layers > want)
+        want = blocks / g.kv_stream_layers;
     const int64_t slots = want > 0 && want < blocks ? want : blocks;
     const rad_op op = RAD_OP(b, "kv_resolve",
                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("blocks", blocks),

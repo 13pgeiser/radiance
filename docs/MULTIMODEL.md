@@ -11,7 +11,7 @@ Radiance serves multiple models from one process behind one port (`radiance --co
   - *Fixed* memory is a model's weights, activations and minimum KV floor.
   - *Flex* memory is extra KV cache beyond the floor; the fleet shrinks flex pools before evicting another resident model, allowing multiple smaller models to share a card simultaneously.
 - **Parking & eviction:** When a requested model needs VRAM held by an idle model, the fleet either **parks** the idle model (moving weights to host RAM or `memory.disk-tier` for fast restore) or **unloads** it.
-- **Fault isolation:** If a worker faults during load or serving, it is marked failed and unloaded while other models continue serving.
+- **Fault isolation:** If a worker faults during load or serving, it is marked failed and unloaded while other models continue serving. A request for a model whose load failed is refused with the failure's kind as the error's `code`: `insufficient_memory`, `load_timeout` or `load_failed` as a 503 with `Retry-After`, since asking again may succeed; `weights_unavailable` or `unsupported` as a 500, since it will not until the operator acts. A request whose wait (the load timeout) outlasts an `insufficient_memory` failure's retry window waits it out and asks for the load again rather than being refused. `GET /admin/fleet` shows the same code as the model's `error_code`.
 - **Hot reload:** Send `SIGHUP` or `POST /admin/reload` to re-read `radiance.yaml` (adding/removing models and updating fleet parameters without restarting the front).
 
 ---
@@ -85,7 +85,7 @@ An optional `capabilities:` mapping on a model supplies static fields to `/v1/mo
 
 With `server.capabilities-cache: FILE`, each model's capabilities from its last open are written to that file and describe its cold card after a restart, below a declared `capabilities:` mapping. An entry is used only while the engine's version and the model's configuration, cards and file size and modification time are unchanged, so a model needs one load after it is added or changed, or after an upgrade. Put the file on storage that outlives the process.
 
-A generator that is not open answers `GET /v1/loras` from its configuration without loading: the `.safetensors` files under its `lora-dir` and the adapters `lora:` names. It counts as a generator once its capabilities are known, declared or from an earlier open; adapters loaded or unloaded at runtime show once it opens.
+A generator that is not open answers `GET /v1/loras` from its configuration without loading: the `.safetensors` files under its `lora-dir` and the adapters `lora:` names. It counts as a generator once its capabilities are known, declared or from an earlier open; adapters loaded or unloaded at runtime show once it opens. A generator with adapters states `loras: true` on its card, with `max_loras`, the adapter combinations it holds at once, and `max_lora_rank`, the rank each is sized for (a combination above it is truncated).
 
 A `<stem>.metadata.json` beside an adapter's `<stem>.safetensors`, the file ComfyUI-Lora-Manager keeps, appears untouched as that adapter's `metadata` in `GET /v1/loras`, open or not, for example `{"id": "style/ink", "object": "lora", "metadata": {...}}`. Radiance does not read its keys. The file is read on each listing; one that is missing, over 1 MiB or not a JSON object leaves `metadata` out, and the last two are logged.
 
@@ -102,19 +102,30 @@ A `<stem>.metadata.json` beside an adapter's `<stem>.safetensors`, the file Comf
   ```
 - **Swap Hold (`scheduler.swap-hold`):** Prevents thrashing under mixed traffic by holding a model resident for at least `swap-hold` after serving a request before evicting it for another model.
 - **Live Concurrency Caps (`max-in-flight`):** Set globally under `scheduler.max-in-flight` (`1..4096`; omit for unlimited), or updated live at runtime via `POST /admin/max-in-flight` (global; `0` clears the cap) and `POST /admin/models/:name/max-in-flight` (per-model).
-- **Two Models on One Card:** Possible whenever the sum of fixed footprints fits in VRAM (`gpu-headroom-mib` respected) and `flex: true` is enabled so KV pools share the remaining card memory.
+- **Flex KV & Expert Pools (`flex:`):** Models can share spare VRAM on a card instead of forcing eviction whenever their fixed floors fit (`gpu-headroom-mib` respected). `flex: true` (default) enables flexing; `flex: false` disables it (the model keeps only its floor). For fine-grained bounds, pass a mapping under a model (or `defaults:`):
+  ```yaml
+  flex:
+    kv:
+      min-tokens: 16384    # floor: fleet never shrinks KV below this
+      max-tokens: 131072   # ceiling: cap when expanding into free VRAM
+      weight: 1.0          # relative share (> 0) among co-resident flexing models
+    experts:
+      min-mib: 4096        # per-card VRAM floor for expert_tiered experts
+      max-mib: 16384       # per-card VRAM ceiling for expert_tiered experts
+  ```
+  When spare VRAM is available on a card, resident models grow their flex KV and `expert_tiered` expert slabs up to their ceilings (`max-tokens` / `max-mib`). When another model needs room to load or a higher-priority model claims memory, the fleet shrinks flex pools back toward their floors (`min-tokens` / `min-mib`) before parking or unloading any resident model.
 - **Model Metadata (`metadata:`):** A mapping of your own keys on a model or virtual id, with any YAML values (scalars, lists, mappings). Its `/v1/models` cards, and its aliases' cards, carry it as a top-level `metadata` object, cold, parked or resident alike, so a client can keep display names and hints in the fleet file. Radiance never reads it, a change applies on reload without touching the engine, and it cannot be a default.
 
 ### Pool Routing
 
 A request naming a virtual id reaches a member by these rules, in order:
 
-1. **Fit:** only members whose card would accept the request are considered: the output size against `image_max_output_pixels`, pictures against `image_edit` and `image_max_ref_images`, adapters against `loras`, and a video's `seconds` against `video_max_frames`. A limit the card does not state, or a member never loaded, accepts. When no member fits, a request the pool's card refuses is refused with the pool's limit; otherwise all are considered and the chosen one refuses it as it would by its own name.
+1. **Fit:** only members whose card would accept the request are considered: the output size against `image_max_output_pixels`, `n` against `image_max_batch`, pictures against `image_edit` and `image_max_ref_images`, adapters against `loras`, and a video's `seconds` against `video_max_frames`. A limit the card does not state, or a member never loaded, accepts. When no member fits, a request the pool's card refuses is refused with the pool's limit; otherwise all are considered and the chosen one refuses it as it would by its own name.
 2. **Priority:** a request with a negative `priority` rides the first resident member, else one loading, else the first member, and never spills.
 3. **Placement:** a resident member answers, the first listed winning among several. When none is resident or loading, the first member that fits beside busy work loads rather than simply the first: its load's own plan, with every busy model, pin, swap-hold, higher priority and busy `exclusive` partner kept in place (idle models may still give way). When none fits that way, the first member loads.
 4. **Spill (`pool-spill: N`, default 0: off):** when the resident member holds N or more requests, in flight or queued, new ones go to another member that is resident below N, loading, or fits beside busy work as in rule 3. Requests already on a member stay there, and new ones return to the first member once it is below N.
 
-Once a waiting request's member is chosen it moves only to a member that opens or starts loading first. Naming a member directly still forces it. The virtual id's card in `GET /v1/models` lists the members as `pool` and names the member a request would reach now as `routes_to`; its capabilities are that member's, with the limits rule 1 reads widened to the widest any member's known card states; a response names the member that served it in `model`. A pool of one model's `tp: 2` and `tp: 1` entries (`klein` above) serves it across both cards when they are free and on one card when the other is busy.
+Once a waiting request's member is chosen it moves only to a member that opens or starts loading first. Naming a member directly still forces it. The virtual id's card in `GET /v1/models` lists the members as `pool` and names the member a request would reach now as `routes_to`; its capabilities are that member's, with the limits rule 1 reads, and `max_loras` and `max_lora_rank`, widened to the widest any member's known card states; a response names the member that served it in `model`. A pool of one model's `tp: 2` and `tp: 1` entries (`klein` above) serves it across both cards when they are free and on one card when the other is busy.
 
 ---
 
@@ -129,9 +140,9 @@ All fleet admin endpoints require loopback access or a valid API key. The per-mo
 | `POST /admin/reload/check` | Validate a candidate `radiance.yaml`, sent as the request body, with reload's checks against the running fleet; writes nothing and changes nothing. `200 {"models": [ids], "virtual": [names]}`, or `400` with the reason reload would refuse it. Like `--check`, it does not open model files |
 | `POST /admin/max-in-flight` | Set live global concurrency cap (`{"max_in_flight": N}`, `0` clears) |
 | `POST /admin/prefix-cache/save` | Dump resident prefix cache and checkpoints to disk on demand |
-| `POST /admin/models/:name/load` | Explicitly load a model |
+| `POST /admin/models/:name/load` | Explicitly load a model and wait for it (`?wait=0`: `202` at once). If the client disconnects while it waits and nothing else waits for the model, the load or restore stops as an unload would stop it, unless a request has arrived by then: a model not yet in stays cold (or parked), and a load not yet started is dropped. A load cancelled by an unload answers `409` |
 | `POST /admin/models/:name/park` | Park a resident model |
-| `POST /admin/models/:name/unload` | Unload a model and free its resources |
+| `POST /admin/models/:name/unload` | Unload a model and free its resources. While it loads or restores, cancel that: it stops at its next safe point, when it next waits for VRAM or host memory, and the model is unloaded. A start already past its waits (reading weights) runs to its end first, which can take minutes, and what it built is then unloaded. Answers `200` once stopped, or `202` while still stopping after `drain-timeout` plus two minutes. A load not yet started is dropped. Requests waiting for the model ask for it again, as after any unload |
 | `POST /admin/models/:name/pin` | Pin a model so the scheduler never evicts it |
 | `POST /admin/models/:name/unpin` | Remove pin |
 | `POST /admin/models/:name/max-in-flight` | Set live concurrency cap (`{"max_in_flight": N}`) |
@@ -143,5 +154,5 @@ While a model loads, its `/admin/fleet` row and its card in `GET /v1/models` car
 ## Current Limitations
 
 - A model's `tp` and `cards` assignment is fixed per YAML entry (a `tp: 2` entry will not dynamically shrink to `tp: 1` when one card is busy).
-- Changing `server.host`, `server.port`, `cards`, or `memory.queue-reserve` requires a process restart; `POST /admin/reload` updates `models:`, `defaults:`, `groups:` and tunable `scheduler:` keys.
+- Changing `server.host`, `server.port`, `cards`, `memory.host-floor-mib` or `memory.queue-reserve` requires a process restart; `POST /admin/reload` updates `models:`, `defaults:`, `groups:` and tunable `scheduler:` keys.
 - In-flight requests are drained up to `scheduler.drain-timeout` before a model is evicted or unloaded.

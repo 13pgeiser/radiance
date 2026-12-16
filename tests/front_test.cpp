@@ -13,6 +13,7 @@
 
 #include "server/front.h"
 
+#include <chrono>
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
@@ -805,7 +806,7 @@ TEST(a_virtual_id_follows_the_pool_preference_order) {
     /* A failed front is not demanded while its retry is pending: the request asks the next
      * preference and waits on it instead. */
     CHECK(front.detach("flashnext", 5000));
-    front.fail("flashnext", "boom", 60000);
+    front.fail("flashnext", "boom", "insufficient_memory", 60000);
     CHECK(front.detach("qwen", 5000));
     demanded.clear();
     r = client.Post("/v1/completions", comp_body("coding"), "application/json");
@@ -819,7 +820,7 @@ TEST(a_virtual_id_follows_the_pool_preference_order) {
 
     /* Every preference failed within its window: the refusal names the front of the pool and
      * carries its Retry-After -- demand stays quiet until a retry opens. */
-    front.fail("qwen", "boom", 60000);
+    front.fail("qwen", "boom", "insufficient_memory", 60000);
     demanded.clear();
     r = client.Post("/v1/completions", comp_body("coding"), "application/json");
     CHECK(r != nullptr);
@@ -997,11 +998,12 @@ TEST(a_busy_pool_member_spills_to_a_member_with_room) {
  * does not state takes anything. */
 TEST(a_pool_request_fits_by_the_member_card) {
     HttpRequest q;
-    q.body = R"({"model":"v","size":"2048x2048","images":["a","b","c","d"],"loras":[{"name":"x"}],"priority":-3})";
+    q.body = R"({"model":"v","size":"2048x2048","images":["a","b","c","d"],"loras":[{"name":"x"}],"priority":-3,"n":3})";
     const Front::Ask a = Front::read_ask(q);
     CHECK_EQ(a.width, 2048);
     CHECK_EQ(a.height, 2048);
     CHECK_EQ(a.refs, 4);
+    CHECK_EQ(a.n, 3);
     CHECK(a.loras);
     CHECK(a.low);
     HttpRequest form;
@@ -1020,6 +1022,8 @@ TEST(a_pool_request_fits_by_the_member_card) {
     CHECK(Front::fits(large, a));
     CHECK(!Front::fits(R"({"image_generation":true,"image_edit":false})", a));
     CHECK(!Front::fits(R"({"loras":false})", a));
+    CHECK(!Front::fits(R"({"image_max_batch":2})", a));
+    CHECK(Front::fits(R"({"image_max_batch":4})", a));
     const std::string video = R"({"video_max_frames":121,"video_fps_num":24,"video_fps_den":1})";
     CHECK(!Front::fits(video, f));
     Front::Ask shorter = f;
@@ -1029,7 +1033,9 @@ TEST(a_pool_request_fits_by_the_member_card) {
     /* A pool's card states the widest limits among its members, and why it refuses. */
     const json pool = json::parse(Front::pool_caps(small, {small, large, ""}));
     CHECK_EQ(pool.value("image_max_ref_images", 0), 4);
+    CHECK(pool["image_max_ref_images"].is_number_integer());
     CHECK_EQ(pool.value("image_max_output_pixels", 0), 4194304);
+    CHECK_EQ(json::parse(Front::pool_caps(R"({"image_max_batch":2})", {R"({"image_max_batch":2})", R"({"image_max_batch":4})"})).value("image_max_batch", 0), 4);
     CHECK(!json::parse(Front::pool_caps(small, {small, R"({"image_generation":true})"})).contains("image_max_ref_images"));
     Front::Ask five = a;
     five.refs = 5;
@@ -1165,7 +1171,7 @@ TEST(health_error_detail_is_gated_behind_operator_rule) {
     LoopbackFront lf(loopback_opts("k"));
     Front& front = lf.front;
     front.add("m", {}, 300, false);
-    front.fail("m", "internal detail", 60000);
+    front.fail("m", "internal detail", "load_failed", 60000);
     front.set_operator_rule([](const HttpRequest& q) {
         return q.authenticated || q.raw_peer.empty();
     });
@@ -1189,6 +1195,69 @@ TEST(health_error_detail_is_gated_behind_operator_rule) {
         return local_operator(q, "127.0.0.1", {}, false);
     });
     check_health({ { "Origin", "http://evil.test" } }, nullptr);
+}
+
+/* A failed load's refusal names its kind: one asking again may cure is a 503 with Retry-After, one
+ * it cannot is a 500 without. */
+TEST(a_failed_load_is_refused_with_its_kind) {
+    LoopbackFront lf(loopback_opts("k"));
+    Front& front = lf.front;
+    front.add("busy", {}, 300, false);
+    front.add("gone", {}, 300, false);
+    front.fail("busy", "no room", "insufficient_memory", 60000);
+    front.fail("gone", "no file", "weights_unavailable", 60000);
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
+    const httplib::Headers key{ { "Authorization", "Bearer k" } };
+    auto ask = [&](const char* model) {
+        return client.Post("/v1/chat/completions", key,
+                           std::string(R"({"model":")") + model + R"(","messages":[{"role":"user","content":"hi"}]})",
+                           "application/json");
+    };
+    auto r = ask("busy");
+    REQUIRE(r != nullptr);
+    CHECK_EQ(r->status, 503);
+    CHECK(r->has_header("Retry-After"));
+    CHECK_EQ(json::parse(r->body)["error"].value("code", ""), std::string("insufficient_memory"));
+    r = ask("gone");
+    REQUIRE(r != nullptr);
+    CHECK_EQ(r->status, 500);
+    CHECK(!r->has_header("Retry-After"));
+    CHECK_EQ(json::parse(r->body)["error"].value("code", ""), std::string("weights_unavailable"));
+}
+
+/* A load out of memory for now holds a request whose wait outlasts the retry window: it asks for
+ * the load again then and gets that load's outcome. One whose wait ends first is refused at once. */
+TEST(a_request_waits_out_a_memory_failure_within_its_wait) {
+    Front front(TransportOptions{}, 0);
+    front.add("busy", {}, 5000, false);
+    front.add("brief", {}, 50, false);
+    DemandLog demanded;
+    demanded.wire(front);
+    auto ask = [&](const char* model) {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/v1/completions";
+        q.body = comp_body(model);
+        q.headers["Content-Type"] = "application/json";
+        return front.forward(std::move(q));
+    };
+    auto code = [](const HttpResponse& r) { return json::parse(r.body)["error"].value("code", ""); };
+    front.fail("brief", "no room", "insufficient_memory", 60000);
+    HttpResponse r = ask("brief");
+    CHECK_EQ(r.status, 503);
+    CHECK_EQ(code(r), std::string("insufficient_memory"));
+    CHECK(demanded.empty());
+
+    front.fail("busy", "no room", "insufficient_memory", 200);
+    std::thread loader([&] {
+        if (demanded.wait_any(5)) front.fail("busy", "boom", "load_failed", 60000);
+    });
+    r = ask("busy");
+    loader.join();
+    CHECK(demanded.contains("busy"));
+    CHECK_EQ(r.status, 503);
+    CHECK_EQ(code(r), std::string("load_failed"));
 }
 
 /* When a client disconnects while Server::handoff_prefill is waiting on the prefill model, the
@@ -1275,6 +1344,23 @@ TEST(dp_prefill_virtual_pool_routes_by_prefix_hit_least_busy_and_failover) {
     std::atomic<bool> refuse0{false}, refuse1{false};
     std::atomic<int> takes0{0}, takes1{0};
 
+    /* Holds every take() until `want` of them have arrived (step 4), so the requests really are in
+     * flight together. Without it, on a loaded host one request can finish before the next one
+     * starts, and the split depends on the tie-break between idle replicas. Bounded at 5 s so a
+     * router that serializes takes fails a check instead of hanging. */
+    struct Gate {
+        std::mutex m;
+        std::condition_variable cv;
+        int want = 0, arrived = 0;
+        void pass() {
+            std::unique_lock<std::mutex> lk(m);
+            if (want == 0) return;
+            ++arrived;
+            cv.notify_all();
+            cv.wait_for(lk, std::chrono::seconds(5), [&] { return arrived >= want; });
+        }
+    } gate;
+
     auto make_pre = [&](const std::string& name, std::atomic<int64_t>* hit,
                         std::atomic<bool>* refuse, std::atomic<int>* takes) {
         return std::make_unique<Fixture>(Fixture::Tweak{[&, name, hit, refuse, takes](ServerOptions& o, Deps& d) {
@@ -1284,10 +1370,12 @@ TEST(dp_prefill_virtual_pool_routes_by_prefix_hit_least_busy_and_failover) {
             d.handoff.probe_prefix = [hit](const std::vector<int32_t>&) {
                 return hit->load(std::memory_order_acquire);
             };
-            d.handoff.take = [L, refuse, takes](int64_t from, int64_t to, const ParcelLayout&)
+            d.handoff.take = [L, refuse, takes, &gate](int64_t from, int64_t to,
+                                                       const ParcelLayout&)
                 -> std::shared_ptr<KVParcel> {
                 if (refuse->load(std::memory_order_acquire)) return nullptr;
                 takes->fetch_add(1);
+                gate.pass();
                 auto p = std::make_shared<KVParcel>();
                 p->layout = L;
                 p->first_token = from;
@@ -1362,6 +1450,7 @@ TEST(dp_prefill_virtual_pool_routes_by_prefix_hit_least_busy_and_failover) {
     hit0.store(0);
     hit1.store(0);
     const int base0 = takes0.load(), base1 = takes1.load();
+    gate.want = 4;
     std::vector<std::thread> workers;
     std::atomic<int> ok_cnt{0};
     for (int t = 0; t < 4; ++t) {
@@ -1786,6 +1875,22 @@ TEST(read_ask_ignores_null_image_and_pool_caps_merges_ref_limit_when_widening_ed
     CHECK(c.value("image_edit", false));
     REQUIRE(c.contains("image_max_ref_images"));
     CHECK_EQ(c["image_max_ref_images"].get<int>(), 2);
+}
+
+/* A pool states the most adapter combinations and the highest rank among the members that take
+ * adapters, and none when one of them states none. */
+TEST(a_pool_card_states_the_widest_lora_slots_and_rank) {
+    const std::string none = R"({"loras":false})";
+    const std::string few = R"({"loras":true,"max_loras":1,"max_lora_rank":128})";
+    const std::string many = R"({"loras":true,"max_loras":4,"max_lora_rank":64})";
+    const json c = json::parse(Front::pool_caps(none, { none, few, many }));
+    CHECK(c.value("loras", false));
+    REQUIRE(c.contains("max_loras"));
+    CHECK(c["max_loras"].is_number_integer());
+    CHECK_EQ(c["max_loras"].get<int>(), 4);
+    CHECK_EQ(c.value("max_lora_rank", 0), 128);
+    CHECK(!json::parse(Front::pool_caps(few, { few, R"({"loras":true})" })).contains("max_loras"));
+    CHECK(!json::parse(Front::pool_caps(none, { none })).contains("max_loras"));
 }
 
 RAD_TEST_MAIN()

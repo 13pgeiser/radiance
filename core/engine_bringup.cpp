@@ -9,6 +9,7 @@
 #include "rad_internal.h"
 #include "engine_hostmem.h"
 #include "gpu_family.h"
+#include "hf_model.h"
 #include "kld.h"
 #include "gen/driver.h"
 #include "gen/audio_driver.h"
@@ -43,7 +44,6 @@
 
 #include <sys/mman.h>
 #include <sys/resource.h>
-#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <cstring>
@@ -1478,6 +1478,12 @@ int Engine::declare() {
     {
         RadArchProbe pb{};
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
+        /* A single-pass model's longest request is one step (RadArchProbe::step_rows). */
+        if (pb.step_rows > cfg_.max_tok && !cfg_.given.count("--max-num-batched-tokens")) {
+            cfg_.max_tok = pb.step_rows;
+            decide("--max-num-batched-tokens", std::to_string(cfg_.max_tok),
+                   "a single-pass model: its longest request is one step");
+        }
         if (pb.gen_rows > 0 && pb.gen_audio) {
             if (!cfg_.given.count("--max-num-batched-tokens")) {
                 cfg_.max_tok = pb.gen_rows;
@@ -1904,11 +1910,20 @@ int Engine::declare() {
         if (!cfg_.control_vector_file.empty()) {
             proj_path = cfg_.control_vector_file;
         } else {
-            /* Keyed by the model's structural identity — the very fields the engine read from
-             * the container header and validates any vector against. No name to stamp, parse
-             * or trust: the same knowledge the run itself is built on. */
+            /* Keyed by the model's structural identity from the container header. Checks local
+             * paths, $RADIANCE_HOME/vectors/, and the persistent HF vector cache first; if not
+             * cached yet, fetches StillDeadcode/radiance-vectors once via hfget.sh and retries. */
+            const std::string vec_cache = hf_vectors_cache_dir(cfg_);
             (void) control_vector_discover(cfg_.model, arch, cfg_.radiance_home, &proj_path,
-                                           &tried, meta_.n_embd, meta_.n_layers);
+                                           &tried, meta_.n_embd, meta_.n_layers, vec_cache);
+            if (proj_path.empty() && !vec_cache.empty()) {
+                std::string fetched;
+                if (hf_fetch_vectors(cfg_, &fetched) && !fetched.empty()) {
+                    (void) control_vector_discover(cfg_.model, arch, cfg_.radiance_home,
+                                                   &proj_path, &tried, meta_.n_embd,
+                                                   meta_.n_layers, fetched);
+                }
+            }
         }
         std::string why;
         if (cfg_.control_vector_slots > 0) {
@@ -2035,6 +2050,11 @@ int Engine::declare() {
     }
 
     for (auto& t : th) t.join();
+
+    /* Transient OOM during kernel init (e.g. a collective scratch allocation beside another model
+     * loading on the same cards) must surface as RAD_E_NOMEM before miss_report turns the refused
+     * band into a permanent RAD_E_UNSUPPORTED, and must win over a peer's cascaded RAD_E_STATE. */
+    for (size_t i = 0; i < st.size(); ++i) if (st[i] == RAD_E_NOMEM) return RAD_E_NOMEM;
 
     /* Declare always completes and reports the full miss list (spec §1 step 4), after the join and
      * in rank order so lists do not interleave. Printed once when all ranks agree (the normal
@@ -2353,7 +2373,7 @@ int Engine::plan() {
     {
         std::vector<VramFacts> facts;
         facts.reserve(ranks_.size());
-        late_step_bytes_ = late_lazy_bytes_ = 0;
+        late_step_bytes_ = late_lazy_bytes_ = late_step_host_bytes_ = 0;
         /* The lookup tables' sizes: per rank where sharded (the embedding; the towers are read
          * from `wfs`), once where not (the n-gram table, read by every rank from one mapping). */
         std::vector<int64_t> emb_bytes;
@@ -2497,6 +2517,16 @@ int Engine::plan() {
                                                         : BatchBuilder::device_bytes(r->program, cfg_, kg);
             if (f.staging < 0) return RAD_E_INVAL;
             late_step_bytes_ = std::max(late_step_bytes_, f.staging);
+            /* The step batch's pinned host staging: one ring for every rank (BatchBuilder::init),
+             * so the largest, not a sum. The generators run their own drivers, not the step batch. */
+            const bool step_batch = !(r->program.is_generator() || r->program.is_audio_generator() ||
+                                      r->program.is_video_generator() || r->program.is_image_filter() ||
+                                      r->program.is_shape_generator() || r->program.is_restoration());
+            if (step_batch) {
+                const int64_t hb = BatchBuilder::host_bytes(r->program, cfg_, kg);
+                if (hb < 0) return RAD_E_INVAL;
+                late_step_host_bytes_ = std::max(late_step_host_bytes_, hb);
+            }
             int64_t lazy = r->program.scratch_regions > 1 ? f.queue_bytes : 0;
             /* The KV tiers' copy staging, built by TierExec::device_init on the first copy out.
              * The cached groups are settled later, so every paged group is counted (an upper
@@ -2519,7 +2549,6 @@ int Engine::plan() {
                 const int64_t tier = TierExec::device_bytes(
                     entry, ng, TierExec::sizes(entry, ctx, bs, cfg_.handoff_pool_mib > 0));
                 f.staging += tier;
-                lazy += tier;
                 if (!cfg_.prefill_model.empty() && cfg_.handoff_p2p_mib > 0) {
                     f.staging += cfg_.handoff_p2p_mib << 20;
                     if (cfg_.handoff_p2p_mib >= 16 && probe.checkpoint_bytes() > 0) {
@@ -2555,8 +2584,6 @@ int Engine::plan() {
         const int64_t ck_cap = INT64_MAX / 8;
         const int64_t ck_store =
             !cfg_.prefix_cache || ck_slot <= 0 || ck_n == 0 ? 0
-            : !cfg_.checkpoint_dir.empty()
-                ? std::min(CheckpointStore::staging_bytes_for(ck_slot, (int)cfg_.checkpoint_staging_slots), ck_cap)
             : ck_n > ck_cap / ck_slot ? ck_cap : ck_slot * ck_n;
         /* A prefill end's handoff pool is pinned in configure_kv too: its blocks, and a snapshot
          * for each parcel it may have out (docs/DISAGG.md). */
@@ -2570,6 +2597,7 @@ int Engine::plan() {
          * same card as one that does not (VramFacts::held_out). */
         const int64_t cvec_bytes = control_vector_device_bytes(cvec_);
         for (VramFacts& f : facts) f.held_out = cvec_bytes;
+        VramGrant grant;
         /* In a fleet of several models the fleet grants this engine its part of each card
          * (fleet/broker.h); everything after splits the grant as it would the card. The free
          * reading is taken again after the grant, since making room changed it. */
@@ -2580,6 +2608,7 @@ int Engine::plan() {
              * out of the cache's floor. An embedding left to its default goes to the card when the
              * host cannot hold it; a placement asked for is refused. */
             const int64_t late = cfg_.prefix_cache_mib * ((int64_t)1 << 20) + ck_store + host_arenas +
+                                 late_step_host_bytes_ +
                                  handoff_host;
             const TablePlacement emb_first = cfg_.embedding_placement;
             auto pin_for = [&](bool emb) {
@@ -2597,11 +2626,9 @@ int Engine::plan() {
                     cfg_.embedding_placement = TablePlacement::Vram;
                     emb_on_card_why_ = "the host cannot pin it beside what the fleet holds";
                 } else if (emb_wanted || cfg_.tower_placement == TablePlacement::Ram) {
-                    RAD_ERR("model %s: the tables placed in host memory cannot be pinned: %s of memory "
-                            "is available and the fleet keeps %s free beside them",
-                            cfg_.served_model_name.c_str(),
-                            humanb(meminfo_bytes("MemAvailable")).c_str(),
-                            humanb(broker_->host_margin()).c_str());
+                    /* The fleet's line before this one gives the figures its check saw. */
+                    RAD_ERR("model %s: the tables placed in host memory cannot be pinned beside what "
+                            "the fleet holds", cfg_.served_model_name.c_str());
                     return RAD_E_NOMEM;
                 }
             }
@@ -2627,7 +2654,8 @@ int Engine::plan() {
                 ask.expert_floor = std::max(ask.expert_floor, f.expert_floor);
             }
             ask.max_tokens = (int64_t)cfg_.max_seqs * ctx;
-            int64_t grant = 0;
+            ask.extra_expert_room = cfg_.placement == "expert_tiered" &&
+                                    !cfg_.card_headroom_mib.empty() && cfg_.gpu_memory_mib <= 0;
             std::string why;
             if (const int st = broker_->grant(ask, &grant, &why); st < 0) {
                 RAD_ERR("model %s: the fleet has no room for it: %s", cfg_.served_model_name.c_str(),
@@ -2636,18 +2664,16 @@ int Engine::plan() {
             }
             /* All that was counted on still has to be there. */
             if (!broker_->host_pools_room()) {
-                RAD_ERR("model %s: the host memory it counted on cannot be pinned: %s of memory is "
-                        "available and the fleet keeps %s free beside it",
-                        cfg_.served_model_name.c_str(), humanb(meminfo_bytes("MemAvailable")).c_str(),
-                        humanb(broker_->host_margin()).c_str());
+                RAD_ERR("model %s: the host memory it counted on cannot be pinned beside what the "
+                        "fleet holds", cfg_.served_model_name.c_str());
                 return RAD_E_NOMEM;
             }
-            cfg_.vram_claim = grant;
+            cfg_.vram_claim = grant.common;
             for (size_t i = 0; i < facts.size(); ++i) {
                 RadDeviceProps props{};
                 if (rad_dev_props(ranks_[i]->device, &props) >= 0) facts[i].free = props.vram_free;
             }
-            decide("vram claim", humanb(grant),
+            decide("vram claim", humanb(grant.common),
                    fmt("granted by the fleet: needs %s, could use %s", humanb(ask.need).c_str(),
                        humanb(ask.want).c_str()));
             /* Flex: the cache reserves address space for the most it may grow to and backs only
@@ -2659,10 +2685,18 @@ int Engine::plan() {
             if (fmax != 0 && !lends_any && VMem::supported() && ask.max_tokens > 0 &&
                 ask.kv_ceiling > ask.kv_fixed) {
                 const int64_t t = fmax < 0 ? ask.max_tokens : std::min(fmax, ask.max_tokens);
-                cfg_.kv_reserve = ask.kv_fixed +
-                                  (int64_t)((double)(ask.kv_ceiling - ask.kv_fixed) * (double)t /
-                                            (double)ask.max_tokens) +
-                                  ((int64_t)64 << 20);
+                int64_t want_reserve = ask.kv_fixed +
+                                       (int64_t)((double)(ask.kv_ceiling - ask.kv_fixed) * (double)t /
+                                                 (double)ask.max_tokens) +
+                                       ((int64_t)64 << 20);
+                /* A card cannot back more KV than its own total VRAM; capping the virtual address
+                 * reservation prevents hundreds-of-GiB VA reservations and bloated host block tables
+                 * when max-num-seqs * max-model-len exceeds the card. */
+                int64_t max_card_total = 0;
+                for (const VramFacts& f : facts) max_card_total = std::max(max_card_total, f.capacity);
+                if (max_card_total > 0 && want_reserve > max_card_total)
+                    want_reserve = max_card_total;
+                cfg_.kv_reserve = want_reserve;
                 decide("kv flex", humanb(cfg_.kv_reserve),
                        fmt("the cache may grow to %lld tokens into memory no model holds",
                            (long long)t));
@@ -2670,7 +2704,8 @@ int Engine::plan() {
         }
         RAD_TRY(resolve_table_placement(facts, emb_bytes, wfs, kv_floor, ngram_bytes,
                                         ngram_device, ngram_host,
-                                        ck_store + host_arenas + handoff_host));
+                                        ck_store + host_arenas + handoff_host +
+                                            late_step_host_bytes_));
         /* --draft-expert-placement host: the drafter's experts are pinned in the host pool before
          * the strategy runs, so they leave the elastic plane the card must hold and the pool must
          * have room for them on top of the trunk's spill. The pool grows here, before the split,
@@ -2826,9 +2861,11 @@ int Engine::plan() {
         }
         /* A named card's larger reserve determines the common TP split. Other cards may spend
          * their additional room on experts without changing the KV coverage shared by all ranks. */
-        if (!broker_ && !cfg_.card_headroom_mib.empty() && cfg_.placement == "expert_tiered") {
+        if (!cfg_.card_headroom_mib.empty() && cfg_.placement == "expert_tiered") {
             for (size_t i = 0; i < facts.size(); ++i) {
-                const int64_t spare = vram_budget_rank_spare_mib(cfg_, facts, i);
+                const int64_t spare = broker_
+                    ? (grant.expert_extra.empty() ? 0 : grant.expert_extra[i] / kMiB)
+                    : vram_budget_rank_spare_mib(cfg_, facts, i);
                 const int64_t cap = (facts[i].statics + expert_vram_floor(wfs[i], 0)) / kMiB;
                 const int64_t add = std::min(spare,
                     std::max<int64_t>(cap - rank_cfg_[i].vram_weights_mib, 0));
@@ -3090,7 +3127,7 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
     const std::unique_ptr<CheckpointPolicy> pol =
         make_checkpoint_policy(cfg_.checkpoint_policy, interval);
 
-    int64_t still = cfg_.prefix_cache_mib * ((int64_t)1 << 20);
+    int64_t still = cfg_.prefix_cache_mib * ((int64_t)1 << 20) + late_step_host_bytes_;
     for (const auto& r : ranks_) still += arena_host_bytes(r->program);
     /* The fewest snapshots the store means to hold, in bytes: the count below which prefix reuse
      * is not worth the pinning. It is what the reserve below must not decide away, and it scales
@@ -3127,69 +3164,6 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
         return r;
     };
     int64_t room = room_with(margin, &limit);
-    if (!cfg_.checkpoint_dir.empty()) {
-        /* Disk-backed checkpoint store: only the pinned staging ring counts against
-         * lockable_bytes / amdgpu_pin_cap; the N slots themselves live in the sparse backing file
-         * on disk. */
-        const int64_t stage_bytes =
-            CheckpointStore::staging_bytes_for(slot, (int)cfg_.checkpoint_staging_slots);
-        if (const int64_t keep = host_reserve_for_floor(stage_bytes, room, margin); keep < margin) {
-            const int64_t wider = room_with(keep, &limit);
-            gave_way = fmt("; the host reserve gave back %s of its %s for the %d-slot staging ring, "
-                           "holding %s", humanb(margin - keep).c_str(), humanb(asked).c_str(),
-                           (int)cfg_.checkpoint_staging_slots, humanb(keep).c_str());
-            room = wider;
-        }
-        if (room < stage_bytes) {
-            cfg_.checkpoint_slots = 0;
-            decide("--checkpoint-slots", "0",
-                   fmt("the host cannot pin the %s staging ring for --checkpoint-dir %s: %s%s",
-                       humanb(stage_bytes).c_str(), cfg_.checkpoint_dir.c_str(),
-                       limit.c_str(), gave_way.c_str()));
-            RAD_WARN("checkpoint slots: the host cannot pin the %s staging ring for "
-                     "--checkpoint-dir %s: %s%s. Every prefix hit on this model prefills from the "
-                     "start.", humanb(stage_bytes).c_str(), cfg_.checkpoint_dir.c_str(),
-                     limit.c_str(), gave_way.c_str());
-            return RAD_OK;
-        }
-        const int64_t want = checkpoint_slots_want(*pol, cfg_.max_seqs, ctx, interval);
-        const int64_t stride = align_up(slot, DirectFile::alignment());
-        int64_t chosen = want;
-        if (stride > 0 && chosen > INT64_MAX / stride) chosen = INT64_MAX / stride;
-        std::string bound;
-        struct statvfs stv{};
-        if (::statvfs(cfg_.checkpoint_dir.c_str(), &stv) == 0 && stv.f_frsize > 0) {
-            const uint64_t avail = (uint64_t)stv.f_bavail > UINT64_MAX / (uint64_t)stv.f_frsize
-                                       ? UINT64_MAX
-                                       : (uint64_t)stv.f_bavail * (uint64_t)stv.f_frsize;
-            const int64_t half_avail = (int64_t)std::min<uint64_t>(avail / 2, (uint64_t)INT64_MAX);
-            const int64_t disk_cap = stride > 0 ? half_avail / stride : 0;
-            if (disk_cap < chosen) {
-                chosen = disk_cap;
-                bound = fmt("; %lld wanted, held to half of free disk space in %s (%s)",
-                            (long long)want, cfg_.checkpoint_dir.c_str(),
-                            humanb(half_avail).c_str());
-            }
-        }
-        cfg_.checkpoint_slots = chosen;
-        const int64_t per_seq = pol->held(ctx, interval) + 1;
-        const std::string need =
-            fmt("%lld a sequence for --max-num-seqs %lld: %s keeps %lld for a %lld-token session "
-                "at a %lld-token interval, and one more for a running turn", (long long)per_seq,
-                (long long)cfg_.max_seqs, pol->name(), (long long)(per_seq - 1), (long long)ctx,
-                (long long)interval);
-        decide("--checkpoint-slots", std::to_string(chosen), need + bound + gave_way);
-        if (chosen == 0) {
-            RAD_WARN("checkpoint slots: --checkpoint-dir %s has no room for one %s snapshot of %s",
-                     cfg_.checkpoint_dir.c_str(), what, humanb(stride).c_str());
-            return RAD_OK;
-        }
-        RAD_INFO("checkpoint slots: auto: %lld %s snapshot(s) of %s in %s (%s on disk, %s pinned "
-                 "staging); %s%s%s", (long long)chosen, what, humanb(slot).c_str(),
-                 cfg_.checkpoint_dir.c_str(), humanb(stride * chosen).c_str(),
-                 humanb(stage_bytes).c_str(), need.c_str(), bound.c_str(), gave_way.c_str());
-        return RAD_OK;
-    }
     if (const int64_t keep = host_reserve_for_floor(floor_bytes, room, margin); keep < margin) {
         /* The host has the bytes, but the reserve stood between them and a store that works.
          * Take back exactly the shortfall and say so; a host that cannot pin the floor even
@@ -3266,8 +3240,9 @@ int Engine::start() {
     std::vector<int> devs;
     std::string inventory;
     std::string devnote;
-    /* Rank tags on log lines from here on (see LogRank). */
-    log_rank_tags(cfg_.tp > 1);
+    /* Rank tags on log lines from here on (see LogRank). Never clear once enabled in a
+     * multi-model fleet so a TP1 model load does not drop rank tags from a running TP>1 model. */
+    if (cfg_.tp > 1) log_rank_tags(true);
 
     std::vector<std::string> dev_names;
     bool allow_explicit_igpu = false;
@@ -3296,6 +3271,7 @@ int Engine::start() {
                 cfg_.tp, cfg_.tp, devs.size(), inventory.c_str());
         return RAD_E_DEVICE;
     }
+    pair_ranks_with_links(&devs);
     /* The machine before the model: a refusal here costs a second, after the load it costs the
      * load. */
     RAD_TRY(check_configuration(devs));

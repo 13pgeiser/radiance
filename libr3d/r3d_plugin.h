@@ -132,7 +132,9 @@ int r3d_rad_rope_mc       (const RadArgs* a, RadStream s);
 /* --- r3d_qk_norm_rope.hip --- */
 int r3d_rad_qk_norm_rope  (const RadArgs* a, RadStream s);
 /* rope / rope_rows / rope_mc: the per-instance frequency ladder, built once at declare. */
+int halo_rad_attn_prefix_self(const RadArgs* a, RadStream s);
 int halo_rad_attn_dense_h128(const RadArgs* a, RadStream s);
+int halo_rad_attn_cross(const RadArgs* a, RadStream s);
 int halo_rad_attn_dense(const RadArgs* a, RadStream s);
 int halo_rad_attn_dense_wide(const RadArgs* a, RadStream s);
 int halo_rad_conv2d_nhwc(const RadArgs* a, RadStream s);
@@ -518,6 +520,8 @@ int     r3d_rad_attn_decode_h128_gqa4_bf16        (const RadArgs* a, RadStream s
 int64_t r3d_rad_attn_decode_h128_gqa4_bf16_scratch(const RadArgs* a);
 int     r3d_rad_attn_decode_h128_gqa4_i8          (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_decode_h128_gqa4_i8_scratch  (const RadArgs* a);
+int     r3d_rad_attn_decode_h128_gqa8_i8          (const RadArgs* a, RadStream s);
+int64_t r3d_rad_attn_decode_h128_gqa8_i8_scratch  (const RadArgs* a);
 int     r3d_rad_attn_prefill_h256_gqa8_bf16       (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_prefill_h256_gqa8_bf16_scratch(const RadArgs* a);
 
@@ -531,7 +535,8 @@ int64_t r3d_rad_attn_qrow_decode_h256_gqa2_scratch   (const RadArgs* a);
 int     r3d_rad_attn_qrow_decode_h256_gqa2_i8        (const RadArgs* a, RadStream s);
 int64_t r3d_rad_attn_qrow_decode_h256_gqa2_i8_scratch(const RadArgs* a);
 
-/* --- r3dh_attn_window.hip: libhalo's windowed paged attention at the two geometries Gemma 4 asks, renamed. */
+/* --- r3dh_attn_window.hip: libhalo's windowed paged attention at the geometries RDNA3 asks, renamed. */
+int     r3dh_rad_attn_window_h128_gqa8_bf16(const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_h256_gqa2_bf16(const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_h256_gqa2_i8  (const RadArgs* a, RadStream s);
 int     r3dh_rad_attn_window_h512_gqa8_bf16(const RadArgs* a, RadStream s);

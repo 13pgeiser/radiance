@@ -336,6 +336,7 @@ private:
         bool     queued  = false;   /* in wb_q_: waiting for a copy */
         bool     clean_q = false;   /* in clean_q_: a drop the cache has not been asked about */
         bool     listed  = false;   /* on host_lru_; `it` is valid */
+        uint8_t  wb_fails = 0;      /* consecutive WriteBack failures (capped to avoid spin-storm) */
         std::vector<int32_t> blocks;
         std::vector<int32_t> reborn_blocks;
         uint64_t reborn_ns = 0;

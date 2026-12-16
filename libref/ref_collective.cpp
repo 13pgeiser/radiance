@@ -32,10 +32,8 @@ namespace {
 
 enum { REF_MAX_RANKS = 8 };
 
-/* One group per process. A process has one world size and the rank threads run the same graph in
- * lockstep, so every rank issues the same sequence of collectives and one generation-counting
- * barrier pairs them. A per-op group would need a key the ABI does not carry: init() cannot tell
- * two ops apart from two ranks of one op. */
+/* One group per world size (1..REF_MAX_RANKS) so a multi-model fleet process can keep models
+ * with different TP sizes (e.g. TP4 and TP2) resident at once without rejecting host collectives. */
 struct Group {
     std::mutex              m;
     std::condition_variable cv;
@@ -48,7 +46,10 @@ struct Group {
     uint32_t     dt  [REF_MAX_RANKS] = {};
 };
 
-static Group& group() { static Group g; return g; }
+static Group& group(int world) {
+    static Group gs[REF_MAX_RANKS + 1];
+    return gs[world];
+}
 
 /* How long a rank waits for its peers. A collective must block, but an unbounded wait would turn a
  * mismatched call sequence into a silent hang; the engine exits non-zero instead (spec §17). The
@@ -79,10 +80,9 @@ static bool barrier(Group& g) {
 static int join(int rank, int world, bool member) {
     if (world <= 0 || world > REF_MAX_RANKS) return RAD_E_UNSUPPORTED;
     if (rank < 0 || rank >= world) return RAD_E_INVAL;
-    Group& g = group();
+    Group& g = group(world);
     std::lock_guard<std::mutex> lk(g.m);
-    if (g.world == 0 || (g.members == 0 && g.arrived == 0)) g.world = world;
-    else if (g.world != world) return RAD_E_INVAL;
+    g.world = world;
     if (member) ++g.members;
     return RAD_OK;
 }
@@ -92,7 +92,7 @@ static int join(int rank, int world, bool member) {
 static int publish(int rank, int world, const RadTensor* x, int64_t nel) {
     if (!rad_tensor_is_contiguous(x)) return RAD_E_STRIDE;
     RAD_REF_TRY(join(rank, world, false));
-    Group& g = group();
+    Group& g = group(world);
     {
         std::lock_guard<std::mutex> lk(g.m);
         g.slot[rank] = x->data;
@@ -128,14 +128,14 @@ int ref_collective_init(const RadParam* p, int n_p, int rank, int world_size,
     if (out) *out = nullptr;
     if (ws <= 1) return RAD_OK;
     RAD_REF_TRY(join(rank, ws, true));
-    if (out) *out = &group();
+    if (out) *out = &group(ws);
     return RAD_OK;
 }
 
 /* Pairs with an init that joined (its instance is the group); one that did not has none. */
 void ref_collective_fini(void* inst) {
     if (!inst) return;
-    Group& g = group();
+    Group& g = *static_cast<Group*>(inst);
     std::lock_guard<std::mutex> lk(g.m);
     if (g.members > 0) --g.members;
 }
@@ -172,7 +172,7 @@ int ref_all_reduce(const RadArgs* a, RadStream) {
         return RAD_OK;
     }
     RAD_REF_TRY(publish(a->rank, world, x, nel));
-    Group& g = group();
+    Group& g = group(world);
     float* acc = staging(a, nel);
     for (int64_t i = 0; i < nel; ++i) {
         float s = 0.0f;
@@ -214,7 +214,7 @@ int ref_all_gather(const RadArgs* a, RadStream) {
     }
 
     RAD_REF_TRY(publish(a->rank, world, x, nel));
-    Group& g = group();
+    Group& g = group(world);
     /* Placement. `row` absent (or the whole message) is plain concatenation; present, it is
      * row-interleaved, x [rows][row] into y [rows][world][row], the form the vocab-parallel
      * candidate merge reads (one row of candidates per sampled position at one stride). */

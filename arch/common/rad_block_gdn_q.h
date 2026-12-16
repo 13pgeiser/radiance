@@ -222,6 +222,15 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                         "implements silu and sigmoid and nothing else\n", cfg.act ? cfg.act : "(null)");
         return RAD_E_INVAL;
     }
+    /* Anchor-mode GDN recurrence stores per-token replay factors in a fixed 16-token block
+     * (1 anchor + up to 15 speculative tokens). Refuse wider verify windows at startup rather
+     * than silently skipping recurrent updates on the GPU. */
+    if (g.max_spec > 15) {
+        fprintf(stderr, "radiance: gdn: speculative window of %d exceeds the 15-token limit of "
+                        "gated-delta-net anchor state (lower --num-speculative-tokens, "
+                        "--spec-ngram, or --draft-suffix-max to <= 15)\n", g.max_spec);
+        return RAD_E_UNSUPPORTED;
+    }
     const int64_t v_dim    = cfg.v_dim();
     const int64_t conv_dim = cfg.conv_dim();
     const int64_t ab_dim   = cfg.ab_dim();

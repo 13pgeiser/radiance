@@ -306,6 +306,22 @@ TEST(video_cards_distinguish_first_frame_inputs_from_keyframes) {
     }
 }
 
+/* The card states the num_inference_steps a request may give: a default and a most, or the one
+ * count a trained schedule takes. */
+TEST(a_video_card_states_the_steps_a_request_may_give) {
+    Videos v;
+    const auto caps = [&] { return json::parse(v.f->get("/v1/models").body)["data"][0]["capabilities"]; };
+    json c = caps();
+    CHECK_EQ(c.value("video_default_steps", -1), 50);
+    CHECK_EQ(c.value("video_max_steps", -1), 65);
+    CHECK(!c.contains("video_fixed_steps"));
+    v.gen.inf.fixed_steps = true;
+    v.gen.inf.max_steps = 9;
+    c = caps();
+    CHECK_EQ(c.value("video_fixed_steps", -1), 9);
+    CHECK(!c.contains("video_default_steps") && !c.contains("video_max_steps"));
+}
+
 TEST(a_short_first_chunk_is_counted_in_the_video_api_duration) {
     Videos v;
     auto& d = v.gen.inf;
@@ -361,6 +377,7 @@ TEST(the_shift_threads_to_the_request_and_echoes) {
  * generator gets 0 chunks, the video object says "auto" until the model has chosen and then the
  * length chosen. A length named is as for any model; without a head, none named is the default. */
 TEST(a_length_head_chooses_the_length_of_a_request_that_names_none) {
+    if (!mm::decoder_available()) SKIP("video codec unavailable");
     Videos v;
     HttpResponse r = v.create(Videos::body());
     REQUIRE_EQ(r.status, 200);
@@ -1122,6 +1139,7 @@ TEST(guidance_and_the_negative_prompt_reach_a_guided_model) {
  * in JSON or a file in a form becomes the first frame at the size the first steps run at (the
  * small size under latent upscaling), an even colour staying that colour; task i2va goes with it. */
 TEST(input_reference_becomes_the_first_frame_at_the_first_steps_size) {
+    if (!mm::decoder_available()) SKIP("video codec unavailable");
     const std::string pic = png_rgb(300, 170, 200, 40, 90);
     {
         Videos v;
@@ -1166,6 +1184,7 @@ TEST(input_reference_becomes_the_first_frame_at_the_first_steps_size) {
 /* With the model's H.264 quality the picture goes through the round trip first: an even colour
  * comes back within a few levels (yuv420p's rounding), an odd size losing its last column. */
 TEST(input_reference_takes_the_models_h264_round_trip) {
+    if (!mm::decoder_available()) SKIP("video codec unavailable");
     Videos v;
     guided(v, 18);
     const std::string pic = png_rgb(301, 171, 200, 40, 90);

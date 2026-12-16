@@ -439,7 +439,7 @@ __device__ void dflash_couple_body(
     const RadMtpCoupleDraw d = *reinterpret_cast<const RadMtpCoupleDraw*>(draw + s * ld_draw);
     int32_t* tok = tokens + s * ld_tok;
     uint32_t* st0 = state + s * st_row;
-    if (d.mode != 1) {
+    if ((d.mode & 0xFFu) != 1u) {
         /* A greedy request: dflash_select's walk stands, and each round records it (status 0). */
         if (tid == 0)
             for (int64_t l = 0; l < steps; ++l)
@@ -448,6 +448,7 @@ __device__ void dflash_couple_body(
                                              reinterpret_cast<RadMtpCoupleState*>(st0 + l * st_round));
         return;
     }
+    const float eff_q = rad_mtp_couple_eff_temp(d.mode, q_temp);
     const bool card_ok = d.card == card[s];
     if (tid == 0) spid = anchor[s * astr];
     __syncthreads();
@@ -520,7 +521,7 @@ __device__ void dflash_couple_body(
                     const float   vk = sc[k];
                     rank += (ik >= 0 && ik < vocab && vk == vk && (vk > v || (vk == v && k < tid)));
                 }
-                if (rank < 8) { slot_id[rank] = id; slot_v[rank] = v / q_temp; }
+                if (rank < 8) { slot_id[rank] = id; slot_v[rank] = v / eff_q; }
             }
         }
         __syncthreads();

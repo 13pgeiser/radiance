@@ -29,8 +29,10 @@ struct Ds41Meta {
     RadModelMeta meta{};
     /* `vision_cfg`: the config's vision_config stated, as in a container converted without the
      * tower's weights. `dspark`: one DSpark stage (blk.3) proposing blocks of 3, fed from layers
-     * 1 and 2. `n_layer`: layers at ratios 0, r, r, ... (the decode-switch tests take 4). */
-    explicit Ds41Meta(int r, bool vision_cfg = false, bool dspark = false, int n_layer = 3) {
+     * 1 and 2. `n_layer`: layers at ratios 0, r, r, ... (the decode-switch tests take 4).
+     * `engram`: an Engram block at layer 1 (2-grams and 3-grams, two heads each, 32 wide). */
+    explicit Ds41Meta(int r, bool vision_cfg = false, bool dspark = false, int n_layer = 3,
+                      bool engram = false) {
         std::string ratios = "0";
         for (int l = 1; l < n_layer; ++l) ratios += "," + std::to_string(r);
         const std::string layers = std::to_string(n_layer);
@@ -69,6 +71,17 @@ struct Ds41Meta {
                 { "deepseek41.dspark.markov_rank", "32" },
             };
             for (const auto& e : dk) { k.push_back(e.first); v.push_back(e.second); }
+        }
+        if (engram) {
+            const std::pair<const char*, const char*> ek[] = {
+                { "deepseek41.ple.layers", "1" },
+                { "deepseek41.ple.ngram_size", "3" },
+                { "deepseek41.ple.heads_per_ngram", "2" },
+                { "deepseek41.embedding_length_per_layer_input", "32" },
+                { "deepseek41.engram.pad_token_id", "0" },
+                { "deepseek41.ple.head_vocab_sizes", "16,16,16,16" },
+            };
+            for (const auto& e : ek) { k.push_back(e.first); v.push_back(e.second); }
         }
         for (size_t i = 0; i < k.size(); ++i) { kp.push_back(k[i].c_str()); vp.push_back(v[i].c_str()); }
         meta.arch_id = "deepseek41";
@@ -463,8 +476,8 @@ struct StepRun {
     int rc = RAD_OK;
     std::unique_ptr<Kit> dec, pre;
     std::vector<std::unique_ptr<RadCtx>> steps;
-    StepRun(int rank, int world) {
-        Ds41Meta dm(2, false, false, 4);
+    StepRun(int rank, int world, bool engram = false) {
+        Ds41Meta dm(2, false, false, 4, engram);
         b.kv_block = 2;
         ds41_encs(b);
         const RadBuildCtx build = ds41_ctx(RAD_BF16, rank, world);
@@ -496,29 +509,26 @@ size_t new_lint(const std::set<std::string>& got, const std::set<std::string>& s
 
 }  // namespace
 
-/* RADIANCE_DS41_AR_PCN3, the fused all-reduce + post + collapse at three ranks. Unset or not 1,
- * every world declares and issues the stock program, and at 1 every world but three still does. At
- * 1 on three ranks the fused op is declared on the layers a four-rank declare has it on, on every
+/* The fused all-reduce + post + collapse at three ranks, against the separate all-reduce (ar_pcn3
+ * cleared): every world but three declares and issues the same program either way, and four ranks
+ * fuse either way. On three ranks the fused op is declared on the layers a four-rank declare has it on, on every
  * rank (a collective: the attention-zero rank launches it too); the layer before each hands it its
  * MoE all-reduce on every step inside the fused row cap, so such a step issues one launch a fused
  * layer fewer (two on the attention-zero rank, whose post and collapse it also is), and a wider
  * prefill issues the stock ops. Every layer's attention all-reduce goes the same way into the
  * ffn side's post + collapse + norm, on every rank: one more launch a layer fewer. */
-TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
-    struct Pcn3Env {
-        explicit Pcn3Env(const char* v) {
-            if (v) setenv("RADIANCE_DS41_AR_PCN3", v, 1);
-            else unsetenv("RADIANCE_DS41_AR_PCN3");
-        }
-        ~Pcn3Env() { unsetenv("RADIANCE_DS41_AR_PCN3"); }
+TEST(ds41_ar_pcn3_fuses_at_three_ranks_where_tp4_does) {
+    struct Pcn3 {
+        explicit Pcn3(bool on) { deepseek41::ar_pcn3 = on; }
+        ~Pcn3() { deepseek41::ar_pcn3 = true; }
     };
     const std::string fused = "ar_mhc_post_collapse_rmsnorm", plain = "mhc_post_collapse_rmsnorm";
 
-    /* four ranks: where the fused op is declared, and that the variable changes nothing there */
+    /* four ranks: where the fused op is declared, and that the three-rank choice changes nothing there */
     bool tp4[4] = {};
     uint64_t hash4[2] = {};
     for (int on = 0; on < 2; ++on) {
-        Pcn3Env env(on ? "1" : nullptr);
+        Pcn3 p(on != 0);
         Ds41Meta dm(2, false, false, 4);
         MetaKV mk(dm.meta);   /* an even count of whole experts a rank */
         mk.set("deepseek41.expert_count", "16");
@@ -535,7 +545,8 @@ TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
         const auto& m = *deepseek41::models[0];
         for (int l = 0; l < 4; ++l) {
             tp4[l] = m.layers[(size_t)l].ar_pcn_a != 0;
-            CHECK_EQ(m.layers[(size_t)l].moe.ar_out_rows, (int64_t)0);
+            const int64_t want_rows = (l + 1 < 4 && m.layers[(size_t)(l + 1)].ar_pcn_a) ? 32 : 0;
+            CHECK_EQ(m.layers[(size_t)l].moe.ar_out_rows, want_rows);
         }
     }
     CHECK_EQ(hash4[0], hash4[1]);
@@ -547,7 +558,7 @@ TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
             std::vector<std::string> stock_dec, stock_wide;
             int stock_ar = 0;
             {
-                Pcn3Env env(nullptr);
+                Pcn3 p(false);
                 StepRun s(rank, world);
                 REQUIRE_EQ(s.rc, RAD_OK);
                 stock = s.hash();
@@ -559,14 +570,7 @@ TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
                 CHECK(steps_ok(ws));
                 stock_wide = issued_ops(s.b, *ws[0]);
             }
-            {
-                Pcn3Env env("0");
-                StepRun s(rank, world);
-                REQUIRE_EQ(s.rc, RAD_OK);
-                CHECK_EQ(s.hash(), stock);
-            }
-            Pcn3Env env("1");
-            StepRun s(rank, world);
+            StepRun s(rank, world);   /* as declared outside tests: fused at three ranks */
             REQUIRE_EQ(s.rc, RAD_OK);
             CHECK(steps_ok(s.steps));
             if (world != 3) { CHECK_EQ(s.hash(), stock); continue; }
@@ -610,32 +614,111 @@ TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
     }
 }
 
-/* RADIANCE_DS41_STEP_TRIM is a bit a trim, each off by default: unset or 0, every rank of one and
- * of three declares and issues the stock program. Bit 4 fills the shared arm's ones plane once a
- * step, so a step issues a fill a layer fewer and one more. Bit 2 declares the routing table, a
- * persistent [layers, experts] i32 buffer the routers write by row, and issues what stock does.
- * Bit 1 issues stock's ops in another order: each layer's ffn mix (and the shared gate_up ahead
- * of it) before the router's selection, on a step inside the row bound; a wider prefill keeps
- * stock's order. No bit adds a kind of lint finding, alone or together. */
-TEST(ds41_step_trim_bits_are_opt_in_and_each_changes_only_its_own_ops) {
-    struct TrimEnv {
-        explicit TrimEnv(const char* v) {
-            if (v) setenv("RADIANCE_DS41_STEP_TRIM", v, 1);
-            else unsetenv("RADIANCE_DS41_STEP_TRIM");
-        }
-        ~TrimEnv() { unsetenv("RADIANCE_DS41_STEP_TRIM"); }
+/* Over several ranks a one-token step row-shards each Engram projection (Model::e_cols): a rank
+ * keeps the replicated weight and also declares its block of the (hc + 1) * D = 1280 output rows,
+ * the blocks tile the width in rank order, and at one token the rank's GEMM writes its block before
+ * one all_gather lays the blocks out as engram_kv's row: one op more than the replicated
+ * projection (deepseek41::engram_split cleared). Wider steps, decode and prefill, issue the
+ * replicated projection's ops, and no new kind of lint finding appears. Three ranks do not split
+ * 1280 into whole 16-byte words: blocks of 432 (16s), the last rank's GEMM 416 columns of its
+ * block, 16 columns nothing reads at the end of the row. One rank declares and issues the
+ * replicated program. */
+TEST(ds41_engram_projection_is_row_sharded_at_one_token_steps) {
+    struct Split {
+        explicit Split(bool on) { deepseek41::engram_split = on; }
+        ~Split() { deepseek41::engram_split = true; }
     };
-    const std::string select = "router_scored_topk", mix = "mhc_mix";
+    /* StepRun's steps (two decode rows, an 8-row prefill), then a one-token step. */
+    struct Run {
+        StepRun s;
+        std::unique_ptr<Kit> one;
+        uint64_t hash = 0;
+        Run(int rank, int world) : s(rank, world, true) {
+            if (s.rc != RAD_OK) return;
+            hash = s.hash();
+            one = kit(s.b, { 1 }, {});
+            for (auto& c : run_passes(s.b, deepseek41::step, { one.get() }, rank, world))
+                s.steps.push_back(std::move(c));
+        }
+    };
+    const int64_t E = 1280;
+    for (int world : { 1, 2, 3 }) {
+        int64_t next = 0;
+        for (int rank = 0; rank < world; ++rank) {
+            uint64_t stock = 0;
+            int stock_gath = 0;
+            std::set<std::string> stock_lint;
+            std::vector<std::vector<std::string>> stock_ops;
+            {
+                Split off(false);
+                Run r(rank, world);
+                REQUIRE_EQ(r.s.rc, RAD_OK);
+                CHECK(steps_ok(r.s.steps));
+                CHECK_EQ(deepseek41::models[rank]->e_cols, (int64_t)0);
+                stock = r.hash;
+                stock_gath = count_op(r.s.b, "all_gather");
+                stock_lint = r.s.lint();
+                for (const auto& c : r.s.steps) stock_ops.push_back(issued_ops(r.s.b, *c));
+            }
+            Run r(rank, world);
+            REQUIRE_EQ(r.s.rc, RAD_OK);
+            CHECK(steps_ok(r.s.steps));
+            const auto& m = *deepseek41::models[rank];
+            const RecWeight* full = find_w(r.s.b, "blk.1.engram_kv.weight");
+            REQUIRE(full != nullptr);
+            CHECK_EQ(full->d.shape[0], E);
+            CHECK_EQ(full->d.shard, (int)RAD_SHARD_NONE);
+            const RecWeight* w = find_w(r.s.b, "blk.1.engram_kv_rows.weight");
+            if (world == 1) {
+                CHECK_EQ(m.e_cols, (int64_t)0);
+                CHECK(w == nullptr);
+                CHECK_EQ(r.hash, stock);
+                continue;
+            }
+            const int64_t cols = world == 3 ? 432 : E / world;
+            CHECK_EQ(m.e_cols, cols);
+            CHECK_EQ(m.e_n, std::min(cols, E - rank * cols));
+            REQUIRE(w != nullptr);
+            CHECK(w->d.source && std::string(w->d.source) == "blk.1.engram_kv.weight");
+            CHECK(find_map(r.s.b, "blk.1.engram_kv_rows.weight") == nullptr);
+            CHECK_EQ(w->d.shard, (int)RAD_SHARD_ROW);
+            CHECK_EQ(w->d.shape[0], m.e_n);
+            if (w->span_set) {
+                CHECK_EQ(w->span_lo, rank * cols);
+                CHECK_EQ(w->span_hi, rank * cols + m.e_n);
+            }
+            CHECK_EQ(rank * cols, next);
+            next += m.e_n;
+            const RecBuf* kv = find_b(r.s.b, "engram_kv");
+            REQUIRE(kv != nullptr);
+            CHECK_EQ(kv->d.shape[1], world * cols);
+            CHECK_EQ(count_op(r.s.b, "all_gather"), stock_gath + 1);
+            REQUIRE_EQ(r.s.steps.size(), stock_ops.size());
+            for (size_t i = 0; i < r.s.steps.size(); ++i) {
+                const auto got = issued_ops(r.s.b, *r.s.steps[i]);
+                const int more = i + 1 == r.s.steps.size() ? 1 : 0;
+                CHECK_EQ(count_issued(got, "all_gather"), count_issued(stock_ops[i], "all_gather") + more);
+                CHECK_EQ(got.size(), stock_ops[i].size() + (size_t)more);
+            }
+            CHECK_EQ(new_lint(r.s.lint(), stock_lint), (size_t)0);
+        }
+        if (world > 1) CHECK_EQ(next, E);
+    }
+}
+
+/* The step's trims, both on: against the untrimmed program (step_trims 0), every rank of one and
+ * of three declares and issues only each trim's own changes. kTrimOnes fills the shared arm's ones
+ * plane once a step, so a step issues a fill a layer fewer and one more. kTrimRouteTable declares
+ * the routing table, a persistent [layers, experts] i32 buffer the routers write by row, and issues
+ * what the untrimmed program does. Neither adds a kind of lint finding, alone or together. */
+TEST(ds41_step_trims_are_on_and_each_changes_only_its_own_ops) {
+    struct Trims {
+        explicit Trims(int t) { deepseek41::step_trims = t; }
+        ~Trims() { deepseek41::step_trims = deepseek41::kTrimRouteTable | deepseek41::kTrimOnes; }
+    };
     const auto no_fill = [](std::vector<std::string> v) {
         v.erase(std::remove(v.begin(), v.end(), std::string("fill")), v.end());
         return v;
-    };
-    /* what is issued right before each selection */
-    const auto before_select = [&](const std::vector<std::string>& v) {
-        std::vector<std::string> out;
-        for (size_t i = 1; i < v.size(); ++i)
-            if (v[i] == select) out.push_back(v[i - 1]);
-        return out;
     };
     for (int world : { 1, 3 }) {
         for (int rank = 0; rank < world; ++rank) {
@@ -644,7 +727,7 @@ TEST(ds41_step_trim_bits_are_opt_in_and_each_changes_only_its_own_ops) {
             std::vector<std::string> stock_dec, stock_wide;
             std::set<std::string> stock_lint;
             {
-                TrimEnv env(nullptr);
+                Trims t(0);
                 StepRun s(rank, world);
                 REQUIRE_EQ(s.rc, RAD_OK);
                 stock = s.hash();
@@ -653,20 +736,19 @@ TEST(ds41_step_trim_bits_are_opt_in_and_each_changes_only_its_own_ops) {
                 stock_routed = s.steps[0]->routed_layers.size();
                 CHECK_EQ(stock_routed, (size_t)4);
                 CHECK_EQ(s.b.route_table, (rad_buf)0);
-                CHECK_EQ(count_issued(before_select(stock_dec), mix), 0);
                 auto wide = kit(s.b, {}, { 40 }, 0);
                 const auto ws = run_passes(s.b, deepseek41::step, { wide.get() }, rank, world);
                 CHECK(steps_ok(ws));
                 stock_wide = issued_ops(s.b, *ws[0]);
             }
             {
-                TrimEnv env("0");
-                StepRun s(rank, world);
+                StepRun s(rank, world);   /* as declared outside tests: both trims */
                 REQUIRE_EQ(s.rc, RAD_OK);
-                CHECK_EQ(s.hash(), stock);
+                CHECK_EQ(deepseek41::models[rank]->trim, deepseek41::kTrimRouteTable | deepseek41::kTrimOnes);
+                CHECK(s.hash() != stock);
             }
-            for (int bits : { 1, 2, 4, 7 }) {
-                TrimEnv env(std::to_string(bits).c_str());
+            for (int bits : { 2, 4, 6 }) {
+                Trims t(bits);
                 StepRun s(rank, world);
                 REQUIRE_EQ(s.rc, RAD_OK);
                 CHECK(steps_ok(s.steps));
@@ -701,23 +783,9 @@ TEST(ds41_step_trim_bits_are_opt_in_and_each_changes_only_its_own_ops) {
                 }
                 CHECK_EQ(s.steps[0]->routed_layers.size(), stock_routed);
 
-                /* bit 1: stock's ops, the mix ahead of each selection; not on the wide step */
+                /* the untrimmed program's other ops, in its order */
                 CHECK(no_fill(got_wide) == no_fill(stock_wide));
-                for (int l = 0; l < 4; ++l)
-                    CHECK_EQ(m.layers[(size_t)l].moe.sh_router_rows,
-                             (int64_t)((bits & 1) ? deepseek41::kArPcnMaxRows : 0));
-                if (!(bits & 1)) {
-                    CHECK(no_fill(got) == no_fill(stock_dec));
-                } else {
-                    auto a = no_fill(got), e = no_fill(stock_dec);
-                    CHECK(a != e);
-                    std::sort(a.begin(), a.end());
-                    std::sort(e.begin(), e.end());
-                    CHECK(a == e);
-                    const auto prev = before_select(got);
-                    CHECK_EQ(prev.size(), (size_t)4);
-                    CHECK_EQ(count_issued(prev, mix), 4);
-                }
+                CHECK(no_fill(got) == no_fill(stock_dec));
             }
         }
     }
@@ -746,4 +814,60 @@ TEST(ds41_fused_window_key_op_is_issued_right_behind_q_b_so_it_runs_under_that_g
         }
         CHECK(seen > 0);
     }
+}
+
+/* The HF vision checkpoint stores vision.patch_embed.proj.weight at 3*14*14 = 588 columns, while
+ * gemm_nt_bias requires 8-aligned K = 592. v.patch.weight must declare a RAD_MAP_PAD name map along
+ * dim 1 to patch_dim so rad-convert zero-pads the 4 tail columns automatically. */
+TEST(ds41_vision_patch_weight_declares_column_pad_to_multiple_of_eight) {
+    Ds41Meta dm(2);
+    const std::pair<const char*, const char*> vkv[] = {
+        { "vision_config.hidden_size", "1024" },
+        { "vision_config.num_attention_heads", "16" },
+        { "vision_config.intermediate_size", "2816" },
+        { "vision_config.num_hidden_layers", "2" },
+        { "vision_config.patch_size", "14" },
+        { "vision_config.downsample_ratio", "3" },
+        { "vision_config.rope_theta", "10000" },
+    };
+    for (const auto& e : vkv) { dm.k.push_back(e.first); dm.v.push_back(e.second); }
+    dm.kp.clear();
+    dm.vp.clear();
+    for (size_t i = 0; i < dm.k.size(); ++i) {
+        dm.kp.push_back(dm.k[i].c_str());
+        dm.vp.push_back(dm.v[i].c_str());
+    }
+    dm.meta.n_kv = (int)dm.kp.size();
+    dm.meta.kv_key = dm.kp.data();
+    dm.meta.kv_val = dm.vp.data();
+
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+    build.max_enc_patches = 81;
+    int rc = RAD_OK;
+    const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+    if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+    REQUIRE_EQ(rc, RAD_OK);
+
+    const RecMap* patch_map = nullptr;
+    for (const auto& mp : b.maps) {
+        if (mp.declared == "v.patch.weight") patch_map = &mp;
+    }
+    REQUIRE(patch_map != nullptr);
+    CHECK_EQ(patch_map->mode, (int)RAD_MAP_PAD);
+    REQUIRE_EQ(patch_map->src.size(), (size_t)1);
+    CHECK_EQ(patch_map->src[0], std::string("vision.patch_embed.proj.weight"));
+    CHECK_EQ(patch_map->concat_dim, 1);
+    CHECK_EQ(patch_map->src_rows[0], (int64_t)592);
+
+    const RecWeight* patch_w = nullptr;
+    for (const auto& w : b.weights) {
+        if (w.name == "v.patch.weight") patch_w = &w;
+    }
+    REQUIRE(patch_w != nullptr);
+    CHECK_EQ(patch_w->d.rank, (uint32_t)2);
+    CHECK_EQ(patch_w->d.shape[0], (int64_t)1024);
+    CHECK_EQ(patch_w->d.shape[1], (int64_t)592);
 }

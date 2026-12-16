@@ -1841,7 +1841,7 @@ static const SplitGeo kSplitG6 = { 6, 2, 16, "r4d_attn_prefill_h256_gqa6" };
  * merge, at geometry `g`. `seqs` are {q_len, ctx} each, ragged (cu_seqlens, q_len at the band's bound
  * 2048 as the engine issues it) when there are two or more. The row runs three times on the same
  * operands: unsplit (`splits` 1), at `force` segments, and at the law's own count, which must be
- * what the law hook says (and above one when `law_splits`). Both split runs are checked against the
+ * what the law hook says (and >1 for `law_splits` on 32+ WGPs). Both split runs are checked against the
  * oracle on sampled rows (every head of each sequence's rows 0, bq - 2, bq - 1, bq, middle and
  * last, bq = 384 / gqa the workgroup's query positions, so both sides of a query tile's edge) at
  * attn_numeric_case's tolerance, and against the unsplit run on every element; the largest
@@ -1969,10 +1969,14 @@ static void attn_split_case(const Plugin& pl, const SplitGeo& g, const char* nam
     if (used_max_h > 0 && used_max_h < law_ctx) law_ctx = used_max_h;
     const int want = law((int)(ragged ? std::min<int64_t>(2048, total_q) : qmax), (int)total_q,
                          (int)ns, (int)kv_heads, law_ctx);
+    /* `law_splits` marks the shapes the law splits on a 32-WGP card. On fewer WGPs the same
+     * launch fills more of the card, so the law may rightly keep it whole (gqa 6, 2 KV heads,
+     * 345 rows: 12 units, 5 splits at 32 WGPs, 1 at 16); there the launch is only held to the law. */
+    const bool must_split = law_splits && wgp_count >= 32;
     ok((tag + ": splits 1 / forced / law").c_str(),
-       s_un == 1 && s_fo == force && s_lw == want && (!law_splits || want > 1),
+       s_un == 1 && s_fo == force && s_lw == want && (!must_split || want > 1),
        fmt("launched %d / %d / %d, the law says %d%s", s_un, s_fo, s_lw, want,
-           law_splits ? " and must split" : ""));
+           must_split ? " and must split" : ""));
 
     std::vector<uint16_t> o[3];
     for (int k = 0; k < 3; ++k) {
@@ -3948,13 +3952,13 @@ static void dspark_walk_case(const Plugin& pl) {
  *
  * `i8` runs both at int8 codes (the operand an int8 out projection reads), with the same claim.
  * `kvq` 1 or 2 runs them over an fp8_v4 or k6_v4 cache instead of the E4M3 one: random codes with
- * finite f16 group scales; 3 is the i8 cache.
+ * finite f16 group scales; 3 is i8, 4 is i4r and 5 is i6r.
  * `rot` is `attn_decode_ghq_h256_gqa12_<kv>` against the attention and `gate_had_quant_i8g`: int8
  * codes behind the width-128 Hadamard, in both merge forms. */
 static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = false,
                               int kvq = 0, bool rot = false, int nq = 12, bool chain = false) {
     const std::string kvs = bf16 ? "bf16kv" : kvq == 1 ? "fp8v4" : kvq == 2 ? "k6v4"
-                          : kvq == 3 ? "i8" : "fp8kv";
+                          : kvq == 3 ? "i8" : kvq == 4 ? "i4r" : kvq == 5 ? "i6r" : "fp8kv";
     /* `nq` 8 and 4 are Qwen4-35B-A3B's 4-token-page units (one or two ranks, and four); 12 is
      * Flash-Next's. The generalisation over the ratio follows zihaomu's in Radiance PR #802. */
     const std::string geometry = nq == 8 ? "h256_gqa8_bs4_" : nq == 4 ? "h256_gqa4_bs4_"
@@ -3984,10 +3988,8 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
     std::vector<uint16_t> hq((size_t)(S * nq * hd)), hqg((size_t)(S * nq * 2 * hd));
     for (auto& x : hq)  x = h_to_bf16(rnd(2.0f));
     for (auto& x : hqg) x = h_to_bf16(rnd(6.0f));
-    /* A token's row in a page: 2 * head_dim elements, the v4 layouts' 25 / 22 * head_dim / 16
-     * bytes, or the i8 layout's 2 * head_dim + 4 (rad_kv_row_elems). */
-    const int64_t rowb = kvq == 3 ? 2 * hd + 4 : kvq == 2 ? 22 * hd / 16 : kvq == 1 ? 25 * hd / 16
-                                                                                      : 2 * hd;
+    const int64_t rowb = kvq_row_bytes(hd, kvq);
+    const uint32_t kdt = bf16 ? RAD_BF16 : kvq == 4 ? RAD_I4R : kvq == 5 ? RAD_I6R : RAD_F8E4M3;
     const size_t cbytes = (size_t)(nb * nkv * bs * rowb) * (bf16 ? 2 : 1);
     std::vector<uint8_t> hc(cbytes);
     if (bf16) {
@@ -3995,6 +3997,8 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
             const uint16_t h = h_to_bf16(rnd(3.0f));
             std::memcpy(&hc[i], &h, 2);
         }
+    } else if (kvq == 4 || kvq == 5) {
+        kvq_fill_rows(hc, (int64_t)cbytes, rowb, hd, kvq);
     } else {
         for (auto& x : hc) {
             x = (uint8_t)(rnd(128.0f) + 128.0f);
@@ -4048,7 +4052,7 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
     auto attn_ops = [&](void* out) {
         return std::vector<RadTensor>{
             T(d_q, RAD_BF16, { S, nq, hd }),
-            T(d_c, bf16 ? RAD_BF16 : RAD_F8E4M3, { nb, nkv, bs, rowb }),
+            T(d_c, kdt, { nb, nkv, bs, rowb }),
             TI32({ S, maxb }, table),
             TI32({ S }, used),
             T(d_kd, RAD_F32, { S, nkv }),
@@ -4058,7 +4062,8 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
     };
     std::vector<RadParam> pa = { PI("q_len", 1), PI("head_dim", hd), PI("gqa", nq / nkv),
         PI("block_size", bs), PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
-        PS("kv_dtype", bf16 ? "bf16" : kvq == 1 ? "fp8_v4" : kvq == 2 ? "k6_v4" : kvq == 3 ? "i8" : "fp8_e4m3"),
+        PS("kv_dtype", bf16 ? "bf16" : kvq == 1 ? "fp8_v4" : kvq == 2 ? "k6_v4"
+                            : kvq ? kvs.c_str() : "fp8_e4m3"),
         PI("n_head", nq), PI("max_seqs", S), PI("max_ctx", maxb * bs) };
 
     /* ---- the pair ---- */
@@ -4104,6 +4109,49 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
     /* And the pair wrote something: its codes are not all zero. */
     int64_t live = 0;
     for (uint8_t x : qa) live += x != 0;
+    /* The zero-LDS QSA pair/quad fast path (r4d_attn_qsa_pair_i8.hip) fires for unchained
+     * i8 ghq at gqa in {4, 8}, block_size 4, S >= 32; its unsplit single-pass softmax and
+     * post-dot scale fold change rounding order relative to split-KV attn_decode, so check
+     * tight numeric parity on out, scales, and dequantised rotated codes instead of memcmp. */
+    const bool qsa_fast = S >= 32 && rot && kvq == 3 && (nq == 4 || nq == 8) && !chain;
+    if (qsa_fast) {
+        double o_num = 0, o_den = 0, o_max = 0;
+        int64_t o_nf = 0;
+        const size_t n_el = ob / 2;
+        for (size_t i = 0; i < n_el; ++i) {
+            uint16_t ua, ub;
+            std::memcpy(&ua, oa.data() + 2 * i, 2);
+            std::memcpy(&ub, obv.data() + 2 * i, 2);
+            const double fa = h_bf16(ua), fb = h_bf16(ub);
+            if (std::isfinite(fa) != std::isfinite(fb)) { ++o_nf; continue; }
+            const double d = fa - fb;
+            o_num += d * d;
+            o_den += fa * fa;
+            o_max = std::max(o_max, std::fabs(d));
+        }
+        const double o_rel = o_den > 0 ? std::sqrt(o_num / o_den) : std::sqrt(o_num);
+        double q_num = 0, q_den = 0;
+        const size_t n_sc = sb / 4;
+        for (size_t gi = 0; gi < n_sc; ++gi) {
+            float sfa, sfb;
+            std::memcpy(&sfa, sa.data() + 4 * gi, 4);
+            std::memcpy(&sfb, sbv.data() + 4 * gi, 4);
+            for (size_t k = 0; k < 128; ++k) {
+                const size_t idx = gi * 128 + k;
+                const double va = (double)(int8_t)qa[idx] * sfa;
+                const double vb = (double)(int8_t)qbv[idx] * sfb;
+                const double d = va - vb;
+                q_num += d * d;
+                q_den += va * va;
+            }
+        }
+        const double q_rel = q_den > 0 ? std::sqrt(q_num / q_den) : std::sqrt(q_num);
+        char msg[200];
+        std::snprintf(msg, sizeof msg, "qsa_pair fast path: out rel=%.3e max=%.3e nf=%lld, dq rel=%.3e; "
+                      "%lld nonzero codes", o_rel, o_max, (long long)o_nf, q_rel, (long long)live);
+        ok(name.c_str(), o_nf == 0 && o_rel < 5e-3 && q_rel < 1e-2 && live > 0, msg);
+        return;
+    }
     const int64_t n_o = ndiff(oa, obv), n_q = ndiff(qa, qbv), n_s = ndiff(sa, sbv);
     char msg[200];
     std::snprintf(msg, sizeof msg, "out %lld of %zu, codes %lld of %zu, scales %lld of %zu bytes "
@@ -10130,6 +10178,83 @@ static void w4a8_multi_user_exact(const Plugin& pl) {
     }
 }
 
+static void wa8_tiled_matches_m64(const Plugin& pl) {
+    auto check = [&](const char* tiled, const char* ref, const char* dtype, bool w8) {
+        if (!sel(tiled)) return;
+        const std::string lbl = std::string(tiled) + " matches " + ref;
+        const RadKernelInfo* rt = require_row(pl, tiled, lbl.c_str());
+        const RadKernelInfo* rr = require_row(pl, ref,   lbl.c_str());
+        if (!rt || !rr) return;
+        const int64_t M = 129, N = 256, K = 512;
+        const int64_t wbytes = w8 ? N * K : N * K / 2;
+        const int64_t sbytes = w8 ? N * (K / 128) * 2 : N * (K / 128) * 4;
+        std::vector<uint8_t> hw((size_t)wbytes), ha((size_t)(M * K));
+        for (size_t i = 0; i < hw.size(); ++i) hw[i] = (uint8_t)st_mix32((uint32_t)i + 0x13579bu);
+        for (size_t i = 0; i < ha.size(); ++i) ha[i] = (uint8_t)st_mix32((uint32_t)i + 0x51ed27u);
+        std::vector<float> has((size_t)M);
+        for (size_t i = 0; i < has.size(); ++i) has[i] = 1e-2f * (float)(1 + i % 5);
+        void* d_w  = dalloc((size_t)wbytes);
+        void* d_s  = dalloc((size_t)sbytes);
+        void* d_a  = dalloc((size_t)(M * K));
+        void* d_as = dalloc((size_t)M * 4);
+        void* d_yt = dalloc((size_t)(M * N * 2));
+        void* d_yr = dalloc((size_t)(M * N * 2));
+        if (!d_w || !d_s || !d_a || !d_as || !d_yt || !d_yr) {
+            ok((lbl + " alloc").c_str(), false, "hipMalloc failed");
+            return;
+        }
+        dput_into(d_w, hw);
+        if (w8) {
+            std::vector<uint16_t> hs((size_t)(sbytes / 2));
+            for (size_t i = 0; i < hs.size(); ++i)
+                hs[i] = (uint16_t)(0x1400u + ((st_mix32((uint32_t)i) & 7u) << 8));
+            dput_into(d_s, hs);
+        } else {
+            std::vector<float> hs((size_t)(sbytes / 4));
+            for (size_t i = 0; i < hs.size(); ++i)
+                hs[i] = 1e-3f * (float)(1 + st_mix32((uint32_t)i) % 7);
+            st_memcpy(d_s, hs.data(), (size_t)sbytes, hipMemcpyHostToDevice);
+        }
+        dput_into(d_a, ha);
+        dput_into(d_as, has);
+        auto run = [&](const RadKernelInfo* r, int64_t m0, int64_t mc, void* y) {
+            std::vector<RadTensor> ts = {
+                T((char*)d_a + (size_t)m0 * (size_t)K, RAD_I8, { mc, K }),
+                T((char*)d_as + (size_t)m0 * 4, RAD_F32, { mc }),
+                T(d_w, RAD_U8, { wbytes }),
+                T(d_s, RAD_U8, { sbytes }),
+                T((char*)y + (size_t)m0 * (size_t)N * 2, RAD_BF16, { mc, N }),
+                T(nullptr, RAD_F32, { 1 }),
+                T(nullptr, RAD_U8, { 1 }) };
+            absent(ts[5]); absent(ts[6]);
+            std::vector<RadParam> ps = { PI("M", mc), PI("N", N), PI("K", K), PI("group", 128),
+                                         PS("dtype", dtype) };
+            return launch_row(r, ts, ps);
+        };
+        char nm[160];
+        std::snprintf(nm, sizeof nm, "%s M=%lld N=%lld K=%lld matches %s",
+                      tiled, (long long)M, (long long)N, (long long)K, ref);
+        const int rct = run(rt, 0, M, d_yt);
+        int rcr = RAD_OK;
+        for (int64_t m0 = 0; m0 < M && rcr == RAD_OK; m0 += 64)
+            rcr = run(rr, m0, std::min<int64_t>(64, M - m0), d_yr);
+        if (rct != RAD_OK || rcr != RAD_OK) {
+            ok(nm, false, "rc " + std::to_string(rct) + "/" + std::to_string(rcr));
+            return;
+        }
+        const std::vector<float> yt = dget_bf16(d_yt, (size_t)(M * N));
+        const std::vector<float> yr = dget_bf16(d_yr, (size_t)(M * N));
+        const double r = st_rel_l2_bf16(yt, yr);
+        int64_t nz = 0;
+        for (float v : yr) nz += (v != 0.0f);
+        ok(nm, r <= 1e-2 && nz > M * N / 2,
+           fmt("rel_l2 %.3g, %lld/%lld nonzero", r, (long long)nz, (long long)(M * N)));
+    };
+    check("gemm_w8a8_tiled",   "gemm_w8a8_nt_m64", "w8a8", true);
+    check("gemm_w4a8_tiled",   "gemm_w4a8_nt_m64", "w4a8", false);
+    check("gemm_w4a8_prefill", "gemm_w4a8_nt_m64", "w4a8", false);
+}
+
 /* ---- the audio generator's ops and their optional forms, against libref's arithmetic ----------
  *
  * Each case builds its operands on the host, runs the row, and compares with the host port of the
@@ -12511,6 +12636,10 @@ void attn_dense_gqa_cases(const Plugin& pl) {
                                         (long long)std::min<int64_t>(gqa, 8));
             const RadKernelInfo* r = find(pl, row.c_str());
             if (!r) { ok(row.c_str(), false, "row absent"); continue; }
+            /* max_seqlen is a capacity, not a bound on every segment. 173 covers the rows (the
+             * single-pass kernel); 101, the longer segment, and 16, below both, do not (the
+             * covering one). Every row must be written at each. */
+            for (const int64_t msl : { 173, 101, 16 })
             for (const int causal : { 0, 1 }) {
                 const int64_t nkv = 2, nh = nkv * gqa, total = 173;
                 const std::vector<int32_t> cu = { 0, 101, 173 };
@@ -12528,9 +12657,9 @@ void attn_dense_gqa_cases(const Plugin& pl) {
                                            T(dout, RAD_BF16, { total, nh * hd }) },
                                       { PI("M", total), PI("head_dim", hd), PI("gqa", gqa),
                                         PI("causal", causal), PS("dtype", "bf16"),
-                                        PI("max_seqlen", 101) });
-                const std::string nm = fmt("%s gqa %lld causal %d", row.c_str(), (long long)gqa,
-                                           causal);
+                                        PI("max_seqlen", msl) });
+                const std::string nm = fmt("%s gqa %lld causal %d max_seqlen %lld", row.c_str(),
+                                           (long long)gqa, causal, (long long)msl);
                 if (rc != RAD_OK) { ok(nm.c_str(), false, "rc " + std::to_string(rc)); continue; }
                 std::vector<float> want((size_t)(total * nh * hd));
                 for (int e = 0; e < 2; ++e)
@@ -22726,7 +22855,9 @@ static void hc_bf16_wread_and_chain(const Plugin& pl, hipStream_t hs, int64_t M,
         if (out[p].rq != out[0].rq)   bad += fmt(" rq(p%d)", p);
         if (out[p].rs != out[0].rs)   bad += fmt(" rs(p%d)", p);
     }
-    if (pl.record) {
+    /* libr4d folds hc_write_read_bf16 into 2 logged R4D_EMIT dispatches; libhalo uses a 3-kernel
+     * hcf_normdec + down + upmix split via triple-chevron launches (not logged by pl.record). */
+    if (pl.record && !g_halo) {
         if (out[1].fns == out[0].fns) bad += " unfused-chain-same-fn";
         if (out[3].fns == out[2].fns) bad += " fused-chain-same-fn";
         if (M <= 8 && (out[2].nd != 2 || out[3].nd != 2))
@@ -26535,15 +26666,18 @@ static void moe_aligned_down_tile(const Plugin& pl, const RadKernelInfo* row, Ra
  * it (`moe_gemm_i8a8`), each with its own four-class twin. */
 static void moe_w4_gemm(const Plugin& pl, int64_t Tr, const MoeW4Shape& sh, int sub = 0,
                         bool w5 = false, bool four = false, int64_t top_k = 2, int act8 = 0,
-                        int64_t ag = 128, bool w6 = false) {
+                        int64_t ag = 128, bool w6 = false, int skip6 = -1) {
+    const int nc = skip6 < 0 ? 2 : 1;
     const bool g64 = sub > 1, w8 = act8 == 2;
     /* Against an int8 activation the codebook is read at its int8 levels (r4d_args.h's kW4nlI8). */
     float tab_i8[16];
     for (int i = 0; i < 16; ++i)
         tab_i8[i] = (float)(i < 8 ? kW4nlI8[i] : -kW4nlI8[i - 8]) * kW4nlI8Unit;
     const float* tab = w6 ? kW6nlTable : w5 ? kW5nlTable : act8 ? tab_i8 : kW4nlTable;
-    const char* const rname = w8 ? "moe_gemm_i8a8" : act8 ? "moe_gemm_w4a8i8" : "moe_gemm_w4a8";
-    if ((w6 && (w5 || sub != 2)) || (act8 && (w5 || w6 || (w8 && sub)))) {
+    const char* const rname = skip6 >= 0 ? "moe_gemm_w4a8i8_sparse6" : w8 ? "moe_gemm_i8a8"
+                            : act8 ? "moe_gemm_w4a8i8" : "moe_gemm_w4a8";
+    if ((w6 && (w5 || sub != 2)) || (act8 && (w5 || w6 || (w8 && sub))) || (skip6 >= 0 &&
+        (skip6 > 5 || act8 != 1 || w6 || four || sh.N0 != sh.N1 || sh.K0 != sh.K1))) {
         ok((std::string(rname) + " (" + sh.name + ")").c_str(), false, "no such int8 form");
         return;
     }
@@ -26565,7 +26699,8 @@ static void moe_w4_gemm(const Plugin& pl, int64_t Tr, const MoeW4Shape& sh, int 
 
     const int64_t ne = sh.ne, group = 128;
     const int64_t Nc[2] = { sh.N0, sh.N1 }, Kc[2] = { sh.K0, sh.K1 };
-    const int64_t nec[2] = { (ne + 1) / 2, ne / 2 };
+    const int64_t nec[2] = { skip6 < 0 ? (ne + 1) / 2 : ne - (ne + 5 - skip6) / 6,
+                             skip6 < 0 ? ne / 2 : 0 };
     const int64_t N = std::max(sh.N0, sh.N1), K = std::max(sh.K0, sh.K1);
     /* `ag`: the K one activation scale covers (`a_group`), whole 128-wide blocks. */
     const int64_t kb = K / ag, M = sh.sorted_a ? Tr : Tr / top_k;
@@ -26583,7 +26718,7 @@ static void moe_w4_gemm(const Plugin& pl, int64_t Tr, const MoeW4Shape& sh, int 
     std::vector<uint8_t>  wq[2];
     std::vector<uint16_t> ws[2];
     std::vector<Planes>   cp[2];
-    for (int c = 0; c < 2; ++c) {
+    for (int c = 0; c < nc; ++c) {
         const int ow = c ? 6 : 2, os = c ? 7 : 3;
         const int64_t kbc = Kc[c] / group;
         const int64_t wbytes = w8 ? Nc[c] * Kc[c] : w6 ? Nc[c] * Kc[c] / 4 * 3
@@ -26592,7 +26727,7 @@ static void moe_w4_gemm(const Plugin& pl, int64_t Tr, const MoeW4Shape& sh, int 
         ws[c].assign((size_t)(nec[c] * Nc[c] * kbc * (sub == 4 ? 2 : 1)), 0);
         std::vector<float> wsrc((size_t)(Nc[c] * Kc[c]));
         for (int64_t x = 0; x < nec[c]; ++x) {
-            const int64_t e = 2 * x + c;
+            const int64_t e = skip6 < 0 ? 2 * x + c : x + (x + 5 - skip6) / 5;
             for (int64_t n = 0; n < Nc[c]; ++n)
                 for (int64_t k = 0; k < Kc[c]; ++k)
                     wsrc[(size_t)(n * Kc[c] + k)] =
@@ -26660,11 +26795,14 @@ static void moe_w4_gemm(const Plugin& pl, int64_t Tr, const MoeW4Shape& sh, int 
     for (int64_t i = 0; i < live; ++i) sorted[(size_t)i] = (int32_t)((i * 7 + 3) % Tr);
 
     void* d_a = dput(aq), *d_as = dput(as);
-    void* d_w[2]  = { dalloc(wq[0].size()), dalloc(wq[1].size()) };
-    void* d_ws[2] = { dalloc(ws[0].size() * 2), dalloc(ws[1].size() * 2) };
+    void* d_w[2] = {}, *d_ws[2] = {};
+    for (int c = 0; c < nc; ++c) {
+        d_w[c] = dalloc(wq[c].size());
+        d_ws[c] = dalloc(ws[c].size() * 2);
+    }
     void* d_s = dput(sorted), *d_o = dput(off);
     void* d_y  = dalloc((size_t)(Tr * N * 2));
-    for (int c = 0; c < 2; ++c) {
+    for (int c = 0; c < nc; ++c) {
         st_memcpy(d_w[c],  wq[c].data(), wq[c].size(),     hipMemcpyHostToDevice);
         st_memcpy(d_ws[c], ws[c].data(), ws[c].size() * 2, hipMemcpyHostToDevice);
     }
@@ -26685,9 +26823,11 @@ static void moe_w4_gemm(const Plugin& pl, int64_t Tr, const MoeW4Shape& sh, int 
         T(d_w[1],  w8 ? (uint32_t)RAD_I8 : w6 ? (uint32_t)R4D_DT_MOEW6 : w5 ? (uint32_t)R4D_DT_MOEW5 : (uint32_t)R4D_DT_MOEW4, { nec[1], sh.N1, sh.K1 }),
         g64 ? T(d_ws[1], RAD_F8E4M3, { nec[1], sh.N1, sub * sh.K1 / group }) : T(d_ws[1], RAD_BF16,   { nec[1], sh.N1, sh.K1 / group }),
         T(d_y,     RAD_BF16,     { Tr, N }) };
+    if (skip6 >= 0) ts.erase(ts.begin() + 6, ts.begin() + 8);
     std::vector<RadParam> ps = { PI("M", M), PI("N", sh.N0), PI("K", sh.K0), PI("N_odd", sh.N1),
         PI("K_odd", sh.K1), PI("parts", sh.parts), PI("n_expert", ne), PI("top_k", top_k),
         PI("group", group), PS("a_order", aord), PS("dtype", dt), PI("a_group", ag) };
+    if (skip6 >= 0) ps.push_back(PI("skip_mod6", skip6));
     RadArgs a = make_args(ts, ps);
     /* Room for the run map at the smallest prefill tile regardless of the hook, which sizes none
      * inside the decode band. */
@@ -26700,12 +26840,14 @@ static void moe_w4_gemm(const Plugin& pl, int64_t Tr, const MoeW4Shape& sh, int 
         const int32_t f = sorted[(size_t)i];
         int64_t e = 0;
         while (e + 1 < ne && off[(size_t)(e + 1)] <= i) ++e;
-        const int c = (int)(e & 1);
-        const int64_t x = e / 2, fc = Nc[c] / sh.parts, kbc = Kc[c] / group;
+        const int c = skip6 < 0 ? (int)(e & 1) : 0;
+        const bool present = skip6 < 0 || e % 6 != skip6;
+        const int64_t x = skip6 < 0 ? e / 2 : e - (e + 5 - skip6) / 6;
+        const int64_t fc = Nc[c] / sh.parts, kbc = Kc[c] / group;
         for (int64_t n = 0; n < N; ++n) {
             double want = 0.0;
             const int64_t pp = n / fy, j = n - pp * fy;
-            if (f >= 0 && i < live && j < fc) {
+            if (present && f >= 0 && i < live && j < fc) {
                 const int64_t tok = sh.sorted_a ? i : f / top_k, wr = pp * fc + j;
                 for (int64_t g = 0; g < kbc; ++g) {
                     if (g64) {
@@ -32017,7 +32159,7 @@ static void ar_wide_pattern(const Plugin& pl, const std::vector<int>& devs, cons
      * neither has a weighted eight-rank one (ar_wide_weighted), so the rule is checked without
      * weights whatever the environment. 40 bf16 elements are 5 words (5 % 4 != 0), 72 are 9
      * (9 % 8 != 0). */
-    if (world >= 4 && std::strstr(name, "twoshot")) {
+    if ((world == 4 || world == 8) && std::strstr(name, "twoshot")) {
         ScopedAr8 even(Ar8Set::weights, "off");
         const int64_t odd = world == 4 ? 40 : 72;
         const std::string w = std::to_string(world);
@@ -33197,7 +33339,7 @@ static void ar_hc_write_case(const Plugin& pl, const std::vector<int>& devs, con
          * "none" (the gate multiplies as it is -- exact against the host), then "sigmoid" (the
          * ulp-tolerant arm). */
         shapes = { { 8, 256, 2, 10, nullptr, false }, { 40, 512, 4, 6, "none", false },
-                   { 200, 2048, 2, 10, "sigmoid", true } };
+                   { 32, 2048, 4, 8, "none", true }, { 200, 2048, 2, 10, "sigmoid", true } };
     }
     const std::string nm(name);
     for (const Shape& sh : shapes) {
@@ -37446,6 +37588,12 @@ static void device_phase(const Plugin& pl) {
             /* A DFlash2 drafter's window: head_dim 128, gqa 8, window 2048, over a history past
              * it; the decode at the drafter's block of 8. */
             { "attn_prefill_h128_gqa8w_i8", 128, 8, 64, "i8", 2048, 4096 },
+            /* The same drafter at TP4: gqa 4 over a replicated KV head. */
+            { "attn_prefill_h128_gqa4w_i8", 128, 4, 64, "i8", 2048, 4096 },
+            { "attn_prefill_h128_gqa4w_bf16kv", 128, 4, 64, "bf16", 2048, 4096 },
+            { "attn_decode_h128_gqa4w_i8", 128, 4, 8, "i8", 2048, 4096 },
+            { "attn_decode_h128_gqa4w_i8", 128, 4, 16, "i8", 2048, 4096 },
+            { "attn_decode_h128_gqa4w_bf16kv", 128, 4, 1, "bf16", 2048, 4096 },
             { "attn_prefill_h128_gqa8w_bf16kv", 128, 8, 64, "bf16", 2048, 4096 },
             { "attn_decode_h128_gqa8w_i8", 128, 8, 8, "i8", 2048, 4096 },
             { "attn_decode_h128_gqa8w_bf16kv", 128, 8, 1, "bf16", 2048, 4096 },
@@ -37571,12 +37719,13 @@ static void device_phase(const Plugin& pl) {
         attn_verify_sweep(pl, "attn_decode_h128_gqa16_i8", 16, "i8");
         attn_verify_sweep(pl, "attn_decode_h128_gqa8_bf16kv", 8, "bf16");
         /* ...and on Qwen4-35B-A3B's 4-token-page units, gqa 8 and 4, both merge forms, plain and
-         * rotated int8 codes, over the bf16 and i8 caches. */
+         * rotated int8 codes, over the bf16, i8, i4r and i6r caches. */
         for (int g : { 8, 4 })
             for (int sequences : { 3, 40 })
                 for (bool rotated : { false, true }) {
                     attn_gq_fold_case(pl, sequences, true, rotated, 0, rotated, g);
-                    attn_gq_fold_case(pl, sequences, false, rotated, 3, rotated, g);
+                    for (int kvq : { 3, 4, 5 })
+                        attn_gq_fold_case(pl, sequences, false, rotated, kvq, rotated, g);
                 }
         for (int64_t n : { (int64_t)3, (int64_t)24 }) {
             attn_gq_fold_case(pl, n, false, false, 3);
@@ -38727,6 +38876,10 @@ static void device_phase(const Plugin& pl) {
                  { 2050, 600, 40, 2, false, true }, { 200, 300, 136, 2, true, false },
                  { 1521, 1024, 592, 0, false, false }, { 1521, 1024, 592, 0, false, false, true },
                  { 169, 5120, 9216, 0, false, false },
+                 { 1100, 1001, 200, 3, true, false }, { 200, 300, 136, 3, false, true },
+                 { 1100, 1001, 200, 4, false, true }, { 200, 300, 136, 4, true, false },
+                 { 1100, 1001, 200, 5, true, true }, { 200, 300, 136, 5, false, false },
+                 { 1100, 1001, 200, 6, false, false }, { 200, 300, 136, 6, true, true },
              })
             bias_gemm_numeric(pl, "gemm_bf16_nt_bias_tiled", s.M, s.N, s.K, s.act, s.bias, s.pitch,
                               s.f32);
@@ -38821,6 +38974,7 @@ static void device_phase(const Plugin& pl) {
         gemm_case(pl, "gemm_w4a8_prefill",   "w4a8",    256, 256, K, RAD_I8, 1, 0, 0, 256*K/2, 256*(K/128)*4);
         for (const int64_t m : { 1, 7, 63, 64, 65, 95, 96, 97, 127, 128, 129, 255, 256, 257 })
             gemm_case(pl, "gemm_w4a8_prefill", "w4a8", m, 256, K, RAD_I8, 1, 0, 0, 256*K/2, 256*(K/128)*4);
+        wa8_tiled_matches_m64(pl);
     }
 
     /* --- the fp8 activation quantiser and the device sampler --- */
@@ -39553,6 +39707,15 @@ static void device_phase(const Plugin& pl) {
             moe_iqr_pack_case(pl, 8192, false);
             moe_iqr_pack_case(pl, 3277, true);
         }
+        if (sel("moe_gemm_w4a8i8_sparse6")) {
+            for (int skip = 0; skip < 6; ++skip)
+                for (int64_t rows : { 10, 64, 200 }) {
+                    const std::string label = "TP6 down skip=" + std::to_string(skip);
+                    // The model's per-rank down projection: 2560 outputs, 128-wide K.
+                    MoeW4Shape shape{label.c_str(), 2560, 128, 2560, 128, 1, 13, true};
+                    moe_w4_gemm(pl, rows, shape, 2, false, false, 10, 1, 128, false, skip);
+                }
+        }
         const bool w4 = sel("moe_gemm_w4a8i8"), w4m = sel("moe_gemm_w4a8i8_mod4");
         const bool w8 = sel("moe_gemm_i8a8"), w8m = sel("moe_gemm_i8a8_mod4");
         if ((w4 || w4m || w8 || w8m) && !g_case)
@@ -40253,10 +40416,12 @@ static void device_phase(const Plugin& pl) {
                               "ar_twoshot_3rank_exact", "ar_twoshot_3rank_ti8", "ar_gather_3rank",
                               "ar_oneshot_4rank_exact", "ar_twoshot_4rank_exact",
                               "ar_twoshot_4rank_ti8", "ar_gather_4rank", "ar_oneshot_8rank_exact",
-                              "ar_twoshot_8rank_exact", "ar_gather_8rank" }) {
+                              "ar_twoshot_8rank_exact", "ar_gather_8rank",
+                              "ar_oneshot_6rank_exact", "ar_twoshot_6rank_exact", "ar_gather_6rank" }) {
         for (const std::string& n : { std::string(base), std::string(base) + "_host" }) {
             if (!sel(n.c_str())) continue;
             const int world = std::strstr(base, "8rank") ? 8
+                            : std::strstr(base, "6rank") ? 6
                             : std::strstr(base, "4rank") ? 4
                             : std::strstr(base, "3rank") ? 3 : 2;
             if (!g_case) {
@@ -40318,15 +40483,17 @@ static void device_phase(const Plugin& pl) {
     /* The fused write rows at both widths and both gathers. The `_host` twins take the same
      * calls; they differ only in where the mailbox lives. */
     for (const char* base : { "ar_hc_write", "ar_gather_hc_write",
-                              "ar_hc_write_4rank", "ar_gather_hc_write_4rank" }) {
+                              "ar_hc_write_4rank", "ar_gather_hc_write_4rank",
+                              "ar_hc_write_6rank", "ar_gather_hc_write_6rank" }) {
         for (const std::string& n : { std::string(base), std::string(base) + "_host" }) {
             if (!sel(n.c_str())) continue;
             if (!g_case) std::printf("\ncross-rank, fused with the gated residual write\n");
             std::printf("  %s\n", n.c_str());
-            ar_hc_write_case(pl, devs, n.c_str(), std::strstr(base, "4rank") ? 4 : 2,
+            ar_hc_write_case(pl, devs, n.c_str(), std::strstr(base, "6rank") ? 6 :
+                             std::strstr(base, "4rank") ? 4 : 2,
                              std::strstr(base, "gather") != nullptr);
             /* The host twins keep the plain kernels: their mailbox is read over the link. */
-            if (!std::strstr(base, "4rank") && n == base) {
+            if (!std::strstr(base, "4rank") && !std::strstr(base, "6rank") && n == base) {
                 ar_hc_forms_case(pl, devs, n.c_str(), std::strstr(base, "gather") != nullptr);
                 ar_hc_coded_case(pl, devs, n.c_str(), std::strstr(base, "gather") != nullptr);
             }

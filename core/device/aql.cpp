@@ -85,6 +85,7 @@
 namespace rad {
 
 int aql_vmem_device_of(const void* addr, int* dev);
+bool aql_vmem_extent(uintptr_t addr, uintptr_t* lo, uintptr_t* hi);   /* the reservation holding addr */
 
 namespace {
 void stamp_hold(hsa_signal_t h, bool on);
@@ -1251,7 +1252,7 @@ int64_t stuck_ms() {
  * argument slot (read for the kernel's whole run) needs. Consecutive unbarred dispatches (both
  * tape overlaps and chained launches) are capped at kChainUnbarredMax, so the margin is that run
  * plus two. */
-constexpr uint32_t kChainUnbarredMax = 64;
+constexpr uint32_t kChainUnbarredMax = 1024;
 constexpr uint64_t kReserveMargin = (uint64_t)kChainUnbarredMax + 2;
 
 /* The wait for room in a full ring sleeps rather than spins. A full queue holds thousands of
@@ -1312,7 +1313,16 @@ inline int reserve(Stream* s, uint64_t* out) {
  * chained launch's or not: no launch was ordered against the write. */
 inline void host_writes_out(Stream* s) {
     _mm_sfence();
-    if (s->hdp) *s->hdp = 1;
+    if (s->hdp) {
+        *s->hdp = 1;
+        /* The flush request is a posted PCIe write, so the CPU moves on before the GPU has
+         * flushed its host data path (HDP). The doorbell the caller rings next can then start
+         * the kernel on stale arguments, usually what this ring slot held before the ring
+         * wrapped. PCIe does not let the read pass the write, and the GPU answers it only after
+         * the flush, so the arguments are in VRAM before the doorbell. This costs one uncached
+         * round trip per dispatch; do not remove it. */
+        (void)*s->hdp;
+    }
 }
 
 inline void publish(Stream* s, uint64_t idx, uint16_t header, uint16_t setup) {
@@ -2050,11 +2060,22 @@ Loc locate(const void* p, const Stream* s, const void** gpu) {
             hsa_device_type_t t;
             if (hsa_agent_get_info(info.agentOwner, HSA_AGENT_INFO_DEVICE, &t) != HSA_STATUS_SUCCESS)
                 return kPageable;
+            /* The size the runtime reports for an HSA_VMEM pointer can run past the reservation
+             * it is in, and an entry for that tail would keep calling whatever the host later maps
+             * there (a new malloc arena, say) device memory, until the next invalidation. Cache only
+             * the part inside the reservation, and nothing for a VMEM address in none. */
+            uintptr_t klo = (uintptr_t)info.agentBaseAddress, khi = klo + (uintptr_t)info.sizeInBytes;
+            bool keep = true;
+            if (info.type == HSA_EXT_POINTER_TYPE_HSA_VMEM) {
+                uintptr_t rlo = 0, rhi = 0;
+                if (aql_vmem_extent((uintptr_t)p, &rlo, &rhi)) { klo = std::max(klo, rlo); khi = std::min(khi, rhi); }
+                else keep = false;
+            }
             if (t == HSA_DEVICE_TYPE_CPU) {
-                loc_keep(info.agentBaseAddress, info.sizeInBytes, 0, 0, gen);
+                if (keep && khi > klo) loc_keep((const void*)klo, (size_t)(khi - klo), 0, 0, gen);
                 return kHost;
             }
-            loc_keep(info.agentBaseAddress, info.sizeInBytes, 0, info.agentOwner.handle, gen);
+            if (keep && khi > klo) loc_keep((const void*)klo, (size_t)(khi - klo), 0, info.agentOwner.handle, gen);
             return info.agentOwner.handle == s->agent.handle ? kDevLocal : kDevPeer;
         }
         case HSA_EXT_POINTER_TYPE_IPC:
@@ -2354,19 +2375,26 @@ void a_stream_counts(int ord, int* open, int* idle) {
  * the caller answers for nothing being launched on the card meanwhile (a fleet with every other
  * model off the card and the one asking stopped in its bring-up). The kept queues were drained
  * when their streams closed. */
+void dma_trim(int ord);
+
 int a_stream_trim(int ord, int keep) {
     if (ord < 0 || ord >= kMaxDevices) return 0;
     std::vector<Stream*> go;
+    bool any_live = false;
+    size_t left = 0;
     {
         std::lock_guard<std::mutex> lk(g_spare_mu);
         {
             std::lock_guard<std::mutex> ls(G().streams_mu);
-            for (const Stream* s : G().streams)
-                if (s->ord == ord && hsa_queue_load_read_index_scacquire(s->q) !=
-                                         hsa_queue_load_write_index_scacquire(s->q))
+            for (const Stream* s : G().streams) {
+                if (s->ord != ord) continue;
+                if (!s->in_spare.load(std::memory_order_acquire)) any_live = true;
+                if (hsa_queue_load_read_index_scacquire(s->q) !=
+                    hsa_queue_load_write_index_scacquire(s->q))
                     return 0;
+            }
         }
-        size_t left = g_spare[ord][0].size() + g_spare[ord][1].size();
+        left = g_spare[ord][0].size() + g_spare[ord][1].size();
         for (int hi = 1; hi >= 0; --hi) {
             auto& v = g_spare[ord][hi];
             for (size_t i = v.size(); i > 0 && left > (size_t)std::max(keep, 0); --i) {
@@ -2379,6 +2407,9 @@ int a_stream_trim(int ord, int keep) {
         }
     }
     for (Stream* s : go) stream_close(s);
+    /* When no compute streams remain on an idle card (e.g. after TTL unload), also tear down
+     * idle KFD SDMA queues so the kernel driver can runtime-suspend the GPU. */
+    if (keep <= 0 && !any_live && left == 0) dma_trim(ord);
     return (int)go.size();
 }
 
@@ -2405,6 +2436,8 @@ int a_stream_sync(RadStream rs) {
  * So each signal carries the (queue, packet index) of every wait naming it and returns to the
  * free list when both conditions hold. The host never blocks on this; the pool grows to the
  * number of records in flight. */
+struct DmaQueue;
+
 struct Sig {
     hsa_signal_t h{};
     bool         irq = false;                              /* an interrupt signal */
@@ -2415,11 +2448,13 @@ struct Sig {
     /* Threads currently inside host_wait(g->h) in a_event_sync(): keeps the signal out of the free
      * list even if another thread re-records or destroys the event after g->h reaches 0. */
     std::atomic<int>      host_waiters{0};
-    /* A prefetch DMA queue's list polls it (a_xp_list): the card whose queue, -1 for none, and the
-     * list number the queue writes to its finish word once the engine is past the poll. A DMA
-     * poll is no queue packet, so `waiters` cannot hold it. */
-    std::atomic<int32_t>  xp_dev{-1};
-    std::atomic<uint32_t> xp_list{0};
+    /* A DMA list polls it (a_xp_list, a_memcpy_list_event, a_xp_after): the queue, null for none,
+     * and the list number the queue writes to its finish word once the engine is past the poll. A
+     * DMA poll is no queue packet, so `waiters` cannot hold it. One mark per kind of DMA queue
+     * (mark_slot): the copy lists' engine and the prefetch engine may poll one signal at the same
+     * time (a stage list's completion), and either may get past its poll first. */
+    std::atomic<const DmaQueue*> poll_q[2] = {nullptr, nullptr};
+    std::atomic<uint32_t>        poll_list[2] = {0u, 0u};
 };
 
 struct SigPool {
@@ -2434,12 +2469,21 @@ SigPool& pool() {
     return *p;
 }
 
-bool xp_list_finished(int ord, uint32_t k);
+bool dma_list_finished(const DmaQueue* q, uint32_t k);
+int  mark_slot(const DmaQueue* q);
+
+/* Marks `g` as polled by list `k` of queue `q`: kept out of reuse until the queue finishes it. A
+ * later list of the same queue only moves the mark on, since a queue finishes its lists in order. */
+void set_mark(Sig* g, const DmaQueue* q, uint32_t k) {
+    const int i = mark_slot(q);
+    g->poll_list[i].store(k, std::memory_order_relaxed);
+    g->poll_q[i].store(q, std::memory_order_release);
+}
 
 /* A signal at 0 can still be awaited: by a queue packet not yet consumed (`waiters`), by a host
- * thread inside a_event_sync (`host_waiters`), or by a prefetch DMA list that has not yet read it
- * (`xp_dev`). Reused then, its next user's 1 would be what that wait sees, and the wait would hang
- * behind work that waits for it. */
+ * thread inside a_event_sync (`host_waiters`), or by a DMA list that has not yet read it
+ * (`poll_q`). Reused then, its next user's 1 would be what that wait sees, and the wait would
+ * hang behind work that waits for it. */
 bool reusable(const Sig* g) {
     if (g->stamped || g->host_waiters.load(std::memory_order_acquire) > 0 ||
         hsa_signal_load_relaxed(g->h) != 0)
@@ -2448,8 +2492,10 @@ bool reusable(const Sig* g) {
         hsa_queue_t* q = queue_of(w.first);
         if (q && hsa_queue_load_read_index_relaxed(q) <= w.second) return false;
     }
-    const int32_t xd = g->xp_dev.load(std::memory_order_acquire);
-    if (xd >= 0 && !xp_list_finished(xd, g->xp_list.load(std::memory_order_relaxed))) return false;
+    for (int i = 0; i < 2; ++i) {
+        const DmaQueue* dq = g->poll_q[i].load(std::memory_order_acquire);
+        if (dq && !dma_list_finished(dq, g->poll_list[i].load(std::memory_order_relaxed))) return false;
+    }
     return true;
 }
 
@@ -2457,7 +2503,7 @@ bool reusable(const Sig* g) {
 void sig_free(SigPool& p, Sig* g) {
     g->dma = false;
     g->waiters.clear();
-    g->xp_dev.store(-1, std::memory_order_relaxed);
+    for (auto& q : g->poll_q) q.store(nullptr, std::memory_order_relaxed);
     p.free[g->irq].push_back(g);
 }
 
@@ -2795,7 +2841,10 @@ RadTape a_tape_end(int keep) {
         _mm_sfence();
         /* ka may recycle recently freed VRAM still hot in GPU L2; flush HDP and bump host_epoch
          * so the first play of this tape invalidates L2 before any plain kernel reads t->karg. */
-        if (!d.host_kargs && d.hdp_flush) *d.hdp_flush = 1;
+        if (!d.host_kargs && d.hdp_flush) {
+            *d.hdp_flush = 1;
+            (void)*d.hdp_flush;   /* completed, not only posted (host_writes_out) */
+        }
         d.host_epoch.fetch_add(1, std::memory_order_acq_rel);
         t->karg = static_cast<char*>(ka);
         note_alloc(ka, (int64_t)t->karg_host.size(), -1);
@@ -3411,13 +3460,14 @@ struct DmaBo {
 };
 
 struct DmaQueue {
-    std::once_flag      once;
     std::mutex          mu;
-    bool                ok = false;
+    std::atomic<bool>   ok{false};
+    std::atomic<bool>   failed{false};           /* permanent open failure; do not retry */
     DmaBo               ring, ptrs;
     uint32_t*           rb = nullptr;
     volatile uint64_t*  rptr = nullptr;          /* bytes the engine has read, written by the engine */
     volatile uint64_t*  wptr = nullptr;          /* bytes written, for the firmware */
+    void*               db_map = nullptr;        /* mmap base of doorbell page */
     volatile uint64_t*  db = nullptr;
     uint64_t            w = 0;                   /* bytes written, monotonic */
     uint32_t            qid = 0;
@@ -3425,12 +3475,13 @@ struct DmaQueue {
     hsa_signal_t        gate{};                  /* the link gate: odd while a stream holds the link */
     bool                held = false;            /* the last hold issued, for the alternation check */
     std::atomic<bool>   ever_held{false};        /* a stream has held this card's link at least once */
-    std::atomic<bool>   tried{false};            /* dma_open has run, for the startup report */
+    std::atomic<bool>   tried{false};            /* dma_open has run at least once */
     std::string         why;                     /* why it failed */
     /* For a queue whose lists each end by writing their number to `fin` (the lane's and the
      * expert prefetch's), the room check uses the end of the last finished list as a lower bound
      * on what the engine has read. The engine's written-back read pointer can stop moving on such
      * a queue while the engine runs on, and a ring the host thinks full would wait forever. */
+    Sig*                fin_sig = nullptr;
     volatile uint32_t*  fin = nullptr;
     uint32_t            lists = 0;               /* lists handed over; list k ends at ends[k % kDmaEnds] */
     uint64_t            seen = 0;                /* the most the room check has known read, under the lock */
@@ -3439,6 +3490,8 @@ struct DmaQueue {
 constexpr uint32_t kDmaEnds = 4096;
 DmaQueue g_dma[kMaxDevices];
 DmaQueue g_dma_xp[kMaxDevices];   /* the expert prefetch's, on the card's second engine */
+
+int mark_slot(const DmaQueue* q) { return q >= g_dma_xp && q < g_dma_xp + kMaxDevices ? 1 : 0; }
 
 /* Minor of the render node (/dev/dri/renderD<minor>) a card's buffers are CPU-mapped through, from
  * the driver's topology entry for its gpu_id. */
@@ -3552,7 +3605,7 @@ hsa_signal_t* gate_signal(int ord) {
 DmaQueue* dma_queue_open(int ord) {
     if (ord < 0 || ord >= kMaxDevices) return nullptr;
     DmaQueue& q = g_dma[ord];
-    return q.tried.load(std::memory_order_acquire) && q.ok ? &q : nullptr;
+    return q.ok.load(std::memory_order_acquire) ? &q : nullptr;
 }
 
 bool dma_open(int ord, DmaQueue* q, std::string* why, uint32_t engine = 0, bool gated = true) {
@@ -3598,6 +3651,7 @@ bool dma_open(int ord, DmaQueue* q, std::string* why, uint32_t engine = 0, bool 
         dma_bo_free(gpu_id, &q->ring);
         return false;
     }
+    q->db_map = m;
     q->db = (volatile uint64_t*)((char*)m + (a.doorbell_offset & (kDoorbellPage - 1)));
     q->w = 0;
     if (!gated) return true;
@@ -3609,6 +3663,43 @@ bool dma_open(int ord, DmaQueue* q, std::string* why, uint32_t engine = 0, bool 
     return true;
 }
 
+void dma_close(int ord, DmaQueue* q) {
+    if (!q || ord < 0 || ord >= kMaxDevices || ord >= (int)G().dev.size()) return;
+    std::lock_guard<std::mutex> lk(q->mu);
+    if (!q->ok.load(std::memory_order_acquire) || q->held) return;
+    /* Refuse to tear down a queue with lists still in flight. */
+    const volatile uint32_t* fp = __atomic_load_n(&q->fin, __ATOMIC_ACQUIRE);
+    if (fp && *fp != q->lists) return;
+    if (!fp && q->rptr && *q->rptr != q->w) return;
+    q->ok.store(false, std::memory_order_release);
+    __atomic_store_n(&q->fin, (volatile uint32_t*)nullptr, __ATOMIC_RELEASE);
+    if (q->qid) {
+        kfd_ioctl_destroy_queue_args d{};
+        d.queue_id = q->qid;
+        ioctl(G().kfd, AMDKFD_IOC_DESTROY_QUEUE, &d);
+        q->qid = 0;
+    }
+    if (q->db_map) {
+        munmap(q->db_map, kDoorbellPage);
+        q->db_map = nullptr;
+    }
+    q->db = nullptr;
+    const uint32_t gpu_id = G().dev[(size_t)ord].kfd_id;
+    dma_bo_free(gpu_id, &q->ptrs);
+    dma_bo_free(gpu_id, &q->ring);
+    q->rb = nullptr;
+    q->rptr = nullptr;
+    q->wptr = nullptr;
+    q->w = 0;
+    q->seen = 0;
+}
+
+void dma_trim(int ord) {
+    if (ord < 0 || ord >= kMaxDevices) return;
+    dma_close(ord, &g_dma[ord]);
+    dma_close(ord, &g_dma_xp[ord]);
+}
+
 inline uint64_t dma_read(const DmaQueue* q);
 
 /* The DMA lanes' part of dump_queues. A list stops at the gate while held, so a gate left odd
@@ -3617,24 +3708,43 @@ inline uint64_t dma_read(const DmaQueue* q);
 void dump_dma_lanes() {
     for (int c = 0; c < kMaxDevices; ++c) {
         DmaQueue& q = g_dma[c];
-        if (!q.tried.load(std::memory_order_acquire) || !q.ok) continue;
+        std::unique_lock<std::mutex> lk(q.mu, std::try_to_lock);
+        if (!lk.owns_lock()) {
+            if (q.ok.load(std::memory_order_acquire))
+                RAD_ERR("  device %d DMA lane: busy (writer holds lane lock), %u lists handed over",
+                        c, __atomic_load_n(&q.lists, __ATOMIC_RELAXED));
+            continue;
+        }
+        if (!q.ok.load(std::memory_order_acquire)) continue;
+        const volatile uint32_t* fp = __atomic_load_n(&q.fin, __ATOMIC_ACQUIRE);
+        const uint64_t rd = q.rptr ? dma_read(&q) : 0;
         RAD_ERR("  device %d DMA lane: ring written %" PRIu64 " B, read %" PRIu64 " B; %u lists handed "
                 "over, %" PRIu32 " finished; link gate %" PRId64 " (%s), last hold issued %s",
-                c, (uint64_t)q.w, dma_read(&q), q.lists, q.fin ? *q.fin : 0u,
+                c, (uint64_t)q.w, rd, q.lists, fp ? *fp : 0u,
                 (int64_t)hsa_signal_load_relaxed(q.gate),
                 (hsa_signal_load_relaxed(q.gate) & 1) ? "held" : "free", q.held ? "on" : "off");
     }
     for (int c = 0; c < kMaxDevices; ++c) {
         DmaQueue& q = g_dma_xp[c];
-        if (!q.tried.load(std::memory_order_acquire) || !q.ok) continue;
+        std::unique_lock<std::mutex> lk(q.mu, std::try_to_lock);
+        if (!lk.owns_lock()) {
+            if (q.ok.load(std::memory_order_acquire))
+                RAD_ERR("  device %d prefetch DMA queue: busy (writer holds lane lock), %u lists handed over",
+                        c, __atomic_load_n(&q.lists, __ATOMIC_RELAXED));
+            continue;
+        }
+        if (!q.ok.load(std::memory_order_acquire)) continue;
+        const volatile uint32_t* fp = __atomic_load_n(&q.fin, __ATOMIC_ACQUIRE);
+        const uint64_t rd = q.rptr ? dma_read(&q) : 0;
         RAD_ERR("  device %d prefetch DMA queue: ring written %" PRIu64 " B, read %" PRIu64 " B; %u lists "
-                "handed over, %u finished", c, (uint64_t)q.w, dma_read(&q), q.lists, q.fin ? *q.fin : 0u);
+                "handed over, %u finished", c, (uint64_t)q.w, rd, q.lists, fp ? *fp : 0u);
     }
 }
 
 void dma_lanes_progress(uint64_t cards, uint64_t* progress, bool* has_pending) {
-    auto take = [&](const DmaQueue& q) {
-        if (!q.tried.load(std::memory_order_acquire) || !q.ok) return;
+    auto take = [&](DmaQueue& q) {
+        std::unique_lock<std::mutex> lk(q.mu, std::try_to_lock);
+        if (!lk.owns_lock() || !q.ok.load(std::memory_order_acquire)) return;
         const uint64_t r = q.rptr ? *q.rptr : 0;
         const uint64_t w = q.wptr ? *q.wptr : 0;
         const volatile uint32_t* fp = __atomic_load_n(&q.fin, __ATOMIC_ACQUIRE);
@@ -3655,43 +3765,46 @@ inline uint64_t sig_value_addr(const Sig* g) {
     return (uint64_t)g->h.handle + offsetof(amd_signal_t, value);
 }
 
-/* The card's queue, opened on first use; null (after one warning) if the driver refuses. */
+/* The card's queue, opened on first use (and reopened after dma_trim); null (after one warning)
+ * if the driver refuses. */
 DmaQueue* dma_queue(int ord) {
     if (ord < 0 || ord >= kMaxDevices || ord >= (int)G().dev.size()) return nullptr;
     DmaQueue& q = g_dma[ord];
-    std::call_once(q.once, [&] {
-        std::string why;
-        const auto t0 = std::chrono::steady_clock::now();
-        q.ok = dma_open(ord, &q, &why);
-        q.why = why;
+    if (q.ok.load(std::memory_order_acquire)) return &q;
+    if (q.failed.load(std::memory_order_acquire)) return nullptr;
+    std::lock_guard<std::mutex> lk(q.mu);
+    if (q.ok.load(std::memory_order_acquire)) return &q;
+    if (q.failed.load(std::memory_order_acquire)) return nullptr;
+    const bool first = !q.tried.load(std::memory_order_acquire);
+    std::string why;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool opened = dma_open(ord, &q, &why);
+    if (opened) {
+        aql::g_dump_lanes = dump_dma_lanes;
+        aql::g_dma_progress.store(&dma_lanes_progress, std::memory_order_release);
+        if (!q.fin_sig) q.fin_sig = sig_get(false);
+        if (q.fin_sig) {
+            hsa_signal_silent_store_relaxed(q.fin_sig->h, (hsa_signal_value_t)q.lists);
+            if (!q.ends) q.ends.reset(new uint64_t[kDmaEnds]());
+            else std::memset(q.ends.get(), 0, kDmaEnds * sizeof(uint64_t));
+            __atomic_store_n(&q.fin, (volatile uint32_t*)(uintptr_t)sig_value_addr(q.fin_sig),
+                             __ATOMIC_RELEASE);
+        }
+        q.ok.store(true, std::memory_order_release);
         q.tried.store(true, std::memory_order_release);
-        if (q.ok) {
-            aql::g_dump_lanes = dump_dma_lanes;
-            aql::g_dma_progress.store(&dma_lanes_progress, std::memory_order_release);
-        }
-        if (q.ok) {
-            /* The engine's written-back read pointer can stop moving while the engine runs on (the
-             * expert prefetch's queue has the same quirk), and a ring the host thinks full would
-             * wait forever -- a large pool's load fill wedged exactly there. So every list ends by
-             * writing its number to a signal's value, which bounds the engine's progress from below
-             * without trusting the read pointer (dma_read). */
-            if (Sig* f = sig_get(false)) {
-                hsa_signal_silent_store_relaxed(f->h, 0);
-                q.ends.reset(new uint64_t[kDmaEnds]());
-                __atomic_store_n(&q.fin, (volatile uint32_t*)(uintptr_t)sig_value_addr(f),
-                                 __ATOMIC_RELEASE);
-            }
-        }
-        if (q.ok)
+        if (first)
             RAD_INFO("device: card %d copy lists go to DMA engine 0 on a queue of this process's own "
                      "(%.1f ms to open)", ord,
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-        if (!q.ok)
-            RAD_WARN("device: card %d has no DMA queue of this process's own (%s); copy lists go as "
-                     "copy kernels, which share the compute units with the running kernels and slow "
-                     "the prefill stager down", ord, why.c_str());
-    });
-    return q.ok ? &q : nullptr;
+    } else {
+        q.why = why;
+        q.failed.store(true, std::memory_order_release);
+        q.tried.store(true, std::memory_order_release);
+        RAD_WARN("device: card %d has no DMA queue of this process's own (%s); copy lists go as "
+                 "copy kernels, which share the compute units with the running kernels and slow "
+                 "the prefill stager down", ord, why.c_str());
+    }
+    return opened ? &q : nullptr;
 }
 
 /* Bytes the engine has read: its written-back read pointer, or the end of the last finished list
@@ -3751,37 +3864,44 @@ void dma_kick(DmaQueue* q) {
 DmaQueue* xp_queue(int ord) {
     if (ord < 0 || ord >= kMaxDevices || ord >= (int)G().dev.size()) return nullptr;
     DmaQueue& q = g_dma_xp[ord];
-    std::call_once(q.once, [&] {
-        std::string why;
-        Sig* g = sig_get(false);
-        if (g) {
-            hsa_signal_silent_store_relaxed(g->h, 0);
-            q.ends.reset(new uint64_t[kDmaEnds]());
-            q.ok = dma_open(ord, &q, &why, 1, false);
-            if (q.ok) {
-                __atomic_store_n(&q.fin, (volatile uint32_t*)(uintptr_t)sig_value_addr(g),
-                                 __ATOMIC_RELEASE);
-                aql::g_dma_progress.store(&dma_lanes_progress, std::memory_order_release);
-            }
-        } else {
-            why = "no signal could be made for its lists' numbers";
+    if (q.ok.load(std::memory_order_acquire)) return &q;
+    if (q.failed.load(std::memory_order_acquire)) return nullptr;
+    std::lock_guard<std::mutex> lk(q.mu);
+    if (q.ok.load(std::memory_order_acquire)) return &q;
+    if (q.failed.load(std::memory_order_acquire)) return nullptr;
+    std::string why;
+    if (!q.fin_sig) q.fin_sig = sig_get(false);
+    bool opened = false;
+    if (q.fin_sig) {
+        hsa_signal_silent_store_relaxed(q.fin_sig->h, (hsa_signal_value_t)q.lists);
+        if (!q.ends) q.ends.reset(new uint64_t[kDmaEnds]());
+        else std::memset(q.ends.get(), 0, kDmaEnds * sizeof(uint64_t));
+        opened = dma_open(ord, &q, &why, 1, false);
+        if (opened) {
+            __atomic_store_n(&q.fin, (volatile uint32_t*)(uintptr_t)sig_value_addr(q.fin_sig),
+                             __ATOMIC_RELEASE);
+            aql::g_dma_progress.store(&dma_lanes_progress, std::memory_order_release);
+            q.ok.store(true, std::memory_order_release);
         }
+    } else {
+        why = "no signal could be made for its lists' numbers";
+    }
+    q.tried.store(true, std::memory_order_release);
+    if (!opened) {
         q.why = why;
-        q.tried.store(true, std::memory_order_release);
-        if (!q.ok)
-            RAD_INFO("device: card %d has no DMA queue on the second engine for the expert "
-                     "prefetch (%s)", ord, why.c_str());
-    });
-    return q.ok ? &q : nullptr;
+        q.failed.store(true, std::memory_order_release);
+        RAD_INFO("device: card %d has no DMA queue on the second engine for the expert "
+                 "prefetch (%s)", ord, why.c_str());
+    }
+    return opened ? &q : nullptr;
 }
 
-/* Whether card `ord`'s prefetch queue has finished list `k`, or a later one: its lists finish in
- * order, so the engine is then past every packet list `k` holds. */
-bool xp_list_finished(int ord, uint32_t k) {
-    if (ord < 0 || ord >= kMaxDevices) return true;
-    const DmaQueue& q = g_dma_xp[ord];
-    if (!q.fin) return true;
-    return (int32_t)(*q.fin - k) >= 0;
+/* Whether queue `q` has finished list `k`, or a later one: its lists finish in order, so the
+ * engine is then past every packet list `k` holds. */
+bool dma_list_finished(const DmaQueue* q, uint32_t k) {
+    const volatile uint32_t* fp = __atomic_load_n(&q->fin, __ATOMIC_ACQUIRE);
+    if (!fp) return true;
+    return (int32_t)(*fp - k) >= 0;
 }
 
 int a_xp_supported(int device) { return xp_queue(device) != nullptr; }
@@ -3921,6 +4041,7 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
     Sig* in = (Sig*)mark;
     DmaQueue* lane = dma_queue_open(ord);
     std::lock_guard<std::mutex> lk(dq->mu);
+    if (!dq->ok.load(std::memory_order_acquire) || !dq->rb || !dq->rptr) return RAD_E_UNSUPPORTED;
     const bool yields = n > 0 && lane && lane->ever_held.load(std::memory_order_acquire) &&
                         lane->gate.handle && !(flags & RAD_XP_NO_YIELD);
     if (flags & RAD_XP_NO_WAIT) {
@@ -3977,10 +4098,7 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
             /* The mark stays out of the pool until the engine is past this poll: the finish word
              * reaches lists only behind it. Deferring this publish until all packets succeed
              * ensures a failed list never orphans `in` or submits partial packets. */
-            if (in) {
-                in->xp_list.store(k, std::memory_order_relaxed);
-                in->xp_dev.store(ord, std::memory_order_release);
-            }
+            if (in) set_mark(in, dq, k);
             dma_kick(dq);
         }
     }
@@ -4041,8 +4159,9 @@ int a_event_dma_complete(RadEvent re, RadStream rs) {
 
 int64_t a_xp_behind(int ord) {
     DmaQueue* dq = (ord >= 0 && ord < kMaxDevices) ? &g_dma_xp[ord] : nullptr;
-    if (!dq || !dq->tried.load(std::memory_order_acquire) || !dq->ok) return 0;
+    if (!dq || !dq->tried.load(std::memory_order_acquire) || !dq->ok.load(std::memory_order_acquire)) return 0;
     std::lock_guard<std::mutex> lk(dq->mu);
+    if (!dq->ok.load(std::memory_order_acquire) || !dq->fin) return 0;
     return (int64_t)(uint32_t)(dq->lists - *dq->fin);
 }
 
@@ -4058,6 +4177,70 @@ void* a_alloc_uncached(int64_t bytes) {
 
 void a_free_uncached(void* p) {
     if (p) (void)hipFree(p);
+}
+
+/* One copy of a list, at the addresses the engine uses. */
+struct DmaCopy { const RadCopySeg* seg; uint64_t dst, src; };
+
+/* The engine holds its queue until the signal reads 0. */
+int dma_poll(DmaQueue* dq, const Sig* g) {
+    const uint64_t a = sig_value_addr(g);
+    const uint32_t poll[6] = { kSdmaPoll | (3u << 28) /* equal */ | (1u << 31) /* memory */,
+                               (uint32_t)a, (uint32_t)(a >> 32), 0u, 0xffffffffu,
+                               10u /* interval */ | (0xfffu << 16) /* retry forever */ };
+    return dma_put(dq, poll, 6);
+}
+
+int dma_fence(DmaQueue* dq, uint64_t a, uint32_t v) {
+    const uint32_t fence[4] = { kSdmaFence | (3u << 16) /* uncached */, (uint32_t)a, (uint32_t)(a >> 32), v };
+    return dma_put(dq, fence, 4);
+}
+
+/* The copies of a list. A yielding list checks the gate before its first copy and after every
+ * piece (copies are cut to piece size), so a hold starting mid-list shares the link for one piece
+ * at most. Skipped on a card whose link was never held (no collective, e.g. one card alone), where
+ * the checks would cost 5% of a link-bound prefill. Called under dq->mu. */
+int dma_copies(DmaQueue* dq, const std::vector<DmaCopy>& dma, unsigned flags) {
+    const bool yield = (flags & RAD_COPY_YIELD) != 0 &&
+                       dq->ever_held.load(std::memory_order_acquire);
+    const uint64_t piece = yield ? std::min(kYieldBytes, kSdmaMaxCopy) : kSdmaMaxCopy;
+    const uint64_t ga = (uint64_t)dq->gate.handle + offsetof(amd_signal_t, value);
+    const uint32_t gate[6] = { kSdmaPoll | (3u << 28) /* equal */ | (1u << 31) /* memory */,
+                               (uint32_t)ga, (uint32_t)(ga >> 32), 0u, 1u /* the low bit */,
+                               10u /* interval */ | (0xfffu << 16) /* retry forever */ };
+    uint64_t since = piece;
+    int rc = RAD_OK;
+    for (size_t i = 0; rc == RAD_OK && i < dma.size(); ++i) {
+        const uint64_t bytes = (uint64_t)dma[i].seg->bytes;
+        for (uint64_t o = 0; rc == RAD_OK && o < bytes; o += piece) {
+            const uint64_t len = std::min(piece, bytes - o);
+            const uint64_t sa = dma[i].src + o, da = dma[i].dst + o;
+            if (yield && since >= piece) {
+                rc = dma_put(dq, gate, 6);
+                since = 0;
+                if (rc != RAD_OK) break;
+            }
+            const uint32_t cp[7] = { kSdmaCopy, (uint32_t)(len - 1), 0u,
+                                     (uint32_t)sa, (uint32_t)(sa >> 32),
+                                     (uint32_t)da, (uint32_t)(da >> 32) };
+            rc = dma_put(dq, cp, 7);
+            since += len;
+        }
+    }
+    return rc;
+}
+
+/* Ends a list by naming it: the engine writes the number when everything before it is done, which
+ * the room check trusts over the read pointer (see dma_read). Called under dq->mu. */
+int dma_name(DmaQueue* dq) {
+    if (!dq->fin) return RAD_OK;
+    const uint32_t k = dq->lists + 1;
+    const int rc = dma_fence(dq, (uint64_t)(uintptr_t)dq->fin, k);
+    if (rc == RAD_OK) {
+        dq->ends[k % kDmaEnds] = dq->w;
+        dq->lists = k;
+    }
+    return rc;
 }
 
 /* The engine waits for the stream, copies, and the stream waits for the engine (the two barriers
@@ -4076,8 +4259,7 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
         (void)dma_queue(s->ord);
         return RAD_OK;
     }
-    struct Dma { const RadCopySeg* seg; uint64_t dst, src; };
-    std::vector<Dma> dma;
+    std::vector<DmaCopy> dma;
     dma.reserve((size_t)n);
     bool card = false;                       /* a copy reads or writes this card's memory */
     /* Stream order is kept by two barriers and a signal each way. The first barrier completes
@@ -4090,7 +4272,7 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
         if (dma.empty()) return RAD_OK;
         DmaQueue* dq = dma_queue(s->ord);
         if (!dq) {
-            for (const Dma& c : dma) RAD_TRY(a_memcpy_async(c.seg->dst, c.seg->src, c.seg->bytes, rs));
+            for (const DmaCopy& c : dma) RAD_TRY(a_memcpy_async(c.seg->dst, c.seg->src, c.seg->bytes, rs));
             dma.clear();
             card = false;
             return RAD_OK;
@@ -4117,67 +4299,25 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
             dma.clear();
             return rc;
         }
+        bool closed = false;
         {
             std::lock_guard<std::mutex> lk(dq->mu);
-            const uint64_t saved_w = dq->w;
-            const uint64_t ia = sig_value_addr(in), oa = sig_value_addr(out);
-            const uint32_t poll[6] = { kSdmaPoll | (3u << 28) /* equal */ | (1u << 31) /* memory */,
-                                       (uint32_t)ia, (uint32_t)(ia >> 32), 0u, 0xffffffffu,
-                                       10u /* interval */ | (0xfffu << 16) /* retry forever */ };
-            rc = dma_put(dq, poll, 6);
-            /* A yielding list checks the gate before its first copy and after every piece (copies
-             * are cut to piece size), so a hold starting mid-list shares the link for one piece at
-             * most. Skipped on a card whose link was never held (no collective, e.g. one card
-             * alone), where the checks would cost 5% of a link-bound prefill. */
-            const bool yield = (flags & RAD_COPY_YIELD) != 0 &&
-                               dq->ever_held.load(std::memory_order_acquire);
-            const uint64_t piece = yield ? std::min(kYieldBytes, kSdmaMaxCopy) : kSdmaMaxCopy;
-            const uint64_t ga = (uint64_t)dq->gate.handle + offsetof(amd_signal_t, value);
-            const uint32_t gate[6] = { kSdmaPoll | (3u << 28) /* equal */ | (1u << 31) /* memory */,
-                                       (uint32_t)ga, (uint32_t)(ga >> 32), 0u, 1u /* the low bit */,
-                                       10u /* interval */ | (0xfffu << 16) /* retry forever */ };
-            uint64_t since = piece;
-            for (size_t i = 0; rc == RAD_OK && i < dma.size(); ++i) {
-                const uint64_t bytes = (uint64_t)dma[i].seg->bytes;
-                for (uint64_t o = 0; rc == RAD_OK && o < bytes; o += piece) {
-                    const uint64_t len = std::min(piece, bytes - o);
-                    const uint64_t sa = dma[i].src + o, da = dma[i].dst + o;
-                    if (yield && since >= piece) {
-                        rc = dma_put(dq, gate, 6);
-                        since = 0;
-                        if (rc != RAD_OK) break;
-                    }
-                    const uint32_t cp[7] = { kSdmaCopy, (uint32_t)(len - 1), 0u,
-                                             (uint32_t)sa, (uint32_t)(sa >> 32),
-                                             (uint32_t)da, (uint32_t)(da >> 32) };
-                    rc = dma_put(dq, cp, 7);
-                    since += len;
-                }
-            }
-            if (rc == RAD_OK) {
-                /* The low half of `out`'s value; the high half is already zero. */
-                const uint32_t fence[4] = { kSdmaFence | (3u << 16) /* uncached */,
-                                            (uint32_t)oa, (uint32_t)(oa >> 32), 0u };
-                rc = dma_put(dq, fence, 4);
-            }
-            if (rc == RAD_OK && dq->fin) {
-                /* Name the list: the engine writes the number when everything before it is done,
-                 * which the room check trusts over the read pointer (see dma_read). */
-                const uint32_t k = dq->lists + 1;
-                const uint64_t fa = (uint64_t)(uintptr_t)dq->fin;
-                const uint32_t finf[4] = { kSdmaFence | (3u << 16) /* uncached */,
-                                           (uint32_t)fa, (uint32_t)(fa >> 32), k };
-                rc = dma_put(dq, finf, 4);
-                if (rc == RAD_OK) {
-                    dq->ends[k % kDmaEnds] = dq->w;
-                    dq->lists = k;
-                }
-            }
-            if (rc == RAD_OK) {
-                dma_kick(dq);
+            if (!dq->ok.load(std::memory_order_acquire) || !dq->rb || !dq->rptr) {
+                closed = true;
+                rc = RAD_E_UNSUPPORTED;
             } else {
-                /* Roll back the write pointer so a truncated packet list is never kicked. */
-                dq->w = saved_w;
+                const uint64_t saved_w = dq->w;
+                rc = dma_poll(dq, in);
+                if (rc == RAD_OK) rc = dma_copies(dq, dma, flags);
+                /* The low half of `out`'s value; the high half is already zero. */
+                if (rc == RAD_OK) rc = dma_fence(dq, sig_value_addr(out), 0u);
+                if (rc == RAD_OK) rc = dma_name(dq);
+                if (rc == RAD_OK) {
+                    dma_kick(dq);
+                } else {
+                    /* Roll back the write pointer so a truncated packet list is never kicked. */
+                    dq->w = saved_w;
+                }
             }
         }
         /* If the ring refused the list, release `out` so the stream does not wait on it forever. */
@@ -4192,6 +4332,12 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
         }
         sig_retire(in);
         sig_retire(out);
+        if (closed && br == RAD_OK) {
+            for (const DmaCopy& c : dma) RAD_TRY(a_memcpy_async(c.seg->dst, c.seg->src, c.seg->bytes, rs));
+            dma.clear();
+            card = false;
+            return RAD_OK;
+        }
         dma.clear();
         card = false;
         if (br != RAD_OK) return br;
@@ -4216,9 +4362,153 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
             continue;
         }
         card = card || ld == kDevLocal || ls == kDevLocal;
-        dma.push_back(Dma{&g, (uint64_t)(uintptr_t)gd, (uint64_t)(uintptr_t)gs});
+        dma.push_back(DmaCopy{&g, (uint64_t)(uintptr_t)gd, (uint64_t)(uintptr_t)gs});
     }
     return flush();
+}
+
+/* rad_memcpy_list_event: the engine does the waiting. The list polls the events in `after` and
+ * completes those in `done` itself, and no packet goes on any queue. The point is that no queue
+ * holds an unmet wait while the engine copies: on RDNA4 one slows every dispatch of a queue sharing
+ * its pipe of the compute processor by ~146 us for as long as the link is busy, and which queues
+ * share a pipe is the firmware's choice. A queue of its own for the lists is no way out either: a
+ * further queue changes that placement, and some placements slow every decode step. `rs` only names
+ * the card. Empty segments are skipped, and a list left with none still waits and completes. No L2
+ * write-back is made for the list: an `after` event behind kernels that wrote what it touches
+ * releases at system scope (device.h). RAD_E_UNSUPPORTED, with nothing submitted, where the engine
+ * cannot take the list; the caller then goes through the stream (dispatch.cpp). */
+int a_memcpy_list_event(const RadCopySeg* segs, int n, unsigned flags, const RadEvent* after,
+                        int n_after, const RadEvent* done, int n_done, RadStream rs) {
+    Stream* s = ours(rs);
+    if (!s || n < 0 || (n > 0 && !segs) || n_after < 0 || (n_after > 0 && !after) || n_done < 1 || !done) {
+        device_set_error("rad_memcpy_list_event: null or foreign argument");
+        return RAD_E_INVAL;
+    }
+    for (int i = 0; i < n_after; ++i)
+        if (!ev_of(after[i])) {
+            device_set_error("rad_memcpy_list_event: event %d of `after` is null or foreign", i);
+            return RAD_E_INVAL;
+        }
+    /* A tape replays queue packets only; a host wait needs the interrupt a DMA write raises none of. */
+    if (capturing()) return RAD_E_UNSUPPORTED;
+    for (int i = 0; i < n_done; ++i) {
+        const Event* d = ev_of(done[i]);
+        if (!d) {
+            device_set_error("rad_memcpy_list_event: event %d of `done` is null or foreign", i);
+            return RAD_E_INVAL;
+        }
+        if (d->host) return RAD_E_UNSUPPORTED;
+    }
+    std::vector<DmaCopy> dma;
+    dma.reserve((size_t)n);
+    for (int i = 0; i < n; ++i) {
+        const RadCopySeg& g = segs[i];
+        if (g.bytes == 0) continue;
+        if (g.bytes < 0 || !g.src || !g.dst) {
+            device_set_error("rad_memcpy_list_event: segment %d (%p <- %p, %lld)", i, g.dst, g.src,
+                             (long long)g.bytes);
+            return RAD_E_INVAL;
+        }
+        const void* gd = nullptr;
+        const void* gs = nullptr;
+        const Loc ld = locate(g.dst, s, &gd);
+        const Loc ls = locate(g.src, s, &gs);
+        if (ld == kPageable || ls == kPageable || ld == kDevPeer || ls == kDevPeer) return RAD_E_UNSUPPORTED;
+        dma.push_back(DmaCopy{&g, (uint64_t)(uintptr_t)gd, (uint64_t)(uintptr_t)gs});
+    }
+    DmaQueue* dq = dma_queue(s->ord);
+    if (!dq || !dq->fin) return RAD_E_UNSUPPORTED;
+    /* `fin[i]` completes `done[i]`. */
+    std::vector<Sig*> fin((size_t)n_done);
+    bool made = true;
+    for (Sig*& g : fin) made = (g = sig_get(false)) != nullptr && made;
+    if (!made) {
+        for (Sig* g : fin)
+            if (g) sig_retire(g);
+        device_set_error("rad_memcpy_list_event: no signal could be made");
+        return RAD_E_DEVICE;
+    }
+    for (Sig* g : fin) {
+        hsa_signal_silent_store_relaxed(g->h, 1);
+        g->agent = s->agent;
+        g->dma = true;
+    }
+    int rc = RAD_OK;
+    {
+        std::lock_guard<std::mutex> lk(dq->mu);
+        if (!dq->ok.load(std::memory_order_acquire) || !dq->fin || !dq->rb || !dq->rptr) {
+            rc = RAD_E_UNSUPPORTED;
+        } else {
+            const uint64_t saved_w = dq->w;
+            /* A polled signal stays out of the pool until the engine is past the poll (a_xp_list). The
+             * mark is set while the event's lock keeps a re-record from retiring the signal, so before
+             * the list is complete; the marks it replaced are kept to put back if the ring refuses the
+             * rest, or a list never submitted would hold the signals until a later list finishes. */
+            struct Marked { Sig* g; const DmaQueue* q; uint32_t list; };
+            std::vector<Marked> marked;
+            marked.reserve((size_t)n_after);
+            auto poll = [&](Sig* g) {
+                const int r = dma_poll(dq, g);
+                if (r == RAD_OK) {
+                    const int i = mark_slot(dq);
+                    marked.push_back(Marked{g, g->poll_q[i].load(std::memory_order_relaxed),
+                                            g->poll_list[i].load(std::memory_order_relaxed)});
+                    set_mark(g, dq, dq->lists + 1);
+                }
+                return r;
+            };
+            for (int i = 0; rc == RAD_OK && i < n_after; ++i) {
+                Event* e = ev_of(after[i]);
+                std::lock_guard<std::mutex> el(e->mu);   /* a re-record cannot retire it before the mark */
+                if (e->cur) rc = poll(e->cur);
+            }
+            if (rc == RAD_OK) rc = dma_copies(dq, dma, flags);
+            for (size_t i = 0; rc == RAD_OK && i < fin.size(); ++i) rc = dma_fence(dq, sig_value_addr(fin[i]), 0u);
+            if (rc == RAD_OK) rc = dma_name(dq);
+            if (rc == RAD_OK) {
+                dma_kick(dq);
+            } else {
+                dq->w = saved_w;   /* a truncated list is never kicked */
+                const int i = mark_slot(dq);
+                for (auto m = marked.rbegin(); m != marked.rend(); ++m) {
+                    m->g->poll_list[i].store(m->list, std::memory_order_relaxed);
+                    m->g->poll_q[i].store(m->q, std::memory_order_release);
+                }
+            }
+        }
+    }
+    if (rc != RAD_OK)   /* nothing may wait forever on a list the ring refused */
+        for (Sig* g : fin) hsa_signal_store_screlease(g->h, 0);
+    for (int i = 0; i < n_done; ++i) record_adopt(ev_of(done[i]), fin[(size_t)i]);
+    return rc;
+}
+
+/* rad_xp_after: a list of one poll on the prefetch queue, so the lists put there later, which the
+ * engine runs in order, go behind `re` as recorded now. */
+int a_xp_after(int ord, RadEvent re) {
+    Event* e = ev_of(re);
+    if (!e) {
+        device_set_error("rad_xp_after: null or foreign event");
+        return RAD_E_INVAL;
+    }
+    if (capturing()) return RAD_E_UNSUPPORTED;
+    DmaQueue* dq = xp_queue(ord);
+    if (!dq || !dq->fin) return RAD_E_UNSUPPORTED;
+    std::lock_guard<std::mutex> lk(dq->mu);
+    if (!dq->ok.load(std::memory_order_acquire) || !dq->fin || !dq->rb || !dq->rptr) return RAD_E_UNSUPPORTED;
+    std::lock_guard<std::mutex> el(e->mu);   /* a re-record cannot retire it before the mark */
+    Sig* g = e->cur;
+    if (!g) return RAD_OK;                   /* never recorded: nothing to wait for */
+    const uint64_t saved_w = dq->w;
+    int rc = dma_poll(dq, g);
+    if (rc == RAD_OK) rc = dma_name(dq);
+    if (rc != RAD_OK) {
+        dq->w = saved_w;
+        return rc;
+    }
+    set_mark(g, dq, dq->lists);
+    dma_kick(dq);
+    return RAD_OK;
 }
 
 /* A hold or release is one barrier on the holding stream that decrements the gate. It takes
@@ -4232,7 +4522,7 @@ int a_link_hold(RadStream rs, int on) {
     if (capturing()) return RAD_OK;
     DmaQueue& q = g_dma[s->ord];
     std::lock_guard<std::mutex> lk(q.mu);
-    if (q.tried.load(std::memory_order_acquire) && !q.ok && !s->link_hold) return RAD_OK;
+    if (q.failed.load(std::memory_order_acquire) && !s->link_hold) return RAD_OK;
     hsa_signal_t* g = gate_signal(s->ord);
     if (!g) return RAD_OK;
     if (on == 1) {
@@ -4338,7 +4628,7 @@ int a_dma_lane(int device, char* out, int cap) {
     const DmaQueue& q = g_dma[device];
     if (!q.tried.load(std::memory_order_acquire))
         std::snprintf(out, (size_t)cap, "copy lists not used: nothing streams weights onto this card");
-    else if (q.ok)
+    else if (!q.failed.load(std::memory_order_acquire))
         std::snprintf(out, (size_t)cap, "copy lists on DMA engine 0, a queue of this process's own; "
                                         "they give way to the collectives");
     else
@@ -4350,7 +4640,7 @@ void* a_link_gate(RadStream rs) {
     Stream* s = ours(rs);
     if (!s) return nullptr;
     DmaQueue& q = g_dma[s->ord];
-    if (q.tried.load(std::memory_order_acquire) && !q.ok) return nullptr;
+    if (q.failed.load(std::memory_order_acquire)) return nullptr;
     hsa_signal_t* g = gate_signal(s->ord);
     return g ? (void*)(uintptr_t)(g->handle + offsetof(amd_signal_t, value)) : nullptr;
 }
@@ -4580,6 +4870,14 @@ std::vector<VRes>                                            g_vres;
 struct VMap { hsa_amd_vmem_alloc_handle_t h{}; bool host = false; int64_t bytes = 0; };
 std::unordered_map<uintptr_t, VMap>                          g_vmaps;
 
+/* The reservation holding `addr`: its [base, end). False for an address in none. */
+bool vres_extent(uintptr_t a, uintptr_t* lo, uintptr_t* hi) {
+    std::lock_guard<std::mutex> lk(g_vres_mu);
+    for (const VRes& r : g_vres)
+        if (a >= r.base && a < r.end) { *lo = r.base; *hi = r.end; return true; }
+    return false;
+}
+
 int vres_ord(const void* addr) {
     const uintptr_t a = (uintptr_t)addr;
     std::lock_guard<std::mutex> lk(g_vres_mu);
@@ -4648,10 +4946,61 @@ bool vmem_maps_return(int dev) {
     return ok[dev];
 }
 
+/* Whether this process can reserve address space at all. A reservation is not a card's (HSA hands
+ * out one virtual address space), so this is asked once. The runtime can say yes to the virtual
+ * memory API and still refuse every reservation: on Vega 20 (gfx906) with the ROCm 7.2 runtime
+ * on Linux 6.8's amdgpu, hsa_amd_vmem_address_reserve_align fails while vmem_maps_return() has
+ * nothing to object to, and every elastic pool then refused its reservation and the load died.
+ * So one range is reserved and freed here, before any pool is sized, and a refusal turns virtual
+ * memory management off for the run: pools are carved whole, as on a driver without it.
+ * a_vmem_reserve() holds the same line if the probe passes and a later first reservation fails. */
+std::atomic<bool> g_vres_any{false};     /* a reservation has succeeded in this process */
+std::atomic<bool> g_vres_off{false};     /* reservations refused: run without vmem */
+
+void vmem_reserve_off(const char* why) {
+    static std::once_flag said;
+    g_vres_off.store(true, std::memory_order_release);
+    std::call_once(said, [why] {
+        RAD_WARN("device: %s, so the run goes without virtual memory management: every pool is "
+                 "carved whole at load (it cannot shrink or be parked), as on a driver without "
+                 "it. Seen on gfx906 with the ROCm 7.2 runtime on Linux 6.8", why);
+    });
+}
+
+bool vmem_reserves(int64_t align) {
+    static std::once_flag once;
+    std::call_once(once, [align] {
+        /* Address space only, nothing backs it: a size like a KV pool's, at the pool alignment.
+         * The probe decides; the runtime's own answer about its API only words the warning. */
+        constexpr int64_t kProbe = 1LL << 30;
+        void* p = nullptr;
+        const hsa_status_t st =
+            hsa_amd_vmem_address_reserve_align(&p, (size_t)kProbe, 0, (uint64_t)align, 0);
+        if (st == HSA_STATUS_SUCCESS && p) {
+            (void)hsa_amd_vmem_address_free(p, (size_t)kProbe);
+            return;
+        }
+        bool api = true;
+        const bool said =
+            hsa_system_get_info((hsa_system_info_t)HSA_AMD_SYSTEM_INFO_VIRTUAL_MEM_API_SUPPORTED,
+                                &api) == HSA_STATUS_SUCCESS;
+        const char* why = nullptr;
+        (void)hsa_status_string(st, &why);
+        char msg[256];
+        std::snprintf(msg, sizeof msg,
+                      "the runtime refused to reserve 1 GiB of address space (%s%s)",
+                      why && *why ? why : "no reason given",
+                      said && !api ? "; it reports no virtual memory API" : "");
+        vmem_reserve_off(msg);
+    });
+    return !g_vres_off.load(std::memory_order_acquire);
+}
+
 int64_t a_vmem_granularity(void) {
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= (int)G().dev.size()) return 0;
     if (!vmem_maps_return(dev)) return 0;
+    if (!vmem_reserves((int64_t)RAD_ALIGN_POOL)) return 0;
     size_t gran = 0;
     if (hsa_amd_memory_pool_get_info(G().dev[(size_t)dev].vram,
                                      HSA_AMD_MEMORY_POOL_INFO_RUNTIME_ALLOC_REC_GRANULE, &gran) !=
@@ -4677,8 +5026,14 @@ void* a_vmem_reserve(int64_t bytes, int64_t align) {
             HSA_STATUS_SUCCESS || !p) {
         device_set_error("vmem: %lld bytes of address space could not be reserved",
                          (long long)bytes);
+        /* The first reservation of the run: nothing is elastic yet, so turning vmem off here is
+         * still consistent, and Pool::init_elastic carves the pool whole instead. A refusal
+         * after one has succeeded is an ordinary failure. */
+        if (!g_vres_any.load(std::memory_order_acquire))
+            vmem_reserve_off("the runtime refused the run's first address reservation");
         return nullptr;
     }
+    g_vres_any.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lk(g_vres_mu);
     g_vres.push_back({ (uintptr_t)p, (uintptr_t)p + (uintptr_t)bytes, dev });
     return p;
@@ -5531,6 +5886,11 @@ int chain_marks(void* stream, unsigned* seen, unsigned n) {
         if (rad_aql_probe_mark(seen, i + 1u, stream) < 0) return RAD_E_DEVICE;
     return RAD_OK;
 }
+
+bool copy_lists_on_engine(int ord) {
+    const DmaQueue* q = dma_queue(ord);
+    return q && q->fin;
+}
 }  // namespace aql
 
 size_t aql_code_registered(void) { return a_code_mark(); }
@@ -5588,6 +5948,8 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.memcpy_ranges_async = a_memcpy_ranges_async;
         g_aql.memcpy_2d_cvt_async = a_memcpy_2d_cvt_async;
         g_aql.memcpy_list_async = a_memcpy_list_async;
+        g_aql.memcpy_list_event = a_memcpy_list_event;
+        g_aql.xp_after = a_xp_after;
         g_aql.link_hold = a_link_hold;
         g_aql.link_gate = a_link_gate;
         g_aql.peer_launch = a_peer_launch;
@@ -5642,6 +6004,8 @@ int aql_force_host_kargs(void) {
     aql::g_force_host_kargs.store(true, std::memory_order_release);
     return RAD_OK;
 }
+
+bool aql_vmem_extent(uintptr_t a, uintptr_t* lo, uintptr_t* hi) { return vres_extent(a, lo, hi); }
 
 int aql_vmem_device_of(const void* addr, int* dev) {
     const int d = vres_ord(addr);
@@ -5894,6 +6258,7 @@ int chains(void*) { return 0; }
 bool chain_env_off() { return false; }
 const char* chain_blocked_why() { return nullptr; }
 int chain_asks(void*, const void*, void*, uint64_t, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }
+bool copy_lists_on_engine(int) { return false; }
 }  // namespace aql
 }  // namespace rad
 

@@ -87,7 +87,7 @@ void rows_past_the_grid(const RadKernelInfo* k, bool step, RadStream s) {
 TEST(swiglu_rows_run_past_65535_and_keep_their_bits) {
     if (!rad_has_device()) SKIP("explicit R9700 card run required");
     KernelPlugin lib;
-    lib.open_named_or_throw("libr4d", false);
+    lib.open_named_or_throw("libgeneric", false);
     RadStreamGuard s;
     rows_past_the_grid(lib.row_or_throw("swiglu_clamped_bf16"), false, s);
     rows_past_the_grid(lib.row_or_throw("swiglu_step_bf16"), true, s);

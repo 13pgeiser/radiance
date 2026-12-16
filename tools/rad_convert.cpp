@@ -62,6 +62,10 @@ int rad_add_vision(const std::string& base_path, const std::string& input,
                          const std::string& config_dir, const std::string& out,
                          const std::string& home, const std::vector<std::string>& hierarchy,
                          bool plan_only);
+int rad_replace_draft(const std::string& base_path, const std::string& draft_dir,
+                      const std::string& recipe_file, const std::string& out,
+                      const std::string& home, const std::vector<std::string>& hierarchy,
+                      bool plan_only);
 int clef_metadata(const std::string& in, const std::string& config_dir, const Checkpoint& ck,
                   MetaOwn& meta);
 int readout_metadata(const std::string& in, const std::string& config_dir, Checkpoint& ck,
@@ -229,9 +233,10 @@ void usage() {
         "                       reconstructed from a pre-tokenizer name\n"
         "      --tokenizer2 F   a second tokenizer.json, baked as the container's second vocab:\n"
         "                       a generator that reads its prompt through two tokenizers\n"
-        "      --add FILE       one more .safetensors file merged into the checkpoint, its tensor\n"
-        "                       names kept: a release shipped as separate single files (a\n"
-        "                       diffusion model, a text encoder and a VAE). Repeatable\n"
+        "      --add FILE       one more .safetensors or torch.save (.pt, .pth) file merged into\n"
+        "                       the checkpoint, its tensor names kept: a release shipped as\n"
+        "                       separate single files (a diffusion model, a text encoder and a\n"
+        "                       VAE). Repeatable\n"
         "      --config DIR     read config.json, generation_config.json and tokenizer.json from\n"
         "                       DIR, for a single-file checkpoint that ships none of them\n"
         "      --imatrix F      llama.cpp imatrix: the expert-popularity profile, the column\n"
@@ -247,11 +252,14 @@ void usage() {
         "                       stated once. Repeatable\n"
         "      --max-tok N      the max_tok declare is run at (default 8192, or a generator's\n"
         "                       largest pass)\n"
+        "      --max-seqs N     the max_seqs declare is run at (default 256), as --max-num-seqs\n"
+        "                       is on the engine: a container for a small card served at a few\n"
+        "                       sequences need not cover kernels only wider batches resolve to\n"
         "      --max-ctx N      the context bound declare is run at, as --max-model-len is on\n"
         "                       the engine. Default: the checkpoint's training context\n"
         "      --draft-model DIR  a drafter that ships as its own repository (DFlash2), merged\n"
         "                       under `draft.`\n"
-        "      --kv-cache-dtype T  bf16 | i8, the cache width declare is run at. Default: the\n"
+        "      --kv-cache-dtype T  bf16 | i8 | i6r | i4r, the cache width declare is run at. Default: the\n"
         "                       first of bf16, i8 at which every op resolves -- the container\n"
         "                       is the same at either, so this only picks the kernels it checks\n"
         "      --max-spec N     the max_spec declare is run at (default 4, or the block a\n"
@@ -268,6 +276,10 @@ void usage() {
         "                       Input is the vision safetensors with its source config. Copy all\n"
         "                       base weight planes, vocab and metadata to a new output.\n"
         "                       Supports --config, --home, --kernels and --plan-only.\n"
+        "      --replace-draft BASE.rad   replace the DFlash2 drafter weights (preserving\n"
+        "                       draft_head and all trunk weights) from a safetensors drafter\n"
+        "                       directory into a new output container.\n"
+        "                       Supports --recipe (at most one), --home, --kernels and --plan-only.\n"
         "      --reuse-only     with --reuse, refuse any weight not found with matching encoding,\n"
         "                       quantiser, options, shape and expert slot; no fresh conversion\n"
         "      --changed FILE   with --reuse: checkpoint tensors (one name a line) "
@@ -278,7 +290,10 @@ void usage() {
         "                       into the checkpoint tensors it names before they are converted:\n"
         "                       W + strength * (alpha/r where the adapter states one) * B @ A.\n"
         "                       Repeatable, merged in the order given; each merged tensor joins\n"
-        "                       the --changed set, so --reuse never copies an unmerged weight\n"
+        "                       the --changed set, so --reuse never copies an unmerged weight.\n"
+        "                       A PEFT adapter on a fused MoE layer's stacked experts (its\n"
+        "                       adapter_config.json lists them in target_parameters) merges into\n"
+        "                       each expert of that [E, N, K] tensor\n"
         "      --lora-strength F\n"
         "                       the strength of every --lora (default 1)\n"
         "      --lora-map FILE  with --lora: a JSON map for adapters trained on module names this\n"
@@ -374,6 +389,7 @@ int main(int argc, char** argv) {
     int64_t  max_tok = 8192;
     bool     max_tok_given = false;
     int64_t  max_ctx = 0;            /* 0: the checkpoint's training context */
+    int64_t  max_seqs = 256;
     static const int kMaxSpecDefault = 4;
     int      max_spec = kMaxSpecDefault;
     bool     max_spec_given = false;
@@ -382,7 +398,7 @@ int main(int argc, char** argv) {
     bool     verbose = false, plan_only = false, list_quant = false;
     int      resume_mode = 0;        /* --resume / --no-resume; 0 = by the journal's presence */
     int64_t  checkpoint_at = -1;     /* --checkpoint-at N: keep the files after N large weights */
-    std::string reuse_path, changed_path, vision_base, sources_path, dump_spec, dump_out;
+    std::string reuse_path, changed_path, vision_base, replace_draft_base, sources_path, dump_spec, dump_out;
     std::vector<std::string> reuse_more;   /* --reuse given again: more containers to copy from */
     std::vector<std::string> defer;        /* --defer: globs of the weights this run leaves out */
     std::vector<std::string> replace;      /* --replace: globs --in-place may rewrite */
@@ -434,6 +450,7 @@ int main(int argc, char** argv) {
             max_tok_given = true;
         }
         else if (a == "--max-ctx")   max_ctx = num("--max-ctx", 0, INT64_MAX);
+        else if (a == "--max-seqs")  max_seqs = num("--max-seqs", 1, INT32_MAX);
         else if (a == "--max-spec")  { max_spec = (int)num("--max-spec", 0, INT32_MAX);
                                        max_spec_given = true; }
         else if (a == "--draft-model") draft_dir = next("--draft-model");
@@ -444,6 +461,14 @@ int main(int argc, char** argv) {
                 return 2;
             }
             vision_base = path;
+        }
+        else if (a == "--replace-draft") {
+            const char* path = next("--replace-draft");
+            if (!*path || !replace_draft_base.empty()) {
+                RAD_ERR("--replace-draft takes one nonempty base container path");
+                return 2;
+            }
+            replace_draft_base = path;
         }
         else if (a == "--plan-only") plan_only = true;
         else if (a == "--resume")    resume_mode = 1;
@@ -497,8 +522,10 @@ int main(int argc, char** argv) {
             const std::string v = next("--kv-cache-dtype");
             if (v == "i8")        kv_dtype = RAD_I8;
             else if (v == "bf16") kv_dtype = RAD_BF16;
-            else { std::fprintf(stderr, "rad-convert: --kv-cache-dtype takes bf16 "
-                                                         "or i8, not '%s'\n", v.c_str());
+            else if (v == "i6r")  kv_dtype = RAD_I6R;
+            else if (v == "i4r")  kv_dtype = RAD_I4R;
+            else { std::fprintf(stderr, "rad-convert: --kv-cache-dtype takes bf16, i8, i6r "
+                                                         "or i4r, not '%s'\n", v.c_str());
                                     return 2; }
         }
         else if (a == "-v" || a == "--verbose") { verbose = true; log_set_level(Log::Debug); }
@@ -516,7 +543,7 @@ int main(int argc, char** argv) {
             !expert_stats.empty() || !arch_override.empty() || !tokjson.empty() || !tokjson2.empty() || !chat_tmpl.empty() ||
             !add_files.empty() || !draft_dir.empty() || !imat_path.empty() || !lora_paths.empty() ||
             !lora_map.empty() || lora_strength != 1.0 || !changed_path.empty() || !gpus.empty() ||
-            max_tok_given || max_ctx != 0 || max_spec_given || kv_dtype != RAD_DT_INVALID ||
+            max_tok_given || max_ctx != 0 || max_seqs != 256 || max_spec_given || kv_dtype != RAD_DT_INVALID ||
             report_n != 20) {
             RAD_ERR("--add-vision needs an input, a new -o path, and only its supported options "
                     "(see --help)");
@@ -525,6 +552,25 @@ int main(int argc, char** argv) {
         const int rc = rad_add_vision(vision_base, in, config_dir, out, home, hierarchy,
                                              plan_only);
         if (rc < 0) RAD_ERR("--add-vision: %s", rad_strerror(rc));
+        return rc < 0 ? 1 : 0;
+    }
+    if (!replace_draft_base.empty()) {
+        if (in.empty() || out.empty() || recipe_files.size() > 1 || in_place || list_quant ||
+            !reuse_path.empty() || !reuse_more.empty() || reuse_only || !quant_flags.empty() ||
+            !set_kv.empty() || !expert_stats.empty() || !arch_override.empty() ||
+            !tokjson.empty() || !tokjson2.empty() || !chat_tmpl.empty() || !add_files.empty() ||
+            !draft_dir.empty() || !imat_path.empty() || !lora_paths.empty() || !lora_map.empty() ||
+            lora_strength != 1.0 || !changed_path.empty() || !gpus.empty() || !defer.empty() ||
+            !replace.empty() || !config_dir.empty() || max_tok_given || max_ctx != 0 ||
+            max_seqs != 256 || max_spec_given || kv_dtype != RAD_DT_INVALID || report_n != 20) {
+            RAD_ERR("--replace-draft needs <draft_dir>, a new -o path, at most one --recipe, "
+                    "and only its supported options (see --help)");
+            return 2;
+        }
+        const std::string rfile = recipe_files.empty() ? std::string() : recipe_files[0];
+        const int rc = rad_replace_draft(replace_draft_base, in, rfile, out, home, hierarchy,
+                                         plan_only);
+        if (rc < 0) RAD_ERR("--replace-draft: %s", rad_strerror(rc));
         return rc < 0 ? 1 : 0;
     }
 
@@ -945,7 +991,7 @@ int main(int argc, char** argv) {
     ctx.max_tok = max_tok;
     /* The context bound is a declare input: an architecture whose graph depends on it (e.g.
      * Qwen3.8-Flash-Next's QSA, dense up to its indexer budget) may refuse some values. */
-    ctx.max_seqs = 256;
+    ctx.max_seqs = max_seqs;
     ctx.max_ctx = max_ctx > 0 ? max_ctx : meta.m.n_ctx_train;
     ctx.scope = "";
     RadArchProbe probe{};
@@ -1056,6 +1102,9 @@ int main(int argc, char** argv) {
     auto dead_ops = [](const Program& p) {
         size_t n = 0;
         for (size_t i = 1; i < p.ops.size(); ++i) {
+            /* Never handed to the plugin, so never issued (core/build/startup.cpp): an optional
+             * probe that did not resolve falls back to the ops declared beside it. */
+            if (p.ops[i].lora_declined || p.ops[i].optional_declined) continue;
             bool any = false;
             for (const Band& bd : p.ops[i].bands)
                 for (int d = 0; d < RAD_N_DOMAINS && !any; ++d) if (bd.dom[d]) any = true;
@@ -1069,7 +1118,9 @@ int main(int argc, char** argv) {
     const std::vector<int> widths = kv_dtype != RAD_DT_INVALID
                                         ? std::vector<int>{ kv_dtype }
                                         : std::vector<int>{ RAD_BF16, RAD_I8 };
-    auto width_name = [](int dt) { return dt == RAD_I8 ? "i8" : "bf16"; };
+    auto width_name = [](int dt) {
+        return dt == RAD_I8 ? "i8" : dt == RAD_I6R ? "i6r" : dt == RAD_I4R ? "i4r" : "bf16";
+    };
     Program prog;
     size_t dead = 0;
     for (size_t k = 0; k < widths.size(); ++k) {

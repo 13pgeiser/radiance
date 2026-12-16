@@ -120,12 +120,13 @@ static inline RAD_SPECHUB_HD void rad_mtp_couple_propose_row(const RadMtpCoupleP
     s.round = c.round;
     s.x = idx[0];
     for (int i = 0; i < 8; ++i) s.ids[i] = -1;
-    if (s.draw.mode == 1) {
+    if ((s.draw.mode & 0xFFu) == 1u) {
         s.status = -1;
         const float* val = c.val + row * c.ld_val;
+        const float eff_q = rad_mtp_couple_eff_temp(s.draw.mode, c.q_temp);
         float kv[8];
-        if (c.q_temp != 1.0f) {
-            for (int i = 0; i < 8; ++i) kv[i] = val[i] / c.q_temp;
+        if (eff_q != 1.0f) {
+            for (int i = 0; i < 8; ++i) kv[i] = val[i] / eff_q;
             val = kv;
         }
         if (s.draw.card == c.card[row] &&

@@ -173,7 +173,7 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 | `sam_attn` | `M`(range) `head_dim` `n_head` `grid_h` `grid_w` `window` `scale`:f64 `dtype` | `q`, `k`, `v`, `cu_seqlens`, `out`, `rel_pos_h`w, `rel_pos_w`w |
 | `kv_store` | `M`(range) `head_dim` `n_head_kv` `block_size` `kv_dtype` `k_scale`:f64/opt `v_scale`:f64/opt `rope_dim`/opt | `k`, `v`, `slot_mapping`, `kv_cache`:inout |
 | `rmsnorm_kv_store` | `M`(range) `n` `head_dim` `n_head_kv` `block_size` `kv_dtype` `eps`:f64 `wadd`:f64/opt `dtype` `k_scale`:f64/opt `v_scale`:f64/opt | `x`, `w`w, `y`, `slot_mapping`, `kv_cache`:inout |
-| `kv_store_streamed` | `M`(range) `head_dim` `n_head_kv` `block_size` `kv_dtype` `k_scale`:f64/opt `v_scale`:f64/opt `rope_dim`/opt | `k`, `v`, `slot_mapping`, `kv_cache`:inout, `res`, `host`:inout |
+| `kv_store_streamed` | `M`(range) `head_dim` `n_head_kv` `block_size` `kv_dtype` `k_scale`:f64/opt `v_scale`:f64/opt `rope_dim`/opt | `k`, `v`, `slot_mapping`, `kv_cache`:inout, `res`:inout, `host`:inout, `slot_block`?:inout |
 | `rope` | `M`(range) `head_dim` `n_head` `n_head_kv` `theta`:f64 `scale`:f64 `mode` `rotary_dim`/opt `sections`/opt `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt `ladder`/opt `llama3_factor`:f64/opt `llama3_low`:f64/opt `llama3_high`:f64/opt `llama3_orig`:f64/opt `rotary_offset`/opt `inverse`/opt | `qkv`:inout, `positions` |
 | `rope_rows` | `M`(range) `head_dim` `n_head` `n_head_kv` `theta`:f64 `scale`:f64 `mode` `rotary_dim`/opt `sections`/opt `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt `ladder`/opt `llama3_factor`:f64/opt `llama3_low`:f64/opt `llama3_high`:f64/opt `llama3_orig`:f64/opt `rotary_offset`/opt `inverse`/opt | `qkv`:inout, `positions` (the same rotation; at 64+ rows and 4+ heads one angle a (token, pair), byte-identical) |
 | `rope_table` | `M`(range) `rot` `theta`:f64 `scale`:f64 `dtype` `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt `head_dim`/opt `ladder`/opt | `positions` → `cos_sin` |
@@ -201,7 +201,7 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 | `attn_paged_gate_had_quant` | `q_len`(range) `head_dim` `gqa` `block_size` `causal` `window` `q_dtype` `kv_dtype` `scale`:f64/opt `max_ctx`/opt `n_head`/opt `max_seqs`/opt:capacity `group` `act` | `q`, `kv_cache`, `block_table`, `seqused`, `k_descale`?, `v_descale`?, `cu_seqlens`? → `out`; `gate` → `q8`, `q8_scale` |
 | `qk_norm_rope_gate` | `M` `head_dim` `n_head` `n_head_kv` `rot` `q_dtype` `eps`:f64/opt `wadd`:f64/opt `cs_f32`/opt `pos_i64`/opt | `q_gate`?, `k`, `cos_sin`, `positions`, `q_w`w?, `k_w`w → `q_out`?, `k_out`, `gate_out`? |
 | `qk_norm_rope_gate_kv_store` | `M` `head_dim` `n_head` `n_head_kv` `rot` `q_dtype` `eps`:f64/opt `wadd`:f64/opt `cs_f32`/opt `pos_i64`/opt `block_size` `kv_dtype` `k_scale`:f64/opt `v_scale`:f64/opt | `q_gate`?, `k`, `cos_sin`, `positions`, `q_w`w?, `k_w`w → `q_out`?, `k_out`, `gate_out`?; `v`, `slot_mapping`, `kv_cache`:inout |
-| `qk_norm_rope_gate_kv_store_streamed` | `M` `head_dim` `n_head` `n_head_kv` `rot` `q_dtype` `eps`:f64/opt `wadd`:f64/opt `cs_f32`/opt `pos_i64`/opt `block_size` `kv_dtype` `k_scale`:f64/opt `v_scale`:f64/opt | `q_gate`?, `k`, `cos_sin`, `positions`, `q_w`w?, `k_w`w → `q_out`?, `k_out`, `gate_out`?; `v`, `slot_mapping`, `kv_cache`:inout, `res`, `host`:inout |
+| `qk_norm_rope_gate_kv_store_streamed` | `M` `head_dim` `n_head` `n_head_kv` `rot` `q_dtype` `eps`:f64/opt `wadd`:f64/opt `cs_f32`/opt `pos_i64`/opt `block_size` `kv_dtype` `k_scale`:f64/opt `v_scale`:f64/opt | `q_gate`?, `k`, `cos_sin`, `positions`, `q_w`w?, `k_w`w → `q_out`?, `k_out`, `gate_out`?; `v`, `slot_mapping`, `kv_cache`:inout, `res`:inout, `host`:inout, `slot_block`?:inout |
 
 ## Image generation
 
@@ -229,6 +229,7 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 | `pixel_unshuffle` | `M`(range) `C` `r` `dtype` | `x` → `y` |
 | `pixel_shuffle` | `M`(range) `C` `r` `dtype` | `x`, `res`? → `y` |
 | `conv2d_dw` | `M`(range) `n` `width` `k` `act` `dtype` | `x`, `w`w, `b`w?, `g`? → `y` (depthwise k x k over row-held pixels, then act and gate) |
+| `wavelet_blur` | `M`(range) `n` `dtype` | `x`, `geom` → `y` (a dilated 3 x 3 binomial blur of each frame, edges replicated) |
 | `attn_swin` | `M`(range) `head_dim` `n_head` `width` `win_h` `win_w` `shift_h` `shift_w` `scale`:f64 `dtype` | `q`, `k`, `v`, `bias`w → `out` (shifted-window attention, position-bias table, Swin masks) |
 | `attn_xca_map` | `M`(range) `head_dim` `n_head` `dtype` | `q`, `k`, `temp`w → `A` (channel attention's map, f32) |
 | `attn_xca_apply` | `M`(range) `head_dim` `n_head` `dtype` | `A`, `v` → `out` |
@@ -280,7 +281,7 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 
 ## Video generation
 
-3D VAE, tiled encoding, latent upscaler and video sparse attention ops.
+3D VAE, tiled encoding, latent upscaler and video sparse attention ops. `vsa_select` keeps each video query tile's top k tiles (`sparsity`, MiniMax-H3's VSA) or its top-CDF tiles unioned with a sliding-tile window (`cdf` and `sta_*`, Kandinsky's NABLA); `attn_vsa` without `sparsity` reads rows of any length, padded with -1.
 
 | op | params | operands |
 |---|---|---|
@@ -296,9 +297,11 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 | `vtile_crop` | `M`(range) `tile` `overlap` `ratio` `dtype` | `x`, `geom` → `y` |
 | `vtile_join` | `M`(range) `tile` `overlap` `n` `dtype` | `x`, `geom` → `y` |
 | `grid_pos3` | `M`(range) `T` `H` `W` `period` `scale`:f64 | → `y` |
-| `vsa_select` | `M`(range) `head_dim` `tile_t` `tile_h` `tile_w` `patch` `sparsity`:f64 `scale`:f64/opt | `q`, `k`, `v`?, `segs`, `geom` → `sel`, `coarse`? |
-| `attn_vsa` | `M`(range) `head_dim` `tile_t` `tile_h` `tile_w` `patch` `sparsity`:f64 `scale`:f64/opt `qk`/opt `pv`/opt | `q`, `k`, `v`, `segs`, `geom`, `sel`, `coarse`?, `gate`? → `out`, `k_i8`?, `k_scale`?, `v_scale`? |
+| `vsa_select` | `M`(range) `head_dim` `tile_t` `tile_h` `tile_w` `patch` `sparsity`:f64/opt `scale`:f64/opt `cdf`:f64/opt `sta_t`/opt `sta_h`/opt `sta_w`/opt | `q`, `k`, `v`?, `segs`, `geom` → `sel`, `coarse`? |
+| `attn_vsa` | `M`(range) `head_dim` `tile_t` `tile_h` `tile_w` `patch` `sparsity`:f64/opt `scale`:f64/opt `qk`/opt `pv`/opt | `q`, `k`, `v`, `segs`, `geom`, `sel`, `coarse`?, `gate`? → `out`, `k_i8`?, `k_scale`?, `v_scale`? |
 | `conv3d_ndhwc` | `M`(range) `cin` `cout` `k` `kt` `dtype` `stride`/opt `stride_t`/opt `causal`/opt `pad`/opt `reflect`/opt `tpad`/opt `tpre`/opt | `x`, `w`w, `b`w, `geom`, `res`? → `y` |
+| `attn_block_select` | `M`(range) `heads` `head_dim` `grid_h` `grid_w` `radius` `topk` | `q`, `k`, `geom?` → `p`, `mask` |
+| `attn_block_sparse` | `M`(range) `heads` `head_dim` `block` `dtype` | `q`, `k`, `v`, `mask`? → `out` |
 | `group_norm` | `M`(range) `n` `groups` `eps`:f64 `act` `dtype` | `x`, `w`w, `b`w, `mod`?, `stats`:inout → `y` |
 | `tconv_dw` | `M`(range) `n` `k` `dtype` | `x`, `w`w, `b`w, `geom` → `y` |
 | `resize_bilinear` | `M`(range) `n` `dtype` | `x`, `geom` → `y` |
@@ -362,7 +365,8 @@ Router selection, token/expert dispatch, grouped GEMMs, scatter/gather and heat 
 | `logit_rerank` | `M`(range) `R` `n_vocab` `n_embd` `vocab_off`/opt `dtype` | `x`, `head`w, `idx_in` → `idx`, `val`, `pairs`? |
 | `moe_gemm_q` | `M`(range) `N` `K` `n_expert` `top_k` `group` `a_order` `dtype` `N_odd`/opt `K_odd`/opt `parts`/opt `a_group`/opt `dot_wide`/opt | `a`, `a_scale`?, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset`, `w_odd`wt, `w_odd_scale`wt → `y`, `split`? |
 | `moe_gemm_q_mod4` | `M`(range) `N` `K` `n_expert` `top_k` `group` `a_order` `dtype` `N_1`/opt `K_1`/opt `N_2`/opt `K_2`/opt `N_3`/opt `K_3`/opt `parts`/opt `a_group`/opt `dot_wide`/opt | `a`, `a_scale`?, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset`, `w_1`wt, `w_1_scale`wt, `w_2`wt, `w_2_scale`wt, `w_3`wt, `w_3_scale`wt → `y`, `split`? |
-| `scale_rows` | `M`(range) `n` `act` `dtype` | `x`, `s`, `add`? → `y` |
+| `moe_gemm_q_sparse6` | `M`(range) `N` `K` `n_expert` `top_k` `group` `a_order` `dtype` `parts`/opt `a_group`/opt `skip_mod6` | `a`, `a_scale`?, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset` → `y`, `split`? |
+| `scale_rows` | `M`(range) `n` `act` `dtype` (`act`: `none`, `sigmoid`, `softplus`, applied to the row scalar) | `x`, `s`, `add`? → `y` |
 
 ## Linear attention (gated delta net)
 
@@ -483,7 +487,7 @@ Block-key indexing, top-k block selection and sparse attention passes (see `docs
 | `attn_partial` | `M`(range) `heads` `head_dim` `block_size` `n_seq` `causal` `scale`:f64/opt `dtype` | `q`, `kv`, `block_table`, `seqused`, `cu_seqlens` → `out` |
 | `attn_partial_merge` | `M`(range) `heads` `head_dim` `dtype` | `run`:inout, `block` |
 | `attn_combine` | `M`(range) `heads` `head_dim` `dtype` | `run` → `out` |
-| `qsa_score` | `M`(range) `n` `heads` `blocks` `seqs` `dtype` | `q`, `bk`, `bt`, `cu`, `nc` → `score` |
+| `qsa_score` | `M`(range) `n` `heads` `blocks` `seqs` `dtype` `ratio`/opt | `q`, `bk`, `bt`, `cu`, `nc` → `score`, `pos`? |
 | `qsa_select` | `M`(range) `blocks` `topk` `ratio` `seqs` `signed`/opt | `score`, `bt`, `nc`, `pos`, `cu` → `sel`, `nsel`, `seqused` |
 | `kv_resolve` | `M`(range) `blocks` `slots` `sel_pitch` `block_bytes` | `sel`:inout, `nsel`, `res`:inout, `slot_block`:inout, `slot_state`:inout, `ctl`:inout, `host`, `kv_cache`:inout |
 | `qsa_tail_store` | `M`(range) `n` `ratio` `ring` `seqs` `dtype` | `k`, `pos`, `cu`, `state`:inout, `sidx` |
@@ -557,6 +561,7 @@ Independent hyper-connections, absorbed and dense sink attention, compressed gat
 | `qsa_norm_work_pool_tail_i8` | `M`(range) `n` `ratio` `ring` `seqs` `rotary_dim` `eps`:f64 `theta`:f64 `mode` `sections`/opt `block_size`/opt `dtype` `work`/opt `key_eps`:f64 | `k`, `pos`, `cu`, `state`:inout, `sidx`, `bt`, `wv`w, `wg`w, `ape`w, `gain`w, `rope`? → `page`, `bpos`, `nc`, `cache`:inout?, `key_gain`w |
 | `qsa_work_pool_tail` | `M`(range) `n` `ratio` `ring` `seqs` `rotary_dim` `eps`:f64 `theta`:f64 `mode` `sections`/opt `block_size`/opt `dtype` `work`/opt | `k`, `pos`, `cu`, `state`:inout, `sidx`, `bt`, `wv`w, `wg`w, `ape`w, `gain`w, `rope`? → `page`, `bpos`, `nc`, `cache`:inout? |
 | `rmsnorm_ihc_junction` | `M`(range) `n` `hc` `rows` `eps`:f64 `ihc_eps`:f64/opt `hc_eps`:f64/opt `post_mag`:f64/opt `tail`/opt `dtype` `group`/opt | `a`:inout, `b`?, `w_post`w, `post`:inout, `h`:inout, `fn`w?, `scale`w?, `base`w?, `w_next`w? → `xn`?, `y`?, `x`?, `xq`?, `xs`? |
+| `ar_rmsnorm_ihc_junction` | `M`(range) `n` `hc` `rows` `eps`:f64 `ihc_eps`:f64/opt `hc_eps`:f64/opt `post_mag`:f64/opt `tail`/opt `world_size` `dtype` `group`/opt `overlap`/opt | `a`:inout, `b`?, `w_post`w, `post`:inout, `h`:inout, `fn`w?, `scale`w?, `base`w?, `w_next`w? → `xn`?, `y`?, `x`?, `xq`?, `xs`? |
 
 ## Adding an Op
 

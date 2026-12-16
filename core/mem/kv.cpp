@@ -595,6 +595,21 @@ int KVManager::carve_into(Pool& kv_pool) {
     /* ---- the paged split; under a cap, the least rank's ---- */
     std::vector<int64_t> blocks;
     (void)paged_split(budget_bytes, &blocks);
+    if (flex()) {
+        /* Only lendable (RAD_KV_FULL, non-streamed) groups leave their top unbacked under flex
+         * and grow into free VRAM later. Non-lendable paged groups (e.g., RAD_KV_WINDOW) are
+         * committed in full at startup, so cap them to what `flex_backed_` covers to avoid
+         * committing past the fleet claim or card VRAM. */
+        std::vector<int64_t> floor_blocks;
+        (void)paged_split(flex_backed_, &floor_blocks);
+        for (const auto& p : plans_) {
+            if (!p.paged()) continue;
+            const bool is_lendable = p.kind == RAD_KV_FULL && p.block_size > 0 &&
+                                     p.bytes_per_block > 0 && !p.streamed();
+            if (!is_lendable && blocks[p.index] > floor_blocks[p.index])
+                blocks[p.index] = floor_blocks[p.index];
+        }
+    }
     for (auto& p : plans_) if (p.paged()) p.n_blocks = blocks[p.index];
 
     /* How much of that the pool backs, and the refusal of an unbacked streamed plan. */
@@ -739,7 +754,11 @@ int KVManager::carve_into(Pool& kv_pool) {
             for (const auto& p : plans_) {
                 if (p.zero || !p.base) continue;
                 const int rc = lendable(p.index) ? 0 : pool_->commit(p.pool_offset, p.pool_bytes);
-                if (rc < 0) return rc;
+                if (rc < 0) {
+                    RAD_ERR("KV pool: the card would not back non-lendable group '%s' (%s)",
+                            p.name.c_str(), humanb(p.pool_bytes).c_str());
+                    return rc;
+                }
             }
             if (stage_) {
                 const int rc = pool_->commit(stage_off_, stage_bytes_);
@@ -1770,7 +1789,7 @@ void KVManager::free_checkpoint(int32_t slot) {
 }
 
 bool KVManager::checkpoint_held(int32_t slot) const {
-    return ck_store_ && ck_store_->in_use(slot) && !ck_store_->write_failed(slot);
+    return ck_store_ && ck_store_->in_use(slot);
 }
 
 bool KVManager::checkpoint_pinned(int32_t slot) const {
@@ -1786,25 +1805,21 @@ void* KVManager::checkpoint_ptr(int32_t slot) const {
 /* Save and restore share one traversal because the blob has no header: its layout is defined
  * only by this walk order. */
 int KVManager::checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t ck_slot,
-                               bool save, RadStream s, const std::vector<int32_t>* win,
-                               void* host_buf) {
+                               bool save, RadStream s, const std::vector<int32_t>* win) {
     /* The slot must be held in the shared store (rank 0 hands out ids, so followers check the
-     * store). A slot not in use is a lifetime fault in whoever handed out the id — except on a
-     * disk-mode restore where `host_buf` comes from an active RestoreHandle that already pinned
-     * the slot against concurrent free() (e.g. /reset_prefix_cache). */
+     * store). A slot not in use is a lifetime fault in whoever handed out the id. */
     const char* dir = save ? "save into" : "restore from";
     if (!ck_store_) {
         RAD_ERR("checkpoint %s slot %d: this rank has no snapshot store", dir, (int)ck_slot);
         return RAD_E_INVAL;
     }
-    const bool pinned_restore = !save && host_buf && ck_store_->has_active_restore(ck_slot);
-    if (!ck_store_->in_use(ck_slot) && !pinned_restore) {
+    if (!ck_store_->in_use(ck_slot)) {
         RAD_ERR("checkpoint %s slot %d: the store does not hold that slot (%lld of %lld in use) -- "
                 "it was given back after its id was handed out", dir, (int)ck_slot,
                 (long long)ck_store_->used_slots(), (long long)ck_store_->capacity());
         return RAD_E_INVAL;
     }
-    char* ck = host_buf ? (char*)host_buf + ck_rank_off_ : (char*)checkpoint_ptr(ck_slot);
+    char* ck = (char*)checkpoint_ptr(ck_slot);
     if (!ck) {
         RAD_ERR("checkpoint %s slot %d: the store has no address for it", dir, (int)ck_slot);
         return RAD_E_INVAL;
@@ -2117,12 +2132,12 @@ int KVManager::checkpoint_copy_at(char* ck, const int32_t* state_slots, int n_sl
 }
 
 int KVManager::checkpoint_save(const int32_t* slots, int n, int32_t ck, RadStream s,
-                               const std::vector<int32_t>* win, void* host_buf) {
-    return checkpoint_copy(slots, n, ck, /*save=*/true, s, win, host_buf);
+                               const std::vector<int32_t>* win) {
+    return checkpoint_copy(slots, n, ck, /*save=*/true, s, win);
 }
 int KVManager::checkpoint_restore(const int32_t* slots, int n, int32_t ck, RadStream s,
-                                  const std::vector<int32_t>* win, void* host_buf) {
-    return checkpoint_copy(slots, n, ck, /*save=*/false, s, win, host_buf);
+                                  const std::vector<int32_t>* win) {
+    return checkpoint_copy(slots, n, ck, /*save=*/false, s, win);
 }
 
 void KVManager::ckpt_stage_layout(std::vector<int64_t>* off, std::vector<int64_t>* lb) const {
@@ -2158,13 +2173,13 @@ int KVManager::checkpoint_stage_rest(const int32_t* slots, int n, RadStream s,
     return RAD_OK;
 }
 
-int KVManager::checkpoint_stage_out(int32_t ck, RadStream s, void* host_buf) {
+int KVManager::checkpoint_stage_out(int32_t ck, RadStream s) {
     if (!stage_) return RAD_E_STATE;
     if (!ck_store_ || !ck_store_->in_use(ck)) {
         RAD_ERR("checkpoint stage: the store does not hold slot %d", (int)ck);
         return RAD_E_INVAL;
     }
-    char* dst = host_buf ? (char*)host_buf + ck_rank_off_ : (char*)checkpoint_ptr(ck);
+    char* dst = (char*)checkpoint_ptr(ck);
     if (!dst) return RAD_E_INVAL;
     if (!ck_narrow_) return rad_memcpy_async(dst, stage_, stage_bytes_, s);
     /* Narrowed groups convert on the way out: the stage holds each group's layers packed at the

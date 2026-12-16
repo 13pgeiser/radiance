@@ -5,8 +5,10 @@
  * system turn the generator drops; a transparent background is requested in the model's trained
  * wording. Each edit picture is resized to the model's reference area at its own aspect (PIL's
  * premultiplied Lanczos, as diffusers does) and read twice: as RGBA by the generator's encoder,
- * and composited on white by the conditioning network's. With a mask, the first picture is
- * repainted where the mask is transparent; the rest is restored exactly after decoding.
+ * and composited on white by the conditioning network's; a model may size each copy by its short
+ * edge instead. A model with a minimum generation area makes a smaller image on a canvas of that
+ * area at its aspect and resizes it back. With a mask, the first picture is repainted where the
+ * mask is transparent; the rest is restored exactly after decoding.
  *
  * Extensions, under vLLM-Omni's names: `seed`, `negative_prompt` with `true_cfg_scale`
  * (guidance, in the model card's terms; `guidance_scale` is the same field under diffusers' name),
@@ -100,6 +102,47 @@ void dims_for(double area, double ratio, int32_t mult, int32_t* w, int32_t* h) {
     if (*h < mult) *h = mult;
 }
 
+/* A request under `min_area` pixels on a canvas scaled up at its aspect, each side rounded to the
+ * nearest multiple and at least one (MiniMax-H3-Image's get_canvas_size; Python rounds half to
+ * even, as nearbyint does). */
+void canvas_for_area(int32_t w, int32_t h, int64_t min_area, int32_t mult, int32_t* cw,
+                     int32_t* ch) {
+    const double k = std::max(1.0, std::sqrt((double)min_area / ((double)w * h)));
+    *cw = std::max(mult, (int32_t)std::nearbyint(w * k / mult) * mult);
+    *ch = std::max(mult, (int32_t)std::nearbyint(h * k / mult) * mult);
+}
+
+/* A picture whose short edge is outside [lo, hi] resized at its aspect so the short edge lands on
+ * the nearer bound, each side rounded as canvas_for_area rounds; the picture's own size when it
+ * is inside (MiniMax-H3-Image's resize_reference_image). */
+void short_edge_dims(int32_t w, int32_t h, int64_t lo, int64_t hi, int32_t mult, int32_t* ow,
+                     int32_t* oh) {
+    const int32_t s = std::min(w, h);
+    *ow = w;
+    *oh = h;
+    if (s >= lo && s <= hi) return;
+    const double k = (double)(s < lo ? lo : hi) / s;
+    *ow = std::max(mult, (int32_t)std::nearbyint(w * k / mult) * mult);
+    *oh = std::max(mult, (int32_t)std::nearbyint(h * k / mult) * mult);
+}
+
+/* An image made on a canvas, resized back to the request's w x h (PIL's LANCZOS). */
+void resize_back(gen::Image* im, int32_t w, int32_t h) {
+    if (im->ch == 3) {
+        const mm::Frame src{ im->w, im->h, std::move(im->px) };
+        mm::Frame out;
+        mm::resize_lanczos_rgb(src, w, h, &out);
+        im->px = std::move(out.rgb);
+    } else {
+        const mm::FrameRGBA src{ im->w, im->h, std::move(im->px) };
+        mm::FrameRGBA out;
+        mm::resize_lanczos_rgba(src, w, h, &out);
+        im->px = std::move(out.rgba);
+    }
+    im->w = w;
+    im->h = h;
+}
+
 /* A picture as the generator's encoder reads it: each channel u -> 2 * (u / 255) - 1 in f32, then
  * bf16 (VaeImageProcessor's preprocess, cast to the VAE's dtype). An RGB model reads the colour
  * channels and not the alpha, as PIL's convert("RGB") drops it. */
@@ -116,13 +159,14 @@ gen::Pixels to_pixels(const mm::FrameRGBA& f, int ch) {
     return p;
 }
 
-/* The centred w x h window of a picture (diffusers' resize_mode "crop" after its resize). */
-mm::FrameRGBA crop_centre(const mm::FrameRGBA& f, int32_t w, int32_t h) {
+/* The centred w x h window of a picture (diffusers' resize_mode "crop" after its resize), or with
+ * `top_left` the window at its top-left corner. */
+mm::FrameRGBA crop_centre(const mm::FrameRGBA& f, int32_t w, int32_t h, bool top_left = false) {
     mm::FrameRGBA o;
     o.w = w;
     o.h = h;
     o.rgba.resize((size_t)w * h * 4);
-    const int32_t x0 = (f.w - w) / 2, y0 = (f.h - h) / 2;
+    const int32_t x0 = top_left ? 0 : (f.w - w) / 2, y0 = top_left ? 0 : (f.h - h) / 2;
     for (int32_t y = 0; y < h; ++y)
         std::memcpy(&o.rgba[(size_t)y * w * 4], &f.rgba[((size_t)(y0 + y) * f.w + x0) * 4],
                     (size_t)w * 4);
@@ -474,7 +518,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         }
         if (have_mask) {
             if (!(info.cond_opts & RAD_GEN_COND_INPAINT))
-                return error_response(err_unsupported("mask", info.refs_fit_output || info.vit_ref_area > 0
+                return error_response(err_unsupported("mask", info.refs_fit_output || info.vit_ref_area > 0 ||
+                                                                  info.vit_short_max > 0
                     ? "masks are not supported for instruction edits"
                     : "this model does not support masked edits"), req.peer);
             std::string why;
@@ -553,6 +598,19 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                                                   " is larger than this model makes (" +
                                                   std::to_string(info.max_output_pixels()) +
                                                   " pixels)"), req.peer);
+    /* A small request is made on a larger canvas and resized back. */
+    int32_t gw = r.w, gh = r.h;
+    if (info.min_gen_area > 0 && (int64_t)r.w * r.h < info.min_gen_area) {
+        canvas_for_area(r.w, r.h, info.min_gen_area, mult, &gw, &gh);
+        if ((gw / ls) * (gh / ls) > info.max_tokens)
+            return error_response(err_bad("size", std::to_string(r.w) + "x" +
+                                                      std::to_string(r.h) + " is made on a " +
+                                                      std::to_string(gw) + "x" +
+                                                      std::to_string(gh) + " canvas, larger "
+                                                      "than this model makes (" +
+                                                      std::to_string(info.max_output_pixels()) +
+                                                      " pixels)"), req.peer);
+    }
     if (!r.seed_given) {
         /* 53 bits: the seed is returned for reuse, and JavaScript reads JSON numbers as doubles,
          * so a wider seed would not round-trip. */
@@ -562,8 +620,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
 
     /* ---- the request: prompts rendered and tokenised, pictures resized */
     auto g = std::make_unique<gen::Request>();
-    g->width = r.w;
-    g->height = r.h;
+    g->width = gw;
+    g->height = gh;
     g->n = r.n;
     g->steps = r.steps;
     g->sampler = r.sampler;
@@ -644,36 +702,40 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                 std::memcpy(placed.rgba.data() + 4 * i, outfill_source.rgb.data() + 3 * i, 3);
             mm::resize_bilinear_rgba(placed, rw, rh, &rs);
         } else if (info.refs_fit_output) {
-            const double sx = (double)r.w / f.w, sy = (double)r.h / f.h;
+            const double sx = (double)gw / f.w, sy = (double)gh / f.h;
             const double fit = std::min(sx, sy);
-            const bool near_match = f.w * fit >= r.w * 0.92 && f.h * fit >= r.h * 0.92;
+            const bool near_match = f.w * fit >= gw * 0.92 && f.h * fit >= gh * 0.92;
             const double scale = near_match ? std::max(sx, sy) : fit;
-            rw = near_match ? r.w : std::clamp((int32_t)(f.w * fit) / mult * mult, (int32_t)mult, r.w);
-            rh = near_match ? r.h : std::clamp((int32_t)(f.h * fit) / mult * mult, (int32_t)mult, r.h);
+            rw = near_match ? gw : std::clamp((int32_t)(f.w * fit) / mult * mult, (int32_t)mult, gw);
+            rh = near_match ? gh : std::clamp((int32_t)(f.h * fit) / mult * mult, (int32_t)mult, gh);
             /* Crop the small remainder before resizing so snapping to the grid does not
              * stretch reference content. Near-matched aspects fill the target grid. */
             const int32_t cw = std::clamp((int32_t)std::lround(rw / scale), 1, f.w);
             const int32_t ch = std::clamp((int32_t)std::lround(rh / scale), 1, f.h);
             if (cw == f.w && ch == f.h) mm::resize_lanczos_rgba(f, rw, rh, &rs);
             else mm::resize_lanczos_rgba(crop_centre(f, cw, ch), rw, rh, &rs);
-        } else if (info.ref_shrink_only) {
-            /* Shrunk to the reference area only when larger, then cut to the size multiple. */
+        } else if (info.ref_short_max > 0 || info.ref_shrink_only) {
+            /* Sized by its short edge, or shrunk to the reference area only when larger; then cut
+             * to the multiple. */
+            const int32_t rm = info.ref_multiple > 0 ? (int32_t)info.ref_multiple : mult;
             const double area = (double)f.w * f.h;
-            if (area > (double)info.ref_area) {
+            rw = f.w;
+            rh = f.h;
+            if (info.ref_short_max > 0) {
+                short_edge_dims(f.w, f.h, info.ref_short_min, info.ref_short_max, rm, &rw, &rh);
+            } else if (area > (double)info.ref_area) {
                 const double k = std::sqrt((double)info.ref_area / area);
                 rw = std::max<int32_t>(1, (int32_t)(f.w * k));
                 rh = std::max<int32_t>(1, (int32_t)(f.h * k));
-                mm::resize_lanczos_rgba(f, rw, rh, &rs);
-            } else {
-                rs = f;
             }
-            const int32_t rm = info.ref_multiple > 0 ? (int32_t)info.ref_multiple : mult;
+            if (rw != f.w || rh != f.h) mm::resize_lanczos_rgba(f, rw, rh, &rs);
+            else rs = f;
             const int32_t cw = rs.w / rm * rm, ch = rs.h / rm * rm;
             if (cw <= 0 || ch <= 0)
                 return error_response(err_bad("image", "a picture must be at least " +
                                                            std::to_string(rm) + " pixels a side"),
                                       req.peer);
-            if (cw != rs.w || ch != rs.h) rs = crop_centre(rs, cw, ch);
+            if (cw != rs.w || ch != rs.h) rs = crop_centre(rs, cw, ch, info.ref_crop_top_left);
         } else {
             dims_for((double)info.ref_area, (double)f.w / (double)f.h, mult, &rw, &rh);
             mm::resize_lanczos_rgba(f, rw, rh, &rs);
@@ -687,6 +749,13 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             mm::resize_bilinear_rgba(f, std::max(1, (int32_t)std::lround(f.w * scale)),
                                     std::max(1, (int32_t)std::lround(f.h * scale)), &ground);
             mm::composite_white(ground, &rgb);
+        } else if (info.vit_short_max > 0) {
+            int32_t vw = 0, vh = 0;
+            short_edge_dims(f.w, f.h, info.vit_short_min, info.vit_short_max, mult, &vw, &vh);
+            mm::FrameRGBA vrs;
+            if (vw != f.w || vh != f.h) mm::resize_lanczos_rgba(f, vw, vh, &vrs);
+            else vrs = f;
+            mm::composite_white(vrs, &rgb);
         } else if (info.vit_ref_area > 0) {
             int32_t vw = 0, vh = 0;
             dims_for((double)info.vit_ref_area, (double)f.w / (double)f.h, mult, &vw, &vh);
@@ -821,6 +890,11 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         /* The reference tokenizer's minimum length: an empty prompt is padding the model reads. */
         while ((int64_t)out->tokens.size() - out->n_drop < info.min_tokens)
             out->tokens.push_back(info.pad_token);
+        /* The reference tokenizer's truncation, before any length check reads the prompt (the
+         * generator cuts again at submit, for a request that does not come through here). */
+        if (info.max_text_tokens > 0 &&
+            (int64_t)out->tokens.size() - out->n_drop > info.max_text_tokens)
+            out->tokens.resize((size_t)out->n_drop + (size_t)info.max_text_tokens);
         if (info.aux_tokens) {
             if (deps_.images->encode_aux(prompt, &out->aux) < 0) {
                 *err = err_internal("the prompt could not be read by the model's second "
@@ -910,7 +984,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         std::unique_ptr<gen::Request>   g;
     };
     auto pending = std::make_shared<Pending>();
-    if (!loras.empty()) {
+    if (!loras.empty() || opt_.gen_lora_merge) {   /* --lora-merge: the weights may hold another combination */
         auto turn = std::make_unique<AdapterTurn>(this, r.priority);
         std::string why;
         int s;
@@ -946,9 +1020,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     const bool flatten = r.format == "jpeg" || r.background == "opaque";
     const std::string fmt = r.format;
     const int32_t comp = r.compression;
-    auto encode = [fmt, comp, keep_px, src_px, flatten, outfill,
+    auto encode = [fmt, comp, keep_px, src_px, flatten, outfill, out_w = r.w, out_h = r.h,
                    outfill_source = std::move(outfill_source)](gen::Image& im, std::string* b64,
                                                         std::string* why) -> int {
+        if (im.w != out_w || im.h != out_h) resize_back(&im, out_w, out_h);
         std::vector<uint8_t>& px = im.px;
         const size_t ch = (size_t)im.ch;
         if (!keep_px.empty() && !im.preview)

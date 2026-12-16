@@ -1032,13 +1032,17 @@ template <int GQA, int W> struct waves_ok {
 
 int tok_per_block(int gqa, int waves) { return waves * (32 / (gqa > 0 ? gqa : 1)); }
 
-/* The decode entry's `splits` when the caller asked for the widest legal: enough workgroups to fill
- * a 16-CU card (two workgroups a CU at four waves a SIMD) and no more, on a doubling ladder. */
-int pick_splits(int tiles, int num_seqs, int kv_heads)
+/* The decode entry's `splits` when the caller asked for the widest legal: enough workgroups to
+ * saturate RDNA3 CUs on a doubling ladder. At longer contexts (many KV blocks), allow up to 64
+ * splits so low-KV-head single-sequence decode stays saturated across both iGPU and dGPU parts;
+ * the scratch-fit loop in attn_shim halves splits if the caller's scratch is smaller. */
+int pick_splits(int tiles, int num_seqs, int kv_heads, int bt_cols)
 {
     const long long blocks = (long long)tiles * num_seqs * kv_heads;
+    const int cap = bt_cols >= 32 ? 64 : (bt_cols >= 8 ? 16 : 8);
+    const long long target = bt_cols >= 32 ? 128 : 32;
     int sp = 1;
-    while (sp < 8 && blocks * sp < 32) sp *= 2;
+    while (sp < cap && blocks * sp < target) sp *= 2;
     return sp;
 }
 
@@ -1171,7 +1175,7 @@ extern "C" int r3d_attn_decode_h128(long q, long kv, long bt, long seqused, long
     const int waves = pick_waves(per, gqa);
     const int tpb = tok_per_block(gqa, waves);
     const int tiles = per > 0 ? (per + tpb - 1) / tpb : 1;
-    int sp = splits > 0 ? splits : pick_splits(tiles, num_seqs, kv_heads);
+    int sp = splits > 0 ? splits : pick_splits(tiles, num_seqs, kv_heads, bt_cols);
     const int e = fill(A, q, kv, bt, seqused, k_desc, v_desc, cu, cu ? q_len : 0, num_seqs,
                        cu ? 0 : q_len, head_dim, gqa, n_head, block_size, bt_cols, bt_rs, bt_cs,
                        max_ctx, window, causal, scale, kv_dt, q_ld, out_ld, sp, scratch, waves);
@@ -1586,7 +1590,7 @@ int attn_shim(const RadArgs* a, RadStream s, bool decode)
     const long long per = ragged ? (rows + n_seq - 1) / n_seq : q_len;
     const int waves = pick_waves((int)per, gqa);
     const int tiles = (int)((per + tok_per_block(gqa, waves) - 1) / tok_per_block(gqa, waves));
-    if (splits == 0) splits = decode ? pick_splits(tiles, (int)n_seq, kv_heads) : 1;
+    if (splits == 0) splits = decode ? pick_splits(tiles, (int)n_seq, kv_heads, (int)bt_cols) : 1;
     if (splits > 64) splits = 64;
     if (splits > 1) {
         /* Halve the split count until the partials fit the arena the engine offers, down to 1,

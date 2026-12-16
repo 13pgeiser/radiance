@@ -94,9 +94,18 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
     }
     entry_bytes_ = off;
 
-    /* Nothing is built on the device here; see device_init(). */
     verify_ = std::getenv("RADIANCE_DEBUG_TIER_VERIFY") != nullptr;
     verify_rep_ = verify_ && !leader_ && rep_bytes_ > 0;
+
+    /* Pre-allocate staging and index buffers at bring-up so VRAM is claimed before the card fills,
+     * while leaving stream/event creation lazy in device_init() so no extra hardware queue slows
+     * decode until a transfer actually runs. */
+    if (const int brc = alloc_buffers(); brc != RAD_OK) {
+        RAD_WARN("kv tiers: could not allocate transfer staging buffers (%s); the tiers are off.",
+                 rad_strerror(brc));
+        close();
+        return brc;
+    }
 
     /* A group whose blocks are shorter than an entry is listed once per block it holds there. */
     size_t n_groups = 0;
@@ -237,13 +246,8 @@ void TierExec::release_device() {
     if (ev_restore_) { rad_event_destroy(ev_restore_); ev_restore_ = nullptr; }
 }
 
-/* Builds the device side on first use, never at bringup (same rule as Ctx::lane_init()). Built
- * eagerly, it makes every decode step 65% longer even when nothing ever moves: on two R9700s with
- * Flash-Next at 200K context, 20.5 -> 33.9 ms/step, all of it device time. The cost is not the
- * transfers, the pinned arena size or the staging VRAM; it is the extra hardware queue (see
- * stream_ in tierexec.h). */
-int TierExec::device_init() {
-    if (stream_) return RAD_OK;
+int TierExec::alloc_buffers() {
+    if (stage_) return RAD_OK;
     RAD_TRY(rad_dev_set(device_));
     const int64_t ng = (int64_t)gi_.size();
     copy_idx_  = max_copy_;
@@ -252,9 +256,6 @@ int TierExec::device_init() {
     stage_    = rad_dev_alloc((int64_t)max_batch_ * entry_bytes_, RAD_MEM_DEVICE);
     idx_dev_  = (int32_t*)rad_dev_alloc(idx_n * (int64_t)sizeof(int32_t), RAD_MEM_DEVICE);
     idx_host_ = (int32_t*)rad_dev_alloc(idx_n * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
-    bool ev = rad_event_create(&ev_compute_) == RAD_OK && rad_event_create(&ev_copy_) == RAD_OK &&
-              rad_event_create(&ev_restore_) == RAD_OK;
-    for (int i = 0; i < kRing && ev; ++i) ev = rad_event_create(&ring_ev_[i]) == RAD_OK;
     /* The verify scratch is a diagnostic's: without it the replicated groups go unchecked, and
      * the tiers run as they would without RADIANCE_DEBUG_TIER_VERIFY. */
     if (verify_rep_) {
@@ -266,8 +267,35 @@ int TierExec::device_init() {
             verify_rep_ = false;
         }
     }
-    if (!stage_ || !idx_dev_ || !idx_host_ || !ev) {
+    if (!stage_ || !idx_dev_ || !idx_host_) {
         release_device();
+        return RAD_E_NOMEM;
+    }
+    return RAD_OK;
+}
+
+/* Builds the events and transfer stream on first use, never at bringup (same rule as
+ * Ctx::lane_init()). Creating the extra hardware queue eagerly slows decode even when nothing ever
+ * moves; staging VRAM and host index buffers are already pre-allocated in alloc_buffers(). */
+int TierExec::device_init() {
+    if (stream_) return RAD_OK;
+    RAD_TRY(alloc_buffers());
+    RAD_TRY(rad_dev_set(device_));
+    auto cleanup_events = [&]() {
+        for (int i = 0; i < kRing; ++i) {
+            if (ring_ev_[i]) rad_event_destroy(ring_ev_[i]);
+            ring_ev_[i] = nullptr;
+            ring_used_[i] = false;
+        }
+        if (ev_compute_) { rad_event_destroy(ev_compute_); ev_compute_ = nullptr; }
+        if (ev_copy_)    { rad_event_destroy(ev_copy_);    ev_copy_ = nullptr; }
+        if (ev_restore_) { rad_event_destroy(ev_restore_); ev_restore_ = nullptr; }
+    };
+    bool ev = rad_event_create(&ev_compute_) == RAD_OK && rad_event_create(&ev_copy_) == RAD_OK &&
+              rad_event_create(&ev_restore_) == RAD_OK;
+    for (int i = 0; i < kRing && ev; ++i) ev = rad_event_create(&ring_ev_[i]) == RAD_OK;
+    if (!ev) {
+        cleanup_events();
         return RAD_E_NOMEM;
     }
     /* Borrow the mover's maintenance stream if there is one; both move bytes nobody waits for,
@@ -280,7 +308,7 @@ int TierExec::device_init() {
         own_stream_ = true;
     } else {
         stream_ = nullptr;
-        release_device();
+        cleanup_events();
         return RAD_E_DEVICE;
     }
     return RAD_OK;

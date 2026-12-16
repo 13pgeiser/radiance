@@ -119,6 +119,7 @@ __device__ __forceinline__ float uniform01(uint64_t seed, uint64_t pos) {
 // dropped or NaN candidate sorts last and never beats a finite logit.
 __device__ __forceinline__ uint32_t fkey(float f) {
     if (isnan(f)) return 0u;
+    if (f == 0.0f) return 0x80000000u;
     const uint32_t u = __builtin_bit_cast(uint32_t, f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }

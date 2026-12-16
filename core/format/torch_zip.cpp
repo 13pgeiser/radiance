@@ -633,14 +633,22 @@ int TorchZipFile::parse(std::string* why) {
     Machine m(pk.data, pk.bytes);
     size_t root = 0;
     RAD_TRY(m.run(&root, why));
-    if (m.at(root).k != V::Dict) {
-        *why = "the pickle's result is not a state dict";
+    std::vector<std::pair<std::string, size_t>> found;
+    if (m.at(root).k == V::Tensor) {
+        /* torch.save(tensor): one tensor, named by the archive (torch names it after the file). */
+        if (dir.size() <= 1) {
+            *why = "the archive has no root name for its bare tensor";
+            return RAD_E_FORMAT;
+        }
+        found.emplace_back(dir.substr(0, dir.size() - 1), root);
+    } else if (m.at(root).k == V::Dict) {
+        std::vector<char> seen(m.size(), 0);
+        size_t key_bytes = 0;
+        if (!walk(m, root, "", 0, &seen, &found, &key_bytes, why)) return RAD_E_FORMAT;
+    } else {
+        *why = "the pickle's result is neither a state dict nor a tensor";
         return RAD_E_FORMAT;
     }
-    std::vector<std::pair<std::string, size_t>> found;
-    std::vector<char> seen(m.size(), 0);
-    size_t key_bytes = 0;
-    if (!walk(m, root, "", 0, &seen, &found, &key_bytes, why)) return RAD_E_FORMAT;
     for (const auto& [name, ti] : found) {
         const V& t = m.at(ti);
         const V& s = m.at(t.storage);

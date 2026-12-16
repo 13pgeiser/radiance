@@ -130,7 +130,8 @@ extern "C" int r4d_rad_attn_umt5(const RadArgs* a, RadStream stream) {
     return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
 }
 
-template<int HD, int GQA, int NQB, int DSPLIT, int TILE>
+// COVER: the launch may hold a segment longer than max_seqlen (see the launcher).
+template<int HD, int GQA, int NQB, int DSPLIT, int TILE, bool COVER>
 __global__ __launch_bounds__(NQB * GQA * DSPLIT * 32)
 void r4d_attn_dense_kernel(const uint16_t* __restrict__ gq, const uint16_t* __restrict__ gk,
                            const uint16_t* __restrict__ gv, uint16_t* __restrict__ go,
@@ -175,225 +176,234 @@ void r4d_attn_dense_kernel(const uint16_t* __restrict__ gq, const uint16_t* __re
     const int hq  = blockIdx.y * GQA + g;
 
     const int s0 = cu[seq] / cdiv, slen = cu[seq + 1] / cdiv - s0;
-    const int q0 = blockIdx.x * BQ;
+    int q0 = blockIdx.x * BQ;
     if (slen <= 0 || q0 >= slen) return;
-    const int qlast = min(q0 + BQ, slen) - 1;
+    // One query block a workgroup. Under COVER the grid may be short of a segment, and each
+    // workgroup strides over its blocks until the segment ends; without it the loop never comes
+    // round, and the kernel is the single pass it always was.
+    do {
+        const int qlast = min(q0 + BQ, slen) - 1;
 
-    // The keys any query of this workgroup can see: none past its last query when causal.
-    int kb = 0, ke = slen;
-    if (window > 0) {
-        kb = max(0, q0 - (window - 1));
-        if (!causal) ke = min(slen, qlast + wright);
-    }
-    if (causal) ke = min(ke, qlast + 1);
-    const bool blocks = block > 0;
-    if (blocks) {
-        kb = max(kb, q0 / block * block);
-        ke = min(ke, (qlast / block + 1) * block);
-    }
-    // A workgroup whose queries are all in one block masks only the tiles crossing its edges.
-    const bool q_straddle = blocks && q0 / block != qlast / block;
+        // The keys any query of this workgroup can see: none past its last query when causal.
+        int kb = 0, ke = slen;
+        if (window > 0) {
+            kb = max(0, q0 - (window - 1));
+            if (!causal) ke = min(slen, qlast + wright);
+        }
+        if (causal) ke = min(ke, qlast + 1);
+        const bool blocks = block > 0;
+        if (blocks) {
+            kb = max(kb, q0 / block * block);
+            ke = min(ke, (qlast / block + 1) * block);
+        }
+        // A workgroup whose queries are all in one block masks only the tiles crossing its edges.
+        const bool q_straddle = blocks && q0 / block != qlast / block;
 
-    const float mul = scale * 1.44269504089f;
-    const int  qpos = q0 + qbi * 16 + c;
-    const bool live = qpos < slen;
+        const float mul = scale * 1.44269504089f;
+        const int  qpos = q0 + qbi * 16 + c;
+        const bool live = qpos < slen;
 
-    // ---- this wave's half (or whole) of its 16 query rows, scaled once -------------------------
-    frag16 qf[NKS];
-    {
-        const int qrow = live ? qpos : slen - 1;
-        const uint16_t* qp = gq + (long)(s0 + qrow) * q_ld + (long)hq * HD + dp * HDP;
+        // ---- this wave's half (or whole) of its 16 query rows, scaled once ----------------------
+        frag16 qf[NKS];
+        {
+            const int qrow = live ? qpos : slen - 1;
+            const uint16_t* qp = gq + (long)(s0 + qrow) * q_ld + (long)hq * HD + dp * HDP;
+            #pragma unroll
+            for (int t = 0; t < NKS; ++t) {
+                const uint4 u = *(const uint4*)(qp + 16 * t + 8 * h);
+                auto cv = [&](uint32_t w) {
+                    return D::pk(__builtin_bit_cast(float, w << 16) * mul,
+                                 __builtin_bit_cast(float, w & 0xffff0000u) * mul);
+                };
+                qf[t] = D::mk(make_uint2(cv(u.x), cv(u.y)), make_uint2(cv(u.z), cv(u.w)));
+            }
+        }
+
+        float m_ref = -3.0e38f, soff = 3.0e38f, l_i = 0.0f;
+        v8f acc[NKS];
+        #pragma unroll
+        for (int t = 0; t < NKS; ++t) acc[t] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
+
+        const int vj = tid & 7, lgi = tid >> 3;
+        const uint16_t* kbase = gk + (long)kvh * HD;
+        const uint16_t* vbase = gv + (long)kvh * HD;
+
+        const int ntiles = (ke - kb + TILE - 1) / TILE;
+        for (int ti = 0; ti < ntiles; ++ti) {
+            const int k0 = kb + ti * TILE;
+            // Whether any (query, key) pair of this tile is outside the window or past the keys.
+            // Workgroup-uniform, so interior tiles skip the test.
+            const bool mask = (k0 + TILE > ke) ||
+                              (causal && k0 + TILE - 1 > q0) ||
+                              (window > 0 && (k0 < qlast - (window - 1) ||
+                                              k0 + TILE - 1 > q0 + (wright - 1))) ||
+                              (blocks && (q_straddle || k0 / block != (k0 + TILE - 1) / block ||
+                                          k0 / block != q0 / block));
+
+            uint4 kr[KP], vr[VP];
+            #pragma unroll
+            for (int p = 0; p < KP; ++p) {
+                const int i = tid + p * NTHR;
+                if (KITEMS % NTHR == 0 || i < KITEMS) {
+                    const int key = i / DG, gg = i % DG;
+                    const int kk = (k0 + key < ke) ? k0 + key : ke - 1;
+                    kr[p] = *(const uint4*)(kbase + (long)(s0 + kk) * k_ld + gg * 8);
+                }
+            }
+            // V transposed on load: a group's eight lanes name eight key rows at the same eight
+            // dims, and global_load_tr_b128 gives lane j dim d0+j across all eight.
+            #pragma unroll
+            for (int r = 0; r < VP; ++r) {
+                const int u = lgi + r * LGRP;
+                if (NTR % LGRP == 0 || u < NTR) {
+                    const int kg = u % KGRP, dg = u / KGRP;
+                    const int kk0 = k0 + kg * 8 + vj;
+                    const int kk = (kk0 < ke) ? kk0 : ke - 1;
+                    vr[r] = __builtin_bit_cast(uint4, load_tr_b128(vbase + (long)(s0 + kk) * v_ld +
+                                                                   dg * 8));
+                }
+            }
+
+            lds_barrier();          // the previous tile's readers are done
+            #pragma unroll
+            for (int r = 0; r < VP; ++r) {
+                const int u = lgi + r * LGRP;
+                if (NTR % LGRP == 0 || u < NTR) {
+                    const int kg = u % KGRP, dg = u / KGRP;
+                    const uint4 w = vr[r];
+                    *(uint4*)&sV[(dg * 8 + vj) * VSTR + kg * 8] =
+                        make_uint4(D::from_bf16w(w.x), D::from_bf16w(w.y),
+                                   D::from_bf16w(w.z), D::from_bf16w(w.w));
+                }
+            }
+            #pragma unroll
+            for (int p = 0; p < KP; ++p) {
+                const int i = tid + p * NTHR;
+                if (KITEMS % NTHR == 0 || i < KITEMS) {
+                    const uint4 w = kr[p];
+                    *(uint4*)&sK[(i / DG) * KSTR + (i % DG) * 8] =
+                        make_uint4(D::from_bf16w(w.x), D::from_bf16w(w.y),
+                                   D::from_bf16w(w.z), D::from_bf16w(w.w));
+                }
+            }
+            lds_barrier();
+
+            #pragma unroll 1
+            for (int mt = 0; mt < MT; ++mt) {
+                v8f s = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
+                {
+                    const uint16_t* krow = &sK[(mt * 16 + c) * KSTR + dp * HDP] + 8 * h;
+                    #pragma unroll
+                    for (int t0 = 0; t0 < NKS; t0 += 4) {
+                        frag16 kf[4];
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            if (t0 + j < NKS) {
+                                const uint4 u = *(const uint4*)(krow + 16 * (t0 + j));
+                                kf[j] = D::mk(make_uint2(u.x, u.y), make_uint2(u.z, u.w));
+                            }
+                        sched_barrier();
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            if (t0 + j < NKS) s = D::wmma(kf[j], qf[t0 + j], s);
+                    }
+                }
+                if (DSPLIT > 1) {
+                    // The other half of q.k, from the wave that owns it.
+                    float* mine = &sX[(warp * 32 + lane) * 8];
+                    const float* theirs = &sX[((warp ^ 1) * 32 + lane) * 8];
+                    *(float4*)mine       = make_float4(s[0], s[1], s[2], s[3]);
+                    *(float4*)(mine + 4) = make_float4(s[4], s[5], s[6], s[7]);
+                    lds_barrier();
+                    const float4 a = *(const float4*)theirs, b = *(const float4*)(theirs + 4);
+                    s[0] += a.x; s[1] += a.y; s[2] += a.z; s[3] += a.w;
+                    s[4] += b.x; s[5] += b.y; s[6] += b.z; s[7] += b.w;
+                    lds_barrier();
+                }
+
+                float sc[8];
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) sc[e] = s[e];
+                if (mask) {
+                    const int kq = k0 + mt * 16 + 8 * h;
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const int key = kq + e;
+                        const int d = qpos - key;
+                        const bool ok = key < ke && (!causal || d >= 0) &&
+                                        (window <= 0 || (d < window && -d < wright)) &&
+                                        (!blocks || key / block == qpos / block);
+                        sc[e] = ok ? sc[e] : -INFINITY;
+                    }
+                }
+
+                // Softmax against a reference max, rescaled only when the row max outgrows the f16
+                // P range (r4d_dt16.h).
+                float smax = sc[0];
+                #pragma unroll
+                for (int e = 1; e < 8; ++e) smax = fmaxf(smax, sc[e]);
+                if (wave_any(smax > m_ref + GROW)) {
+                    const float rmax  = fmaxf(smax, swap16(smax));
+                    const float mnew  = fmaxf(fmaxf(m_ref, rmax), -3.0e38f);
+                    const float alpha = ex2(m_ref - mnew);
+                    #pragma unroll
+                    for (int t = 0; t < NKS; ++t)
+                        #pragma unroll
+                        for (int e = 0; e < 8; ++e) acc[t][e] *= alpha;
+                    l_i *= alpha;
+                    m_ref = mnew;
+                    soff  = -mnew;
+                }
+
+                uint32_t pw[4];
+                #pragma unroll
+                for (int e = 0; e < 8; e += 2)
+                    pw[e >> 1] = D::pk(ex2(sc[e] + soff), ex2(sc[e + 1] + soff));
+                // Row sum from the packed P, so the denominator matches the values P.V used.
+                const v2hf one = {(__fp16)1.0f, (__fp16)1.0f};
+                #pragma unroll
+                for (int e = 0; e < 4; ++e)
+                    l_i = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf, pw[e]), one, l_i, false);
+                const frag16 p16 = D::mk(make_uint2(pw[0], pw[1]), make_uint2(pw[2], pw[3]));
+
+                {
+                    const uint16_t* vrow = &sV[(dp * HDP + c) * VSTR + mt * 16] + 8 * h;
+                    #pragma unroll
+                    for (int t0 = 0; t0 < NKS; t0 += 4) {
+                        frag16 vf[4];
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            if (t0 + j < NKS) {
+                                const uint4 u = *(const uint4*)(vrow + (t0 + j) * 16 * VSTR);
+                                vf[j] = D::mk(make_uint2(u.x, u.y), make_uint2(u.z, u.w));
+                            }
+                        sched_barrier();
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            if (t0 + j < NKS) acc[t0 + j] = D::wmma(vf[j], p16, acc[t0 + j]);
+                    }
+                }
+            }
+        }
+
+        if (!live) {
+            if (!COVER) return;
+            continue;
+        }
+        const float ls = l_i + swap16(l_i);
+        const float inv = (ls > 0.0f) ? (1.0f / ls) : 0.0f;
+        uint16_t* op = go + (long)(s0 + qpos) * o_ld + (long)hq * HD + dp * HDP;
         #pragma unroll
         for (int t = 0; t < NKS; ++t) {
-            const uint4 u = *(const uint4*)(qp + 16 * t + 8 * h);
-            auto cv = [&](uint32_t w) {
-                return D::pk(__builtin_bit_cast(float, w << 16) * mul,
-                             __builtin_bit_cast(float, w & 0xffff0000u) * mul);
-            };
-            qf[t] = D::mk(make_uint2(cv(u.x), cv(u.y)), make_uint2(cv(u.z), cv(u.w)));
-        }
-    }
-
-    float m_ref = -3.0e38f, soff = 3.0e38f, l_i = 0.0f;
-    v8f acc[NKS];
-    #pragma unroll
-    for (int t = 0; t < NKS; ++t) acc[t] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
-
-    const int vj = tid & 7, lgi = tid >> 3;
-    const uint16_t* kbase = gk + (long)kvh * HD;
-    const uint16_t* vbase = gv + (long)kvh * HD;
-
-    const int ntiles = (ke - kb + TILE - 1) / TILE;
-    for (int ti = 0; ti < ntiles; ++ti) {
-        const int k0 = kb + ti * TILE;
-        // Whether any (query, key) pair of this tile is outside the window or past the keys.
-        // Workgroup-uniform, so interior tiles skip the test.
-        const bool mask = (k0 + TILE > ke) ||
-                          (causal && k0 + TILE - 1 > q0) ||
-                          (window > 0 && (k0 < qlast - (window - 1) ||
-                                          k0 + TILE - 1 > q0 + (wright - 1))) ||
-                          (blocks && (q_straddle || k0 / block != (k0 + TILE - 1) / block ||
-                                      k0 / block != q0 / block));
-
-        uint4 kr[KP], vr[VP];
-        #pragma unroll
-        for (int p = 0; p < KP; ++p) {
-            const int i = tid + p * NTHR;
-            if (KITEMS % NTHR == 0 || i < KITEMS) {
-                const int key = i / DG, gg = i % DG;
-                const int kk = (k0 + key < ke) ? k0 + key : ke - 1;
-                kr[p] = *(const uint4*)(kbase + (long)(s0 + kk) * k_ld + gg * 8);
-            }
-        }
-        // V transposed on load: a group's eight lanes name eight key rows at the same eight dims,
-        // and global_load_tr_b128 gives lane j dim d0+j across all eight.
-        #pragma unroll
-        for (int r = 0; r < VP; ++r) {
-            const int u = lgi + r * LGRP;
-            if (NTR % LGRP == 0 || u < NTR) {
-                const int kg = u % KGRP, dg = u / KGRP;
-                const int kk0 = k0 + kg * 8 + vj;
-                const int kk = (kk0 < ke) ? kk0 : ke - 1;
-                vr[r] = __builtin_bit_cast(uint4, load_tr_b128(vbase + (long)(s0 + kk) * v_ld +
-                                                               dg * 8));
-            }
-        }
-
-        lds_barrier();          // the previous tile's readers are done
-        #pragma unroll
-        for (int r = 0; r < VP; ++r) {
-            const int u = lgi + r * LGRP;
-            if (NTR % LGRP == 0 || u < NTR) {
-                const int kg = u % KGRP, dg = u / KGRP;
-                const uint4 w = vr[r];
-                *(uint4*)&sV[(dg * 8 + vj) * VSTR + kg * 8] =
-                    make_uint4(D::from_bf16w(w.x), D::from_bf16w(w.y),
-                               D::from_bf16w(w.z), D::from_bf16w(w.w));
-            }
-        }
-        #pragma unroll
-        for (int p = 0; p < KP; ++p) {
-            const int i = tid + p * NTHR;
-            if (KITEMS % NTHR == 0 || i < KITEMS) {
-                const uint4 w = kr[p];
-                *(uint4*)&sK[(i / DG) * KSTR + (i % DG) * 8] =
-                    make_uint4(D::from_bf16w(w.x), D::from_bf16w(w.y),
-                               D::from_bf16w(w.z), D::from_bf16w(w.w));
-            }
-        }
-        lds_barrier();
-
-        #pragma unroll 1
-        for (int mt = 0; mt < MT; ++mt) {
-            v8f s = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
-            {
-                const uint16_t* krow = &sK[(mt * 16 + c) * KSTR + dp * HDP] + 8 * h;
-                #pragma unroll
-                for (int t0 = 0; t0 < NKS; t0 += 4) {
-                    frag16 kf[4];
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j)
-                        if (t0 + j < NKS) {
-                            const uint4 u = *(const uint4*)(krow + 16 * (t0 + j));
-                            kf[j] = D::mk(make_uint2(u.x, u.y), make_uint2(u.z, u.w));
-                        }
-                    sched_barrier();
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j)
-                        if (t0 + j < NKS) s = D::wmma(kf[j], qf[t0 + j], s);
-                }
-            }
-            if (DSPLIT > 1) {
-                // The other half of q.k, from the wave that owns it.
-                float* mine = &sX[(warp * 32 + lane) * 8];
-                const float* theirs = &sX[((warp ^ 1) * 32 + lane) * 8];
-                *(float4*)mine       = make_float4(s[0], s[1], s[2], s[3]);
-                *(float4*)(mine + 4) = make_float4(s[4], s[5], s[6], s[7]);
-                lds_barrier();
-                const float4 a = *(const float4*)theirs, b = *(const float4*)(theirs + 4);
-                s[0] += a.x; s[1] += a.y; s[2] += a.z; s[3] += a.w;
-                s[4] += b.x; s[5] += b.y; s[6] += b.z; s[7] += b.w;
-                lds_barrier();
-            }
-
-            float sc[8];
-            #pragma unroll
-            for (int e = 0; e < 8; ++e) sc[e] = s[e];
-            if (mask) {
-                const int kq = k0 + mt * 16 + 8 * h;
-                #pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const int key = kq + e;
-                    const int d = qpos - key;
-                    const bool ok = key < ke && (!causal || d >= 0) &&
-                                    (window <= 0 || (d < window && -d < wright)) &&
-                                    (!blocks || key / block == qpos / block);
-                    sc[e] = ok ? sc[e] : -INFINITY;
-                }
-            }
-
-            // Softmax against a reference max, rescaled only when the row max outgrows the f16
-            // P range (r4d_dt16.h).
-            float smax = sc[0];
-            #pragma unroll
-            for (int e = 1; e < 8; ++e) smax = fmaxf(smax, sc[e]);
-            if (wave_any(smax > m_ref + GROW)) {
-                const float rmax  = fmaxf(smax, swap16(smax));
-                const float mnew  = fmaxf(fmaxf(m_ref, rmax), -3.0e38f);
-                const float alpha = ex2(m_ref - mnew);
-                #pragma unroll
-                for (int t = 0; t < NKS; ++t)
-                    #pragma unroll
-                    for (int e = 0; e < 8; ++e) acc[t][e] *= alpha;
-                l_i *= alpha;
-                m_ref = mnew;
-                soff  = -mnew;
-            }
-
-            uint32_t pw[4];
+            uint32_t tw[4];
             #pragma unroll
             for (int e = 0; e < 8; e += 2)
-                pw[e >> 1] = D::pk(ex2(sc[e] + soff), ex2(sc[e + 1] + soff));
-            // Row sum from the packed P, so the denominator matches the values P.V used.
-            const v2hf one = {(__fp16)1.0f, (__fp16)1.0f};
-            #pragma unroll
-            for (int e = 0; e < 4; ++e)
-                l_i = __builtin_amdgcn_fdot2(__builtin_bit_cast(v2hf, pw[e]), one, l_i, false);
-            const frag16 p16 = D::mk(make_uint2(pw[0], pw[1]), make_uint2(pw[2], pw[3]));
-
-            {
-                const uint16_t* vrow = &sV[(dp * HDP + c) * VSTR + mt * 16] + 8 * h;
-                #pragma unroll
-                for (int t0 = 0; t0 < NKS; t0 += 4) {
-                    frag16 vf[4];
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j)
-                        if (t0 + j < NKS) {
-                            const uint4 u = *(const uint4*)(vrow + (t0 + j) * 16 * VSTR);
-                            vf[j] = D::mk(make_uint2(u.x, u.y), make_uint2(u.z, u.w));
-                        }
-                    sched_barrier();
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j)
-                        if (t0 + j < NKS) acc[t0 + j] = D::wmma(vf[j], p16, acc[t0 + j]);
-                }
-            }
+                tw[e >> 1] = (uint32_t)f32_to_bf16(acc[t][e] * inv)
+                           | ((uint32_t)f32_to_bf16(acc[t][e + 1] * inv) << 16);
+            *(uint4*)(op + t * 16 + 8 * h) = make_uint4(tw[0], tw[1], tw[2], tw[3]);
         }
-    }
-
-    if (!live) return;
-    const float ls = l_i + swap16(l_i);
-    const float inv = (ls > 0.0f) ? (1.0f / ls) : 0.0f;
-    uint16_t* op = go + (long)(s0 + qpos) * o_ld + (long)hq * HD + dp * HDP;
-    #pragma unroll
-    for (int t = 0; t < NKS; ++t) {
-        uint32_t tw[4];
-        #pragma unroll
-        for (int e = 0; e < 8; e += 2)
-            tw[e >> 1] = (uint32_t)f32_to_bf16(acc[t][e] * inv)
-                       | ((uint32_t)f32_to_bf16(acc[t][e + 1] * inv) << 16);
-        *(uint4*)(op + t * 16 + 8 * h) = make_uint4(tw[0], tw[1], tw[2], tw[3]);
-    }
+        if (!COVER) return;
+    } while ((q0 += gridDim.x * BQ) < slen);
 }
 
 // ---- launch ----------------------------------------------------------------------------------
@@ -409,16 +419,23 @@ void r4d_attn_dense_kernel(const uint16_t* __restrict__ gq, const uint16_t* __re
 // A wider group (16 query heads a KV head and up, any multiple of 8) runs as krep workgroups of
 // eight heads each over the same KV head: 16 heads in one would need 32 waves and, at h512, more
 // than 64 KiB of LDS.
+// max_seqlen sizes the grid, but it is a capacity (RAD_PROLE_CAPACITY), not a bound on every
+// segment: a launch with more rows than max_seqlen may hold a longer segment. That launch (cover)
+// runs the COVER instantiation, whose workgroups stride over the rest of their segment; any other
+// runs the single-pass kernel on the same grid as before. (A grid sized by the rows would cover
+// too, but would multiply a batch's workgroups by its segment count.)
 template<int HD, int GQA, int NQB, int DSPLIT, int TILE>
 static int r4d_attn_dense_launch(const void* q, const void* k, const void* v, void* o,
                                  const void* cu, int num_seqs, int max_seqlen, int n_head_kv,
                                  float scale, int window, int wright, int block, int cdiv,
                                  int causal, int q_ld, int k_ld, int v_ld, int o_ld, hipStream_t s,
-                                 int krep = 1)
+                                 bool cover, int krep = 1)
 {
     constexpr int BQ = NQB * 16;
     dim3 grid((max_seqlen + BQ - 1) / BQ, n_head_kv * krep, num_seqs);
-    hipLaunchKernelGGL((r4d_attn_dense_kernel<HD, GQA, NQB, DSPLIT, TILE>), grid,
+    auto* kernel = cover ? r4d_attn_dense_kernel<HD, GQA, NQB, DSPLIT, TILE, true>
+                         : r4d_attn_dense_kernel<HD, GQA, NQB, DSPLIT, TILE, false>;
+    hipLaunchKernelGGL(kernel, grid,
                        dim3(NQB * GQA * DSPLIT * 32), 0, s, (const uint16_t*)q, (const uint16_t*)k,
                        (const uint16_t*)v, (uint16_t*)o, (const int*)cu, scale, window, wright,
                        block, cdiv, causal, q_ld, k_ld, v_ld, o_ld, krep);
@@ -430,12 +447,14 @@ static int r4d_attn_dense_launch(const void* q, const void* k, const void* v, vo
 // pitch in elements. cu_seqlens is [num_seqs + 1] int32 on the device; max_seqlen is a host-side
 // bound on the segment lengths, in rows, and sizes the grid. window 0 is the whole segment (with
 // causal, every earlier key), wright 0 the window's own right side, block 0 no blocks; cu_seqlens
-// counts in units cdiv rows apart.
+// counts in units cdiv rows apart. rows, the tokens, past max_seqlen means a segment may be longer
+// than max_seqlen (0: none is).
 extern "C" int r4d_attn_dense_bf16(const void* q, const void* k, const void* v, void* o,
                                    const void* cu_seqlens, int num_seqs, int max_seqlen,
                                    int n_head, int n_head_kv, int head_dim, float scale,
                                    int window, int block, int cdiv, int q_ld, int k_ld, int v_ld,
-                                   int o_ld, void* stream, int wright = 0, int causal = 0)
+                                   int o_ld, void* stream, int wright = 0, int causal = 0,
+                                   int rows = 0)
 {
     if (n_head <= 0 || n_head_kv <= 0 || n_head % n_head_kv) return -2;
     if ((q_ld | k_ld | v_ld | o_ld) & 7) return -3;
@@ -447,24 +466,29 @@ extern "C" int r4d_attn_dense_bf16(const void* q, const void* k, const void* v, 
     int gqa = n_head / n_head_kv, krep = 1;
     if (gqa > 8 && gqa % 8 == 0) krep = gqa / 8, gqa = 8;
     hipStream_t s = (hipStream_t)stream;
+    const bool cover = rows > max_seqlen;
     if (head_dim == 64 && gqa == 1)
         return r4d_attn_dense_launch<64, 1, 8, 1, 64>(q, k, v, o, cu_seqlens, num_seqs, max_seqlen,
                                                       n_head_kv, scale, window, wright, block,
-                                                      cdiv, causal, q_ld, k_ld, v_ld, o_ld, s);
+                                                      cdiv, causal, q_ld, k_ld, v_ld, o_ld, s,
+                                                      cover);
     if (head_dim == 80 && gqa == 1)
         return r4d_attn_dense_launch<80, 1, 8, 1, 64>(q, k, v, o, cu_seqlens, num_seqs, max_seqlen,
                                                       n_head_kv, scale, window, wright, block,
-                                                      cdiv, causal, q_ld, k_ld, v_ld, o_ld, s);
+                                                      cdiv, causal, q_ld, k_ld, v_ld, o_ld, s,
+                                                      cover);
     /* h96 gqa1: Muse Glimmer's vision tower, 16 heads of 96, bidirectional over segments. The
      * h80 shape (8 query blocks of 16, K/V tiles of 64) with six 16-wide k-tiles a head. */
     if (head_dim == 96 && gqa == 1)
         return r4d_attn_dense_launch<96, 1, 8, 1, 64>(q, k, v, o, cu_seqlens, num_seqs, max_seqlen,
                                                       n_head_kv, scale, window, wright, block,
-                                                      cdiv, causal, q_ld, k_ld, v_ld, o_ld, s);
+                                                      cdiv, causal, q_ld, k_ld, v_ld, o_ld, s,
+                                                      cover);
 #define R4D_DENSE(HD, G, NQB, DS, T)                                                              \
     return r4d_attn_dense_launch<HD, G, NQB, DS, T>(q, k, v, o, cu_seqlens, num_seqs, max_seqlen, \
                                                     n_head_kv, scale, window, wright, block,      \
-                                                    cdiv, causal, q_ld, k_ld, v_ld, o_ld, s, krep)
+                                                    cdiv, causal, q_ld, k_ld, v_ld, o_ld, s,       \
+                                                    cover, krep)
     if (head_dim == 256) {
         switch (gqa) {
             case 1: R4D_DENSE(256, 1, 8, 1, 32);
@@ -533,7 +557,8 @@ extern "C" int r4d_rad_attn_dense(const RadArgs* a, RadStream s) {
     const int e = r4d_attn_dense_bf16(q->data, k->data, v->data, o->data, cu->data, num_seqs,
                                       (int)msl, (int)nh, (int)hk, (int)head_dim, scale,
                                       (int)window, (int)block, (int)cdiv, (int)q_ld, (int)k_ld,
-                                      (int)v_ld, (int)o_ld, s, (int)wright, (int)causal);
+                                      (int)v_ld, (int)o_ld, s, (int)wright, (int)causal,
+                                      (int)total);
     if (e == 0) return RAD_OK;
     return R4D_NO(e == -3 ? RAD_E_STRIDE : e <= -100 ? RAD_E_DEVICE : RAD_E_SHAPE);
 }

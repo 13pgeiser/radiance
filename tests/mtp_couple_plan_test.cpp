@@ -379,4 +379,29 @@ TEST(a_round_without_a_valid_shortlist_binds_uncoupled) {
                                     &n_malformed), RAD_E_STATE);
 }
 
+TEST(pack_temp_encodes_request_temperature_and_keeps_validity) {
+    Request a, b;
+    StepPlan plan;
+    plan.e.push_back(entry(&a, 11, 3, 7, false));
+    plan.e.push_back(entry(&b, 22, 5, 9, true));
+    a.sp.temp = 0.7f;
+    b.sp.temp = 0.0f;
+    const Scheduler::SerialRow rows[] = { row(11, 3), row(22, 5) };
+
+    std::vector<RadMtpCoupleDraw> by_card(8);
+    RadMtpCoupleDraw stage[2];
+    std::string why;
+    REQUIRE_EQ(mtp_couple_plan_stage(plan, 8, rows, 2, &by_card, stage, &why, /*pack_temp=*/true),
+               RAD_OK);
+    CHECK_EQ(stage[0].mode & 0xFFu, 1u);
+    CHECK_EQ(stage[0].mode >> 8, 700u);
+    const float eff = rad_mtp_couple_eff_temp(stage[0].mode, 0.6f);
+    CHECK(eff > 0.6999f && eff < 0.7001f);
+    CHECK_EQ(stage[1].mode, 0u);
+    CHECK_EQ(rad_mtp_couple_eff_temp(1u, 0.6f), 0.6f);
+
+    const RadMtpCoupleState st = sampled(stage[0], 1, 0);
+    CHECK(rad_mtp_couple_state_valid(st, 1024));
+}
+
 RAD_TEST_MAIN()

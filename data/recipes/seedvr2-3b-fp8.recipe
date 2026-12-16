@@ -1,0 +1,15 @@
+# seedvr2-3b-fp8.recipe -- SeedVR2 3B (ComfyUI-SeedVR2's E4M3 release) as stored: arch/seedvr2.
+#
+#   rad-convert seedvr2_ema_3b_fp8_e4m3fn.safetensors --add ema_vae_fp16.safetensors \
+#       --add pos_emb.pt --recipe data/recipes/seedvr2-3b-fp8.recipe \
+#       --set seedvr2.tile_side=1024 --max-tok 4096 -o seedvr2-3b-fp8.rad
+#
+# The blocks' linears keep their E4M3 codes under a unit scale per 128 x 128 block, which
+# reproduces them exactly; the plugin runs them W8A8 over a per-128 E4M3 activation. The release
+# has no scales, so the unit scale must be fixed. The rest is bf16 as in seedvr2-3b-bf16.recipe.
+dit.blocks.*.qkv.weight              rtn  codes=fp8_e4m3 block=128x128 scale=bf16 rule=fixed scale_value=1
+dit.blocks.*.attn_out.weight         rtn  codes=fp8_e4m3 block=128x128 scale=bf16 rule=fixed scale_value=1
+dit.blocks.*.gate_up.weight          rtn  codes=fp8_e4m3 block=128x128 scale=bf16 rule=fixed scale_value=1
+dit.blocks.*.down.weight             rtn  codes=fp8_e4m3 block=128x128 scale=bf16 rule=fixed scale_value=1
+dit.rope.table                       cast dtype=f32
+*                                    cast dtype=bf16

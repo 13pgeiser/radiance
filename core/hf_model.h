@@ -31,4 +31,16 @@ std::string hf_served_path(const std::string& dir, std::string* why);
  * been logged. */
 bool resolve_hf_model(Config& c);
 
+/* Default Hugging Face repository holding published control vectors. */
+inline constexpr const char* kHfVectorsRepo = "StillDeadcode/radiance-vectors";
+
+/* Persistent local cache directory for fetched control vectors
+ * (`<download_dir>/StillDeadcode/radiance-vectors`), or "" when no cache root is available. */
+std::string hf_vectors_cache_dir(const Config& c);
+
+/* Fetch/refresh `kHfVectorsRepo` into `hf_vectors_cache_dir(c)` via scripts/hfget.sh. On success
+ * (or offline fallback when a complete `.hfget-manifest` already exists), writes the directory
+ * path to `*out_dir` and returns true. */
+bool hf_fetch_vectors(const Config& c, std::string* out_dir);
+
 }  /* namespace rad */

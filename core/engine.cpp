@@ -243,7 +243,7 @@ int Engine::drain_streams() {
          * quiesce below covers them too. */
         check(rank->mover.drain_dma(), "mover DMA copies");
         if (RadStream stream = rank->ctx.stream()) check(rank->ctx.quiesce(), "compute streams");
-        if (RadStream stream = rank->mover.transfer_stream()) check(rad_stream_sync(stream), "expert transfer stream");
+        check(rank->mover.sync_transfers(), "expert transfers");
         check(rank->tierx.quiesce(), "KV transfer stream");
     }
     if (map_fence_pending_.load(std::memory_order_acquire)) {
@@ -514,6 +514,11 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
             while ((!pump_->copy.empty() || ranks_[0]->tiers.writeback_waiting()) && flush_copies()) {}
         }
         (void)sched_.drop_vram_prefix_cache();
+    }
+    {
+        std::string merge_err;
+        if (const int mrc = merge_before_park(&merge_err); mrc < 0)
+            return refuse(mrc, ("restoring merged LoRA base weights failed: " + merge_err).c_str());
     }
     const auto t2 = clk::now();
     const int rc = page_out();
@@ -851,7 +856,6 @@ int64_t Engine::release_host_spare() {
     EngineScope es(owner_, cfg_.served_model_name.c_str());
     ck_slot_   = ck_store_.slot_bytes();
     ck_cap_    = ck_store_.cap_bytes();
-    ck_slots_  = ck_store_.capacity();
     ck_pinned_ = ck_store_.pinned_bytes();
     ck_store_.close();
     ck_released_.store(true, std::memory_order_release);
@@ -860,19 +864,10 @@ int64_t Engine::release_host_spare() {
 
 int Engine::repin_host_spare(std::string* why) {
     if (!ck_released_.load()) return RAD_OK;
-    const bool force_buffered = cfg_.checkpoint_io == "buffered";
-    const int rc = cfg_.checkpoint_dir.empty()
-                       ? ck_store_.open(ck_slot_, ck_cap_)
-                       : ck_store_.open_disk(cfg_.checkpoint_dir.c_str(), ck_slot_, ck_slots_,
-                                             (int)cfg_.checkpoint_staging_slots,
-                                             /*allow_buffered=*/true, force_buffered);
+    const int rc = ck_store_.open(ck_slot_, ck_cap_);
     if (rc != RAD_OK) {
-        *why = cfg_.checkpoint_dir.empty()
-                   ? "the checkpoint slots' " + humanb(ck_pinned_) +
-                         " of pinned host memory could not be pinned again: " + rad_strerror(rc)
-                   : "the disk checkpoint store in " + cfg_.checkpoint_dir + " (" +
-                         humanb(ck_pinned_) + " pinned staging) could not be reopened: " +
-                         rad_strerror(rc);
+        *why = "the checkpoint slots' " + humanb(ck_pinned_) +
+               " of pinned host memory could not be pinned again: " + rad_strerror(rc);
         return rc;
     }
     ck_released_.store(false, std::memory_order_release);
@@ -1153,6 +1148,7 @@ Engine::~Engine() {
         cvec_views_[(size_t) r->index].dir = nullptr;
     }
     cvec_views_.clear();
+    merge_release();
     /* --profile-ops prints its final table here, the last point where the program still holds
      * the op table the rows name. */
     if (cfg_.profile_ops) for (auto& r : ranks_) r->ctx.dump_profile();
@@ -1186,7 +1182,7 @@ Engine::~Engine() {
      * stager's ring, lent slab slots) and would otherwise drain only later, with the mover. A fill
      * landing in a freed arena is a GPU memory fault. */
     for (auto& r : ranks_) {
-        if (RadStream s = r->mover.transfer_stream()) (void)rad_stream_sync(s);
+        (void)r->mover.sync_transfers();
         r->tierx.quiesce();
     }
     /* Pause co-resident GPU steps on our cards while tearing down streams, pinned pools, and
@@ -1635,8 +1631,9 @@ int Engine::prepare_release(const RadBatch* b) {
     /* The stage's ranges for every rank (kvstream/stage.h, "Volume"): the blocks the step's own
      * tables name. Rank 0's allocator hands out the block ids every rank uses, and the ranks are
      * parked, so no allocation races the read. */
-    kvstream_step_runs(ranks_[0]->kv, b, sched_.step_seqs(b), &stage_runs_);
-    kvstream_bound_live(&ranks_[0]->ctx, stage_runs_);
+    kvstream_step_runs(ranks_[0]->kv, b, sched_.step_seqs(b), &stage_runs_,
+                       sched_.step_seq_ctx(b), &stage_copy_runs_);
+    kvstream_bound_live(&ranks_[0]->ctx, stage_runs_, &stage_copy_runs_);
     for (size_t i = 1; i < ranks_.size(); ++i) {
         bool differ = false;
         for (size_t g = 0; g < stage_runs_.size(); ++g) {
@@ -1649,21 +1646,26 @@ int Engine::prepare_release(const RadBatch* b) {
             }
         }
         if (!differ) {
-            kvstream_bound_live(&ranks_[i]->ctx, stage_runs_);
+            kvstream_bound_live(&ranks_[i]->ctx, stage_runs_, &stage_copy_runs_);
         } else {
-            std::vector<std::vector<KVStageRun>> scaled = stage_runs_;
-            for (size_t g = 0; g < scaled.size(); ++g) {
-                const RadKVStream* s0 = ranks_[0]->kv.stream_view((int)g);
-                const RadKVStream* si = ranks_[i]->kv.stream_view((int)g);
-                if (!s0 || !si || s0->block_bytes <= 0 || si->block_bytes <= 0 ||
-                    si->block_bytes == s0->block_bytes)
-                    continue;
-                for (KVStageRun& r : scaled[g]) {
-                    r.off   = (r.off   / s0->block_bytes) * si->block_bytes;
-                    r.bytes = (r.bytes / s0->block_bytes) * si->block_bytes;
+            auto scale_vec = [&](const std::vector<std::vector<KVStageRun>>& src) {
+                std::vector<std::vector<KVStageRun>> scaled = src;
+                for (size_t g = 0; g < scaled.size(); ++g) {
+                    const RadKVStream* s0 = ranks_[0]->kv.stream_view((int)g);
+                    const RadKVStream* si = ranks_[i]->kv.stream_view((int)g);
+                    if (!s0 || !si || s0->block_bytes <= 0 || si->block_bytes <= 0 ||
+                        si->block_bytes == s0->block_bytes)
+                        continue;
+                    for (KVStageRun& r : scaled[g]) {
+                        r.off   = (r.off   / s0->block_bytes) * si->block_bytes;
+                        r.bytes = (r.bytes / s0->block_bytes) * si->block_bytes;
+                    }
                 }
-            }
-            kvstream_bound_live(&ranks_[i]->ctx, scaled);
+                return scaled;
+            };
+            const auto scaled_runs = scale_vec(stage_runs_);
+            const auto scaled_copy = scale_vec(stage_copy_runs_);
+            kvstream_bound_live(&ranks_[i]->ctx, scaled_runs, &scaled_copy);
         }
     }
     /* A checkpoint inside the step: every rank's Ctx copies into its stage (Ctx::set_ckpt_snap). */
@@ -1986,92 +1988,50 @@ int Engine::step_loop() {
         bool any_restore = false;
         for (const StepEntry& e : plan.e) if (e.ckpt_restore >= 0) { any_restore = true; break; }
         if (any_restore) {
-            auto restore_one = [&](const StepEntry& e,
-                                   const CheckpointStore::RestoreHandle* rh) -> int {
-                if (!state_slots_of(e.seq, &ckpt_slots_)) return RAD_OK;
-                /* The window behind the hit, in the blocks admit_one seeded. */
-                if (ranks_[0]->kv.has_window_snapshot() &&
-                    !ranks_[0]->kv.window_rows(e.seq, e.ctx_len, &ckpt_win_)) {
-                    RAD_ERR("sequence %llu: no window rows at %d to restore into",
-                            (unsigned long long)e.seq, (int)e.ctx_len);
-                    return RAD_E_STATE;
-                }
-                auto pit = p2p_snap_pending_.find(e.ckpt_restore);
-                const bool use_p2p_snap =
-                    pit != p2p_snap_pending_.end() && pit->second.parcel &&
-                    pit->second.parcel->p2p_arena &&
-                    pit->second.parcel->p2p_snap_slot.load(std::memory_order_acquire) >= 0;
-                const int32_t p2p_slot = use_p2p_snap
-                    ? pit->second.parcel->p2p_snap_slot.load(std::memory_order_acquire)
-                    : -1;
-                if (use_p2p_snap) import_hold_.push_back(pit->second.parcel);
-                for (size_t ri = 0; ri < ranks_.size(); ++ri) {
-                    auto& rk = ranks_[ri];
-                    if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
-                    if (use_p2p_snap) rad_dev_host_wrote();
-                    int s = use_p2p_snap
-                        ? rk->kv.checkpoint_restore_from_raw(
-                              ckpt_slots_.data(), (int)ckpt_slots_.size(),
-                              pit->second.parcel->p2p_arena->snap_at((int)ri, p2p_slot),
-                              rk->ctx.stream(), &ckpt_win_)
-                        : rk->kv.checkpoint_restore(ckpt_slots_.data(), (int)ckpt_slots_.size(),
-                                                    e.ckpt_restore, rk->ctx.stream(), &ckpt_win_,
-                                                    rh ? rh->ptr : nullptr);
-                    if (s >= 0 && rh && !use_p2p_snap)
-                        s = ck_store_.record_restore_event(*rh, ri, rk->ctx.stream());
-                    if (s < 0) {
-                        RAD_ERR("could not restore sequence %llu from checkpoint slot %d on "
-                                "rank %d: %s", (unsigned long long)e.seq,
-                                (int)e.ckpt_restore, (int)ri, rad_strerror(s));
-                        if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
-                        return s;
-                    }
-                }
-                if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
-                return RAD_OK;
-            };
-            if (ck_store_.disk_mode()) {
-                /* Disk-backed store: hoist NVMe reads outside sched_.locked(...) so HTTP/cancel
-                 * threads never stall behind disk I/O. */
+            const int rs = sched_.locked([&]() -> int {
                 for (const StepEntry& e : plan.e) {
                     if (e.ckpt_restore < 0) continue;
-                    const bool alive = sched_.locked([&]() -> bool {
-                        return state_slots_of(e.seq, &ckpt_slots_);
-                    });
-                    if (!alive) continue;
-                    CheckpointStore::RestoreHandle rh;
-                    const int ar = ck_store_.acquire_restore(e.ckpt_restore, &rh);
-                    if (ar == RAD_E_INVAL || ar == RAD_E_IO) {
-                        RAD_WARN("checkpoint restore skipped for sequence %llu (slot %d): %s; "
-                                 "cancelling request", (unsigned long long)e.seq,
-                                 (int)e.ckpt_restore, rad_strerror(ar));
-                        if (ar == RAD_E_IO) sched_.retire_ckpt_slot(e.ckpt_restore);
-                        if (e.req) cancel.push_back(e.req->id);
-                        continue;
+                    if (!state_slots_of(e.seq, &ckpt_slots_)) continue;
+                    /* The window behind the hit, in the blocks admit_one seeded. */
+                    if (ranks_[0]->kv.has_window_snapshot() &&
+                        !ranks_[0]->kv.window_rows(e.seq, e.ctx_len, &ckpt_win_)) {
+                        RAD_ERR("sequence %llu: no window rows at %d to restore into",
+                                (unsigned long long)e.seq, (int)e.ctx_len);
+                        return RAD_E_STATE;
                     }
-                    if (ar < 0) {
-                        RAD_ERR("could not read checkpoint slot %d for sequence %llu from disk: %s",
-                                (int)e.ckpt_restore, (unsigned long long)e.seq, rad_strerror(ar));
-                        return fail_loop(ar);
+                    auto pit = p2p_snap_pending_.find(e.ckpt_restore);
+                    const bool use_p2p_snap =
+                        pit != p2p_snap_pending_.end() && pit->second.parcel &&
+                        pit->second.parcel->p2p_arena &&
+                        pit->second.parcel->p2p_snap_slot.load(std::memory_order_acquire) >= 0;
+                    const int32_t p2p_slot = use_p2p_snap
+                        ? pit->second.parcel->p2p_snap_slot.load(std::memory_order_acquire)
+                        : -1;
+                    if (use_p2p_snap) import_hold_.push_back(pit->second.parcel);
+                    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+                        auto& rk = ranks_[ri];
+                        if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
+                        if (use_p2p_snap) rad_dev_host_wrote();
+                        const int s = use_p2p_snap
+                            ? rk->kv.checkpoint_restore_from_raw(
+                                  ckpt_slots_.data(), (int)ckpt_slots_.size(),
+                                  pit->second.parcel->p2p_arena->snap_at((int)ri, p2p_slot),
+                                  rk->ctx.stream(), &ckpt_win_)
+                            : rk->kv.checkpoint_restore(ckpt_slots_.data(), (int)ckpt_slots_.size(),
+                                                        e.ckpt_restore, rk->ctx.stream(), &ckpt_win_);
+                        if (s < 0) {
+                            RAD_ERR("could not restore sequence %llu from checkpoint slot %d on "
+                                    "rank %d: %s", (unsigned long long)e.seq,
+                                    (int)e.ckpt_restore, (int)ri, rad_strerror(s));
+                            if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                            return s;
+                        }
                     }
-                    const int rs = sched_.locked([&]() -> int {
-                        const int s = restore_one(e, &rh);
-                        ck_store_.finish_restore(rh);
-                        return s;
-                    });
-                    if (rs < 0) return fail_loop(rs);
+                    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
                 }
-            } else {
-                const int rs = sched_.locked([&]() -> int {
-                    for (const StepEntry& e : plan.e) {
-                        if (e.ckpt_restore < 0) continue;
-                        const int s = restore_one(e, nullptr);
-                        if (s < 0) return s;
-                    }
-                    return RAD_OK;
-                });
-                if (rs < 0) return fail_loop(rs);
-            }
+                return RAD_OK;
+            });
+            if (rs < 0) return fail_loop(rs);
         }
 
         /* Host time before the release, with the device idle; time between the two arrivals is
@@ -2491,6 +2451,8 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         const StreamRead& p = stream_prev_[i];
         const int64_t dm = r.misses - p.misses;
         ranks_[0]->kv.note_stream_traffic(dm, dm * r.block_bytes);
+        if (dm > 0 && ranks_[0]->kv.stream_past_ring(r.group, b->step & 1))
+            ranks_[0]->kv.break_stream_identity(r.group);
         if (request_end || prefill_done) stream_report(request_end ? "request end" : "prefill complete", r, p);
         if (r.overflow && !p.overflow && !overflowed) {
             overflowed = true;
@@ -2687,36 +2649,13 @@ int Engine::save_checkpoints() {
                     return fs;
                 }
                 const bool inside = e.ckpt_tok + 1 < e.n_tokens && !ck_stage_off_.empty();
-                const bool disk = ck_store_.disk_mode();
-                CheckpointStore::SaveHandle sh;
-                if (disk) {
-                    const int bs = ck_store_.begin_save(e.ckpt_slot, &sh);
-                    if (bs == RAD_E_FULL) {
-                        /* Staging-ring backpressure: skip this checkpoint cleanly so decode never
-                         * stalls waiting on NVMe writes. */
-                        const int n_busy = ++ckpt_disk_busy_;
-                        if (n_busy <= 4 || n_busy % 64 == 0)
-                            RAD_WARN("sequence %llu: disk checkpoint staging ring busy at pos %d; "
-                                     "checkpoint not committed (occurrence %d; first 4, then every "
-                                     "64th)", (unsigned long long)e.seq,
-                                     (int)(e.ctx_len + e.ckpt_tok + 1), n_busy);
-                        sched_.skip_ckpt_commit_locked(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);
-                        continue;
-                    }
-                    if (bs < 0) {
-                        RAD_ERR("could not stage sequence %llu into disk checkpoint slot %d: %s",
-                                (unsigned long long)e.seq, (int)e.ckpt_slot, rad_strerror(bs));
-                        return bs;
-                    }
-                }
                 for (size_t ri = 0; ri < ranks_.size(); ++ri) {
                     auto& rk = ranks_[ri];
                     if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
                     int s = RAD_OK;
                     if (!inside) {
                         s = rk->kv.checkpoint_save(ckpt_slots_.data(), (int)ckpt_slots_.size(),
-                                                   e.ckpt_slot, rk->ctx.stream(), &ckpt_win_,
-                                                   disk ? sh.ptr : nullptr);
+                                                   e.ckpt_slot, rk->ctx.stream(), &ckpt_win_);
                     } else {
                         /* The layers the step did not snapshot (rad_ckpt_snap) are the ones it did
                          * not change: a drafter head's state, which moves only in the drafter's
@@ -2725,19 +2664,9 @@ int Engine::save_checkpoints() {
                             ckpt_slots_.data(), (int)ckpt_slots_.size(), rk->ctx.stream(),
                             [&](size_t g, int64_t li) { return rk->ctx.ckpt_snapped(g, li); });
                         if (s >= 0)
-                            s = rk->kv.checkpoint_stage_out(e.ckpt_slot, rk->ctx.stream(),
-                                                            disk ? sh.ptr : nullptr);
+                            s = rk->kv.checkpoint_stage_out(e.ckpt_slot, rk->ctx.stream());
                     }
-                    if (s >= 0 && disk)
-                        s = ck_store_.record_save_event(sh, ri, rk->ctx.stream());
                     if (s < 0) {
-                        /* Rank ri may already have enqueued async D2H copies into sh.ptr before
-                         * failing (or before record_save_event failed); drain its stream before
-                         * abort_save marks sh Free. */
-                        if (disk) {
-                            (void)rad_stream_sync(rk->ctx.stream());
-                            ck_store_.abort_save(sh);
-                        }
                         RAD_ERR("rank %d could not snapshot sequence %llu into checkpoint slot "
                                 "%d: %s", rk->index, (unsigned long long)e.seq,
                                 (int)e.ckpt_slot, rad_strerror(s));
@@ -2761,9 +2690,8 @@ int Engine::save_checkpoints() {
                         auto& rk = ranks_[ri];
                         if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
                         (void)rad_stream_sync(rk->ctx.stream());
-                        const unsigned char* p = disk
-                            ? (const unsigned char*)sh.ptr + rk->kv.checkpoint_rank_off()
-                            : (const unsigned char*)rk->kv.checkpoint_ptr(e.ckpt_slot);
+                        const unsigned char* p =
+                            (const unsigned char*)rk->kv.checkpoint_ptr(e.ckpt_slot);
                         const int64_t nb = rk->kv.checkpoint_bytes();
                         const uint64_t h = p ? fnv1a64(p, (size_t)nb) : kFnv1a64Basis;
                         RAD_INFO("ckpt-hash seq=%llu pos=%lld rank=%zu inside=%d bytes=%lld %016llx",
@@ -2797,7 +2725,6 @@ int Engine::save_checkpoints() {
                     }
                     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
                 }
-                if (disk) ck_store_.commit_save(sh);
             }
             return RAD_OK;
         });
@@ -3085,7 +3012,9 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
     if (!cvec_.has_think_exit() || so.n_rows <= 0) return;
 
     auto prompt_closed = [](const Request* r) -> bool {
-        if (!r || !r->sp.reasoning.known() || r->sp.reasoning.starts_open) return false;
+        if (!r || !r->sp.reasoning.known() || r->sp.reasoning.starts_open ||
+            r->sp.reasoning.n_close > 1)
+            return false;
         const int32_t close_tok = r->sp.reasoning.close;
         const size_t n = r->prompt.size();
         const size_t start = n > 16 ? n - 16 : 0;
@@ -3108,7 +3037,7 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
 
         const int32_t close_tok = (cfg.think_close_token >= 0)
                                       ? cfg.think_close_token
-                                      : r->sp.reasoning.close;
+                                      : (r->sp.reasoning.n_close > 1 ? -1 : r->sp.reasoning.close);
         if (close_tok < 0 || close_tok >= meta_.n_vocab) continue;
 
         ReasoningCount base_rc;
@@ -3916,12 +3845,12 @@ std::string Engine::prefix_file_identity() const {
     } else {
         id += "; sidecar none";
     }
-    id += fmt("; %s %s; tp %d; kv %s, state %s, ckpt %s, rope %s; interval %lld; resume %s grid %lld; ck_disk %d",
+    id += fmt("; %s %s; tp %d; kv %s, state %s, ckpt %s, rope %s; interval %lld; resume %s grid %lld",
               meta_.name ? meta_.name : "", meta_.quant ? meta_.quant : "", cfg_.tp,
               cfg_.kv_cache_dtype.c_str(), cfg_.state_cache_dtype.c_str(),
               cfg_.checkpoint_dtype.c_str(), cfg_.rope_scaling.c_str(),
               (long long)geo_.checkpoint_interval, cfg_.prefix_exact ? "exact" : "nearest",
-              (long long)geo_.grid, ck_store_.disk_mode() ? 1 : 0);
+              (long long)geo_.grid);
     for (const KVGroupPlan& p : ranks_[0]->kv.plans())
         id += fmt("; %s kind %d dtype %u ck %u block %lld bytes %lld state %lld layers %lld",
                   p.name.c_str(), p.kind, (unsigned)p.dtype, (unsigned)p.ck_dtype,
@@ -4222,6 +4151,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     RAD_TRY(rad_dev_set(ranks_[0]->device));
 
     kv_iface_ = std::make_unique<KVBinding<KVManager>>(&ranks_[0]->kv);
+    ranks_[0]->ctx.set_kv_iface(kv_iface_.get());
     pc_iface_ = std::make_unique<PCBinding<PrefixCache>>(&ranks_[0]->prefix);
     /* The control vector's identity partitions the block cache (PCBinding::salt_id): a request
      * that runs with the projection on never adopts a block or a linear-state snapshot produced
@@ -4756,11 +4686,6 @@ std::string Engine::engine_info() const {
     e["prefix_cache"]           = cfg_.prefix_cache;
     e["control_vector"]         = Json::parse(cvec_json());
     e["checkpoint_slots"]       = cfg_.checkpoint_slots;
-    if (!cfg_.checkpoint_dir.empty()) {
-        e["checkpoint_dir"]           = cfg_.checkpoint_dir;
-        e["checkpoint_io"]            = cfg_.checkpoint_io;
-        e["checkpoint_staging_slots"] = cfg_.checkpoint_staging_slots;
-    }
     e["deterministic"]          = cfg_.deterministic;
 
     Json devs = Json::array();
@@ -4856,7 +4781,16 @@ SamplingParams resolve_sampling_defaults(const RadModelMeta& meta, bool containe
         auto get = [&meta](const char* field) {
             return rad_meta_gets(&meta, (std::string("generation.") + field).c_str(), nullptr);
         };
-        if (gen_sampling_from_kv(get, &g)) src = container ? "the container" : "the checkpoint";
+        /* Its fields by top-level name, so the ones the sampler does not read are named. */
+        std::vector<std::string> fields;
+        for (int i = 0; i < meta.n_kv; ++i) {
+            const char* k = meta.kv_key[i];
+            if (std::strncmp(k, "generation.", 11) != 0) continue;
+            const std::string f(k + 11, std::strcspn(k + 11, "."));
+            if (std::find(fields.begin(), fields.end(), f) == fields.end()) fields.push_back(f);
+        }
+        if (gen_sampling_from_kv(get, &g, &fields))
+            src = container ? "the container" : "the checkpoint";
     }
 
     SamplingParams sp = g.onto(SamplingParams{});

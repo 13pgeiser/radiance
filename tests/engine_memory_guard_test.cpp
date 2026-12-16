@@ -101,14 +101,6 @@ struct EngineMemoryTestAccess {
     static int report(Engine& e, std::vector<TierJob>& jobs) {
         return e.report_tier_jobs(jobs, std::vector<char>(jobs.size(), 0), 1);
     }
-    static int open_disk_ckpt(Engine& e, const char* dir, int64_t slot_bytes,
-                              int64_t cap_slots, int64_t staging_slots) {
-        e.cfg_.checkpoint_dir = dir;
-        e.cfg_.checkpoint_io = "buffered";
-        RAD_TRY(e.ck_store_.open_disk(dir, slot_bytes, cap_slots, staging_slots, true, true));
-        e.parked_.store(true, std::memory_order_release);
-        return RAD_OK;
-    }
     static int setup_cancelled_ckpt_save(Engine& e, uint8_t** slot_ptr_out, int64_t* slot_bytes_out,
                                          uint64_t* req_id_out) {
         RAD_TRY(init(e, 1));
@@ -308,7 +300,7 @@ struct Broker final : rad::VramBroker {
     int calls = 0, settled = 0;
     int64_t requested = 0;
     bool allow = true;
-    int grant(const rad::VramAsk&, int64_t*, std::string*) override { return RAD_E_UNSUPPORTED; }
+    int grant(const rad::VramAsk&, rad::VramGrant*, std::string*) override { return RAD_E_UNSUPPORTED; }
     bool flex_grow(const std::vector<int>&, int64_t bytes) override {
         ++calls; requested = bytes; return allow;
     }
@@ -490,19 +482,6 @@ TEST(idle_restore_denied_by_the_broker_does_not_request_peer_eviction) {
     CHECK_EQ(broker.settled, 0);
     CHECK_EQ(Access::eviction_demand(e), 0);
     CHECK_EQ(Access::charge(e), 0);
-}
-
-TEST(disk_checkpoint_host_spare_released_reports_pinned_staging_not_disk_cap) {
-    radtest::TempDir td("rad-eng-ckpt");
-    REQUIRE(!td.path.empty());
-    const char* dir = td.path.c_str();
-
-    Engine e(rad::Config{});
-    REQUIRE_EQ(Access::open_disk_ckpt(e, dir, /*slot_bytes=*/4096, /*cap_slots=*/16,
-                                      /*staging_slots=*/2), RAD_OK);
-    const int64_t released = e.release_host_spare();
-    CHECK_EQ(released, 2ll * 4096ll);
-    CHECK_EQ(e.host_spare_released(), released);
 }
 
 TEST(save_checkpoints_skips_cancelled_request_and_preserves_existing_slot) {

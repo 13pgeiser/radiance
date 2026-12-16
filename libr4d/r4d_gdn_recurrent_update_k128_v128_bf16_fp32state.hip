@@ -272,7 +272,8 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
   using ST = typename ru_state<SDT>::T;
   constexpr int NR = RU_V / VS;         // v rows this workgroup owns
   constexpr int THR = NR * 2;
-  static_assert(!(NORM && VS > 1), "the fused row norm needs the whole 128-wide row");
+  constexpr bool kVsFused = (VS > 1 && NORM == 3 && CV == 1 && !TREE);
+  static_assert(!(NORM && VS > 1 && !kVsFused), "the fused row norm needs the whole 128-wide row (or kVsFused)");
   static_assert(NORM != 4 || CV, "the pair's arrival counter is the folded convolution's block");
   __shared__ float wsum[THR / 32];
   // NORM 3: a block of tokens' bf16 output rows, for the rotation (one token a wave afterwards)
@@ -309,29 +310,30 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
   const float a_log_h = A_log[hv], dtb = dt_bias[hv];
 
   // ---- CV: issue the convolution's inputs first so they are in flight during the anchor replay.
-  // Thread tid owns one q|k channel of the key head (q below RU_K, k above) and, below RU_V, one v
-  // channel of the value head.
-  static_assert(!CV || (NORM && VS == 1 && STG == 0), "the folded convolution is the decode shape");
+  // Thread tid owns VS q|k channels of the key head (q below RU_K, k above) and, below NR, one v
+  // channel of this workgroup's slice of the value head.
+  static_assert(!CV || (NORM && STG == 0 && (VS == 1 || kVsFused)), "the folded convolution is the decode shape");
   static_assert(RU_K == RU_V, "one LDS row pitch serves the q, k and v taps");
   constexpr int CW = R4D_GDN_CONV_W, CS = R4D_GDN_CONV_W - 1;
   __shared__ unsigned short cvq[CV ? CVT * RU_K : 1], cvk[CV ? CVT * RU_K : 1];
-  __shared__ unsigned short cvv[CV ? CVT * RU_V : 1];
+  __shared__ unsigned short cvv[CV ? CVT * NR : 1];
   __shared__ int cvlast;
   /* The key head's history for the final rewrite (two newest history entries and this step's
-   * inputs, one channel per thread), parked in LDS: in registers across the token loop they spill. */
-  __shared__ unsigned short cvh[CV ? (CS - 1 + CVT) * THR : 1];
+   * inputs, 2 * RU_K channels total), parked in LDS: in registers across the token loop they spill. */
+  __shared__ unsigned short cvh[CV ? (CS - 1 + CVT) * (2 * RU_K) : 1];
   /* The token loop's per-token global reads (a, b and the output gate row) are also staged: at
    * decode there is too little occupancy to hide a global load per token. They are issued here,
    * parked in LDS at the convolution's barrier and read from there: `ca_b` is one token's a
    * (tid < T) or b (T <= tid < 2T), `czg` this thread's strided share of the gate rows. */
   constexpr int ZPT = (CVT * RU_V + THR - 1) / THR;  // gate values a thread stages
   __shared__ float sab[CV ? 2 * CVT : 1];
-  __shared__ unsigned short szg[CV ? CVT * RU_V : 1];
+  __shared__ unsigned short szg[(CV && !kVsFused) ? CVT * RU_V : 1];
   float ca_b = 0.0f;
   unsigned short czg[ZPT];
-  const int G = H / Hg;                                 // workgroups that read one key head
-  float cwa[CW], cwb[CW], cba = 0.0f, cbb = 0.0f;
-  unsigned short cha[CS], chb[CS], cxa[CVT], cxb[CVT];
+  const int G = H / Hg;                                 // value heads sharing one key head
+  const int QG = G * VS;                                // workgroups that read one key head
+  float cwa[VS][CW], cwb[CW], cba[VS] = {}, cbb = 0.0f;
+  unsigned short cha[VS][CS], chb[CS], cxa[VS][CVT], cxb[CVT];
   // TREE: each row's parent, staged by one lane ahead of the anchor's barrier (every return
   // before it is uniform across the workgroup); then what the low-rank form reads, staged by the
   // passes ahead of the rows: each row's scales, g, e^g, beta and its parent's path decay, and for
@@ -356,7 +358,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
         if (t < T) spar[t] = ru_tree_parent(cv.par, bos, t);
     }
   }
-  unsigned short* spa = nullptr;
+  unsigned short* spa[VS] = {};
   unsigned short* spb = nullptr;
   unsigned int arrived = 0;
   if constexpr (CV) {
@@ -366,23 +368,26 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       // on the counter.
       if (cslot < 0) return;
       const int off = (naccept && nacc > 0) ? (nacc - 1) : 0;
-      const int ca = tid < RU_K ? hk * RU_K + tid : (Hg + hk) * RU_K + (tid - RU_K);
-      const int cb = (2 * Hg + hv) * RU_V + tid;
       using CWT = std::conditional_t<CV == 2, float, unsigned short>;
       const CWT* const cw = (const CWT*)cv.w;
       const unsigned short* xr = cv.x + (size_t)bos * cv.xpitch;
 #pragma unroll
-      for (int t = 0; t < CVT; ++t)
-        if (t < T) cxa[t] = xr[(size_t)t * cv.xpitch + ca];
-      {
-        const cp_taps<CWT> w4 = *(const cp_taps<CWT>*)(cw + (size_t)ca * CW);
-        cwa[0] = cp_tap(w4.x); cwa[1] = cp_tap(w4.y); cwa[2] = cp_tap(w4.z); cwa[3] = cp_tap(w4.w);
-        if (cv.b) cba = bf2f(cv.b[ca]);
-      }
-      spa = cv.cs + (size_t)cslot * cv.cs_seq + (size_t)ca * cv.cs_dim;
+      for (int qi = 0; qi < VS; ++qi) {
+        const int qch = tid + qi * THR;
+        const int ca = qch < RU_K ? hk * RU_K + qch : (Hg + hk) * RU_K + (qch - RU_K);
 #pragma unroll
-      for (int i = 0; i < CS; ++i) cha[i] = spa[(size_t)(off + i) * cv.cs_tok];
-      if (tid < RU_V) {
+        for (int t = 0; t < CVT; ++t)
+          if (t < T) cxa[qi][t] = xr[(size_t)t * cv.xpitch + ca];
+        const cp_taps<CWT> w4 = *(const cp_taps<CWT>*)(cw + (size_t)ca * CW);
+        cwa[qi][0] = cp_tap(w4.x); cwa[qi][1] = cp_tap(w4.y); cwa[qi][2] = cp_tap(w4.z); cwa[qi][3] = cp_tap(w4.w);
+        if (cv.b) cba[qi] = bf2f(cv.b[ca]);
+        spa[qi] = cv.cs + (size_t)cslot * cv.cs_seq + (size_t)ca * cv.cs_dim;
+#pragma unroll
+        for (int i = 0; i < CS; ++i) cha[qi][i] = spa[qi][(size_t)(off + i) * cv.cs_tok];
+      }
+      if (tid < NR) {
+        const int vrow = vz * NR + tid;
+        const int cb = (2 * Hg + hv) * RU_V + vrow;
 #pragma unroll
         for (int t = 0; t < CVT; ++t)
           if (t < T) cxb[t] = xr[(size_t)t * cv.xpitch + cb];
@@ -396,11 +401,13 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       if (tid < 2 * T)
         ca_b = tid < T ? ru_ab<ABF16>(av, (size_t)(bos + tid) * ab_stride + hv)
                        : ru_ab<ABF16>(bv, (size_t)(bos + tid - T) * ab_stride + hv);
+      if constexpr (!kVsFused) {
 #pragma unroll
-      for (int i = 0; i < ZPT; ++i) {
-        const int zi = tid + i * THR;
-        if (zi < T * RU_V)
-          czg[i] = zg[(size_t)(bos + zi / RU_V) * zg_pitch + (size_t)hv * RU_V + (zi % RU_V)];
+        for (int i = 0; i < ZPT; ++i) {
+          const int zi = tid + i * THR;
+          if (zi < T * RU_V)
+            czg[i] = zg[(size_t)(bos + zi / RU_V) * zg_pitch + (size_t)hv * RU_V + (zi % RU_V)];
+        }
       }
     }
   }
@@ -517,13 +524,34 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
     __syncthreads();
     // Stamp after the barrier: every thread read fb's marker at the top, and stamping earlier
     // could steer a late wave to a different column from the rest of the workgroup.
-    if (RU_ANC_MARK && tid == 0) {                      // the three copies say where they are
-      fb0[RU_MARK_OFF] = (ST)1.0f;
-      fb[RU_MARK_OFF]  = (ST)2.0f;
-      fb2[RU_MARK_OFF] = (ST)3.0f;
+    // For kVsFused (VS > 1), stamping is deferred to the last arriving VS workgroup below.
+    if constexpr (!kVsFused) {
+      if (RU_ANC_MARK && tid == 0) {                      // the three copies say where they are
+        fb0[RU_MARK_OFF] = (ST)1.0f;
+        fb[RU_MARK_OFF]  = (ST)2.0f;
+        fb2[RU_MARK_OFF] = (ST)3.0f;
+      }
     }
   }
-  if (empty) return;
+  if (empty) {
+    if constexpr (kVsFused) {
+      if (ANC && RU_ANC_MARK) {
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+          unsigned int* const vc = cv.ctr + kRuPairCtr + (size_t)n * H + hv;
+          const unsigned int arr = __hip_atomic_fetch_add(vc, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+          if (arr == (unsigned)(VS - 1)) {
+            __hip_atomic_store(vc, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            fb0[RU_MARK_OFF] = (ST)1.0f;
+            fb[RU_MARK_OFF]  = (ST)2.0f;
+            fb2[RU_MARK_OFF] = (ST)3.0f;
+          }
+        }
+      }
+    }
+    return;
+  }
 
   if constexpr (CV) {
     // gdn_conv_update's token body, one channel per thread, into LDS instead of q, k and v.
@@ -576,26 +604,50 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
         }
       }
     };
-    conv(cwa, cba, cha, cxa, (tid < RU_K ? cvq : cvk) + (tid & (RU_K - 1)));
 #pragma unroll
-    for (int i = 1; i < CS; ++i) cvh[(i - 1) * THR + tid] = cha[i];
+    for (int qi = 0; qi < VS; ++qi) {
+      const int qch = tid + qi * THR;
+      conv(cwa[qi], cba[qi], cha[qi], cxa[qi], (qch < RU_K ? cvq : cvk) + (qch & (RU_K - 1)));
 #pragma unroll
-    for (int t = 0; t < CVT; ++t)
-      if (t < T) cvh[(CS - 1 + t) * THR + tid] = cxa[t];
-    if (tid < RU_V) {
-      conv(cwb, cbb, chb, cxb, cvv + tid);
+      for (int i = 1; i < CS; ++i) cvh[(i - 1) * (2 * RU_K) + qch] = cha[qi][i];
+#pragma unroll
+      for (int t = 0; t < CVT; ++t)
+        if (t < T) cvh[(CS - 1 + t) * (2 * RU_K) + qch] = cxa[qi][t];
+    }
+    if (tid < NR) {
+      if constexpr (VS == 1) {
+        conv(cwb, cbb, chb, cxb, cvv + tid);
+      } else {
+        float win[CW];
+#pragma unroll
+        for (int i = 0; i < CS; ++i) win[i] = bf2f(chb[i]);
+#pragma unroll
+        for (int t = 0; t < RU_CVT; ++t) {
+          if (t < T) {
+            win[CW - 1] = bf2f(cxb[t]);
+            float acc = cbb;
+#pragma unroll
+            for (int i = 0; i < CW; ++i) acc += cwb[i] * win[i];
+            cvv[t * NR + tid] = f2bf(cp_silu(acc));
+#pragma unroll
+            for (int i = 0; i < CW - 1; ++i) win[i] = win[i + 1];
+          }
+        }
+      }
       ru_conv_rewrite<CVT>(spb, chb, cxb, T, cv.cs_tok);
     }
     if (tid < 2 * T) sab[tid] = ca_b;
+    if constexpr (!kVsFused) {
 #pragma unroll
-    for (int i = 0; i < ZPT; ++i) {
-      const int zi = tid + i * THR;
-      if (zi < T * RU_V) szg[zi] = czg[i];
+      for (int i = 0; i < ZPT; ++i) {
+        const int zi = tid + i * THR;
+        if (zi < T * RU_V) szg[zi] = czg[i];
+      }
     }
     // All history is consumed (taps are in LDS), so after the barrier this workgroup no longer
     // reads the key head's conv state and may arrive on the counter.
     __syncthreads();
-    if (G > 1 && tid == 0)
+    if (QG > 1 && tid == 0)
       arrived = __hip_atomic_fetch_add(cv.ctr + (size_t)n * Hg + hk, 1u, __ATOMIC_RELAXED,
                                        __HIP_MEMORY_SCOPE_AGENT);
   }
@@ -888,7 +940,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
     for (int j = 0; j < RU_HK; ++j) { h[j] *= eg; dot += h[j] * kk[j]; }
     dot += r4d_xor_lane<1>(dot);
 
-    const float vraw = bf2f(CV ? cvv[t * RU_V + row] : v[((size_t)tok * H + hv) * RU_V + row]);
+    const float vraw = bf2f(CV ? cvv[t * NR + (tid >> 1)] : v[((size_t)tok * H + hv) * RU_V + row]);
     const float u = (vraw - dot) * bt;
 
     if (ANC) {
@@ -931,90 +983,87 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
     for (int j = 0; j < RU_HK; ++j) { h[j] += u * kk[j]; on += h[j] * qq[j]; }
     on += r4d_xor_lane<1>(on);
 
-    if (NORM) {
-      // sum of squares over the row: one channel per thread pair, 16 per wave
+    if constexpr (kVsFused) {
       float sq = (half == 0) ? on * on : 0.0f;
-      // compile-time masks: 16 uses v_permlanex16, the rest DPP row_xmask
       sq += r4d_xor_lane<16>(sq); sq += r4d_xor_lane<8>(sq); sq += r4d_xor_lane<4>(sq);
       sq += r4d_xor_lane<2>(sq);  sq += r4d_xor_lane<1>(sq);
-      if ((threadIdx.x & 31) == 0) wsum[threadIdx.x >> 5] = sq;
-      __syncthreads();
-      float tot = 0.0f;
-#pragma unroll
-      for (int i = 0; i < THR / 32; ++i) tot += wsum[i];
-      const float sc = __frsqrt_rn(tot * (1.0f / RU_V) + neps);
-      const unsigned short zr = CV ? szg[t * RU_V + row]
-                                   : zg[(size_t)tok * zg_pitch + (size_t)hv * RU_V + row];
-      on *= sc * nw[row] * ru_act(bf2f(zr), nact);
-      __syncthreads();                 // wsum is reused by the next token
-    }
-
-    const unsigned short ob = f2bf(on);
-    if (half == 0) o[((size_t)tok * H + hv) * RU_V + row] = ob;
-
-    // The out projection's quantiser, folded in (saves 48 launches per decode step, each with less
-    // work than its launch gap). The quant group (128) is the row and NORM gives one workgroup per
-    // (token, head), so the amax is a workgroup reduction and the scale index is (tok, hv).
-    // Bit-identical to the standalone quantiser: it quantises the stored bf16 `ob`, not the f32
-    // `on`, with r4d_fused_quant.hip's quant_group arithmetic (including the clamp that keeps
-    // the group maximum from becoming NaN). NORM == 2 writes int8 codes instead (quant_act_i8g:
-    // scale amax / 127, round to nearest-even).
-    // NORM == 3 writes had_quant_act_i8g's codes: the row's 128 stored bf16 values through
-    // r4d_fwht_wave<128> in one wave (a lane four consecutive channels, that function's mapping),
-    // then its amax / 127 scale and round-to-nearest-even, so the bytes are that quantiser's over
-    // `o`. Nothing in the token loop reads the codes, so the rows wait in LDS and every RB tokens
-    // (and after the last) each wave takes one token's: the rotation leaves the serial chain of
-    // the state update, which otherwise pays a barrier pair and one wave's work a token.
-    if (NORM == 3 && oq) {
-      const int tb = t % RB;
-      if (half == 0) srot[tb * RU_V + row] = ob;
-      if (tb == RB - 1 || t == T - 1) {
+      float* const vs_base = (float*)(cv.ctr + 4096u)
+                           + ((size_t)(n * H + hv) * RU_CVT + t) * (RU_V + 8);
+      if (half == 0) vs_base[row] = on;
+      if ((tid & 31) == 0) vs_base[RU_V + vz * (THR / 32) + (tid >> 5)] = sq;
+    } else {
+      if (NORM) {
+        // sum of squares over the row: one channel per thread pair, 16 per wave
+        float sq = (half == 0) ? on * on : 0.0f;
+        // compile-time masks: 16 uses v_permlanex16, the rest DPP row_xmask
+        sq += r4d_xor_lane<16>(sq); sq += r4d_xor_lane<8>(sq); sq += r4d_xor_lane<4>(sq);
+        sq += r4d_xor_lane<2>(sq);  sq += r4d_xor_lane<1>(sq);
+        if ((threadIdx.x & 31) == 0) wsum[threadIdx.x >> 5] = sq;
         __syncthreads();
-        const int rw = tid >> 5, rl = tid & 31;
-        if (rw <= tb) {
-          const int rtok = tok - tb + rw;
-          const uint2 rr = *(const uint2*)(srot + rw * RU_V + 4 * rl);
-          float rv[4] = { bf2f((unsigned short)(rr.x & 0xFFFFu)), bf2f((unsigned short)(rr.x >> 16)),
-                          bf2f((unsigned short)(rr.y & 0xFFFFu)), bf2f((unsigned short)(rr.y >> 16)) };
-          r4d_fwht_wave<128>(rv, rl);
-          float m = fmaxf(fmaxf(fabsf(rv[0]), fabsf(rv[1])), fmaxf(fabsf(rv[2]), fabsf(rv[3])));
-          m = r4d_wave_max(m);
-          const float qs = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
-          if (rl == 0) os[(size_t)rtok * os_ld + hv] = qs;
-          const float inv = 1.0f / qs;
-          uint32_t pk = 0;
+        float tot = 0.0f;
 #pragma unroll
-          for (int j = 0; j < 4; ++j)
-            pk |= ((uint32_t)(int)rintf(fminf(fmaxf(rv[j] * inv, -127.0f), 127.0f)) & 0xFFu) << (8 * j);
-          *(uint32_t*)(oq + (size_t)rtok * oq_pitch + (size_t)hv * RU_V + 4 * rl) = pk;
-        }
-        __syncthreads();             // srot is reused by the next block of tokens
+        for (int i = 0; i < THR / 32; ++i) tot += wsum[i];
+        const float sc = __frsqrt_rn(tot * (1.0f / RU_V) + neps);
+        const unsigned short zr = CV ? szg[t * RU_V + row]
+                                     : zg[(size_t)tok * zg_pitch + (size_t)hv * RU_V + row];
+        on *= sc * nw[row] * ru_act(bf2f(zr), nact);
+        __syncthreads();                 // wsum is reused by the next token
       }
-    }
-    if ((NORM == 1 || NORM == 2) && oq) {
-      const float ov = bf2f(ob);
-      float mv = (half == 0) ? fabsf(ov) : 0.0f;
-      mv = fmaxf(mv, r4d_xor_lane<16>(mv)); mv = fmaxf(mv, r4d_xor_lane<8>(mv));
-      mv = fmaxf(mv, r4d_xor_lane<4>(mv));  mv = fmaxf(mv, r4d_xor_lane<2>(mv));
-      mv = fmaxf(mv, r4d_xor_lane<1>(mv));
-      if ((threadIdx.x & 31) == 0) wsum[threadIdx.x >> 5] = mv;
-      __syncthreads();
-      float amax = 0.0f;
+
+      const unsigned short ob = f2bf(on);
+      if (half == 0) o[((size_t)tok * H + hv) * RU_V + row] = ob;
+
+      if (NORM == 3 && oq) {
+        const int tb = t % RB;
+        if (half == 0) srot[tb * RU_V + row] = ob;
+        if (tb == RB - 1 || t == T - 1) {
+          __syncthreads();
+          const int rw = tid >> 5, rl = tid & 31;
+          if (rw <= tb) {
+            const int rtok = tok - tb + rw;
+            const uint2 rr = *(const uint2*)(srot + rw * RU_V + 4 * rl);
+            float rv[4] = { bf2f((unsigned short)(rr.x & 0xFFFFu)), bf2f((unsigned short)(rr.x >> 16)),
+                            bf2f((unsigned short)(rr.y & 0xFFFFu)), bf2f((unsigned short)(rr.y >> 16)) };
+            r4d_fwht_wave<128>(rv, rl);
+            float m = fmaxf(fmaxf(fabsf(rv[0]), fabsf(rv[1])), fmaxf(fabsf(rv[2]), fabsf(rv[3])));
+            m = r4d_wave_max(m);
+            const float qs = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
+            if (rl == 0) os[(size_t)rtok * os_ld + hv] = qs;
+            const float inv = 1.0f / qs;
+            uint32_t pk = 0;
 #pragma unroll
-      for (int i = 0; i < THR / 32; ++i) amax = fmaxf(amax, wsum[i]);
-      const float qs = amax > 0.0f ? amax * (1.0f / q8_top<NORM == 2>()) : 1.0f;
-      if (tid == 0) os[(size_t)tok * os_ld + hv] = qs;
-      if (half == 0) {
-        unsigned char code;
-        if constexpr (NORM == 2) {
-          code = (unsigned char)(int)rintf(fminf(fmaxf(ov * (1.0f / qs), -127.0f), 127.0f));
-        } else {
-          const float cv = fminf(fmaxf(ov * (1.0f / qs), -448.0f), 448.0f);
-          code = (unsigned char)(__builtin_amdgcn_cvt_pk_fp8_f32(cv, cv, 0, false) & 0xff);
+            for (int j = 0; j < 4; ++j)
+              pk |= ((uint32_t)(int)rintf(fminf(fmaxf(rv[j] * inv, -127.0f), 127.0f)) & 0xFFu) << (8 * j);
+            *(uint32_t*)(oq + (size_t)rtok * oq_pitch + (size_t)hv * RU_V + 4 * rl) = pk;
+          }
+          __syncthreads();             // srot is reused by the next block of tokens
         }
-        oq[(size_t)tok * oq_pitch + (size_t)hv * RU_V + row] = code;
       }
-      __syncthreads();               // wsum is reused by the next token
+      if ((NORM == 1 || NORM == 2) && oq) {
+        const float ov = bf2f(ob);
+        float mv = (half == 0) ? fabsf(ov) : 0.0f;
+        mv = fmaxf(mv, r4d_xor_lane<16>(mv)); mv = fmaxf(mv, r4d_xor_lane<8>(mv));
+        mv = fmaxf(mv, r4d_xor_lane<4>(mv));  mv = fmaxf(mv, r4d_xor_lane<2>(mv));
+        mv = fmaxf(mv, r4d_xor_lane<1>(mv));
+        if ((threadIdx.x & 31) == 0) wsum[threadIdx.x >> 5] = mv;
+        __syncthreads();
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < THR / 32; ++i) amax = fmaxf(amax, wsum[i]);
+        const float qs = amax > 0.0f ? amax * (1.0f / q8_top<NORM == 2>()) : 1.0f;
+        if (tid == 0) os[(size_t)tok * os_ld + hv] = qs;
+        if (half == 0) {
+          unsigned char code;
+          if constexpr (NORM == 2) {
+            code = (unsigned char)(int)rintf(fminf(fmaxf(ov * (1.0f / qs), -127.0f), 127.0f));
+          } else {
+            const float cv = fminf(fmaxf(ov * (1.0f / qs), -448.0f), 448.0f);
+            code = (unsigned char)(__builtin_amdgcn_cvt_pk_fp8_f32(cv, cv, 0, false) & 0xff);
+          }
+          oq[(size_t)tok * oq_pitch + (size_t)hv * RU_V + row] = code;
+        }
+        __syncthreads();               // wsum is reused by the next token
+      }
     }
 
     if (!ANC) {
@@ -1056,9 +1105,11 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
           const int tok = bos + t;
           float rv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
           if (tid < 64) {
-            const unsigned short* src = o + ((size_t)tok * H + hp + pw) * RU_V + 4 * pl;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) rv[j] = bf2f(src[j]);
+            const uint2 u = *(const uint2*)(o + ((size_t)tok * H + hp + pw) * RU_V + 4 * pl);
+            rv[0] = bf2f((unsigned short)(u.x & 0xFFFFu));
+            rv[1] = bf2f((unsigned short)(u.x >> 16));
+            rv[2] = bf2f((unsigned short)(u.y & 0xFFFFu));
+            rv[3] = bf2f((unsigned short)(u.y >> 16));
             r4d_fwht_wave<128>(rv, pl);
             float m = fmaxf(fmaxf(fabsf(rv[0]), fabsf(rv[1])), fmaxf(fabsf(rv[2]), fabsf(rv[3])));
             m = r4d_wave_max(m);
@@ -1082,12 +1133,73 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
     }
   }
 
+  if constexpr (kVsFused) {
+    __shared__ unsigned int s_vs_arr;
+    __threadfence();
+    __syncthreads();
+    unsigned int* const vc = cv.ctr + kRuPairCtr + (size_t)n * H + hv;
+    if (tid == 0)
+      s_vs_arr = __hip_atomic_fetch_add(vc, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+    __syncthreads();
+    if (s_vs_arr == (unsigned)(VS - 1)) {
+      if (tid == 0) {
+        __hip_atomic_store(vc, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        if (ANC && RU_ANC_MARK) {
+          fb0[RU_MARK_OFF] = (ST)1.0f;
+          fb[RU_MARK_OFF]  = (ST)2.0f;
+          fb2[RU_MARK_OFF] = (ST)3.0f;
+        }
+      }
+      /* Invalidate K$ as well as L0/L1: vs_base[RU_V + i] is wave-uniform on a reused scratch
+       * buffer across GDN layers, and plain __ATOMIC_ACQUIRE does not invalidate gfx12 K$. */
+      r4d_chain_acquire(true);
+      for (int t = 0; t < T; ++t) {
+        const int tok = bos + t;
+        const int tb = t % RB;
+        const float* const vs_base = (const float*)(cv.ctr + 4096u)
+                                   + ((size_t)(n * H + hv) * RU_CVT + t) * (RU_V + 8);
+        float tot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) tot += vs_base[RU_V + i];
+        const float sc = __frsqrt_rn(tot * (1.0f / RU_V) + neps);
+        for (int r = tid; r < RU_V; r += THR) {
+          const unsigned short zr = zg[(size_t)tok * zg_pitch + (size_t)hv * RU_V + r];
+          const unsigned short ob = f2bf(vs_base[r] * (sc * nw[r] * ru_act(bf2f(zr), nact)));
+          o[((size_t)tok * H + hv) * RU_V + r] = ob;
+          if (oq) srot[tb * RU_V + r] = ob;
+        }
+        if (oq && (tb == RB - 1 || t == T - 1)) {
+          __syncthreads();
+          const int rw = tid >> 5, rl = tid & 31;
+          if (rw <= tb) {
+            const int rtok = tok - tb + rw;
+            const uint2 rr = *(const uint2*)(srot + rw * RU_V + 4 * rl);
+            float rv[4] = { bf2f((unsigned short)(rr.x & 0xFFFFu)), bf2f((unsigned short)(rr.x >> 16)),
+                            bf2f((unsigned short)(rr.y & 0xFFFFu)), bf2f((unsigned short)(rr.y >> 16)) };
+            r4d_fwht_wave<128>(rv, rl);
+            float m = fmaxf(fmaxf(fabsf(rv[0]), fabsf(rv[1])), fmaxf(fabsf(rv[2]), fabsf(rv[3])));
+            m = r4d_wave_max(m);
+            const float qs = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
+            if (rl == 0) os[(size_t)rtok * os_ld + hv] = qs;
+            const float inv = 1.0f / qs;
+            uint32_t pk = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+              pk |= ((uint32_t)(int)rintf(fminf(fmaxf(rv[j] * inv, -127.0f), 127.0f)) & 0xFFu) << (8 * j);
+            *(uint32_t*)(oq + (size_t)rtok * oq_pitch + (size_t)hv * RU_V + 4 * rl) = pk;
+          }
+          __syncthreads();
+        }
+      }
+    }
+  }
+
   if constexpr (CV) {
     // The last arriving reader rewrites the key head's q and k channels. The count was taken
     // before the token loop, hiding its latency.
-    if (G > 1) {
+    if (QG > 1) {
       if (tid == 0) {
-        cvlast = arrived == (unsigned)(G - 1);
+        cvlast = arrived == (unsigned)(QG - 1);
         if (cvlast)
           __hip_atomic_store(cv.ctr + (size_t)n * Hg + hk, 0u, __ATOMIC_RELAXED,
                              __HIP_MEMORY_SCOPE_AGENT);
@@ -1095,14 +1207,18 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       __syncthreads();
       if (!cvlast) return;
     }
-    unsigned short rh[CS], rx[CVT];
-    rh[0] = 0;                                  /* never read: the oldest entry is shifted out */
 #pragma unroll
-    for (int i = 1; i < CS; ++i) rh[i] = cvh[(i - 1) * THR + tid];
+    for (int qi = 0; qi < VS; ++qi) {
+      const int qch = tid + qi * THR;
+      unsigned short rh[CS], rx[CVT];
+      rh[0] = 0;                                  /* never read: the oldest entry is shifted out */
 #pragma unroll
-    for (int t = 0; t < CVT; ++t)
-      rx[t] = t < T ? cvh[(CS - 1 + t) * THR + tid] : (unsigned short)0;
-    ru_conv_rewrite<CVT>(spa, rh, rx, T, cv.cs_tok);
+      for (int i = 1; i < CS; ++i) rh[i] = cvh[(i - 1) * (2 * RU_K) + qch];
+#pragma unroll
+      for (int t = 0; t < CVT; ++t)
+        rx[t] = t < T ? cvh[(CS - 1 + t) * (2 * RU_K) + qch] : (unsigned short)0;
+      ru_conv_rewrite<CVT>(spa[qi], rh, rx, T, cv.cs_tok);
+    }
   }
 }
 
@@ -1111,7 +1227,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
 // its last write.
 template <int ABF16, int NORM, int VS, int NT, int ANC, int STG, int SDT, int CV, class CH,
           int TREE = 0>
-__global__ __launch_bounds__(RU_V / VS * 2)
+__global__ __launch_bounds__(RU_V / VS * 2) __attribute__((amdgpu_waves_per_eu(1, 6)))
 void r4d_gdn_recurrent_update_kernel(RU_PARAMS)
 {
   if (CH::on) r4d_chain_wait();
@@ -1220,7 +1336,8 @@ static int ru_update_launch(
   // Anchor bounds: six columns are addressed (three anchor, three factor), and the factor block
   // (indices_stride tokens of RU_FSTR) must fit in one head's slice of a slot. Keep these before
   // the staged path, which returns early and is the shipped anchor path.
-  if (anc && (indices_stride < 6 || indices_width < 6)) return -4;
+  if (anc && (indices_stride < 6 || indices_width < 6 ||
+              indices_stride > RU_TMAX || indices_width > RU_TMAX)) return -4;
   if (anc && (long)RU_MARK_OFF + (RU_ANC_MARK ? 1 : 0) > state_head_stride) return -3;
   if (ab_is_bf16 && !nm0 && vs == 1 && indices_stride <= RU_TMAX) {
 #define RU_PICKSTG2(ANCC, SDTC)                                                               \
@@ -1268,10 +1385,11 @@ extern "C" int r4d_gdn_recurrent_update_k128_v128_bf16_fp32state(
 // stream sharing an output are ordered by their dependency.
 constexpr unsigned kMaxConvCtr = 4096;
 static_assert(kRuPairCtr * 2 == kMaxConvCtr, "the pairs' counters are the block's upper half");
+constexpr size_t kRuVsScratchFloats = 64u * RU_CVT * (RU_V + 8);
 
 static unsigned int* ru_conv_ctr(RadStream s, const void* out) {
   return r4d::keyed_block(r4d::Keyed::GdnConv, s, out,
-                          (size_t)kMaxConvCtr * sizeof(unsigned int));
+                          ((size_t)kMaxConvCtr + kRuVsScratchFloats) * sizeof(unsigned int));
 }
 
 // The recurrent update with gdn_conv_update folded in, decode shape only (bf16 a/b, fused row
@@ -1295,6 +1413,27 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
   const long slots_written = anc ? 1 : (long)sidx_width;
   const long flood = (long)N * slots_written * st_slot * (sdt ? 2 : 4);
   const bool nt = flood <= (long)RU_NT_MB * 1024 * 1024;
+  if (oq_i8 == 2 && anc && !w_f32 && !sdt && N * H <= 8) {
+    constexpr int vs = 2;
+    const dim3 vgrid((unsigned)(N * H * vs)), vblk((unsigned)(RU_V / vs * 2));
+#define RC_VS_CH(VSC, NTC, CH_)                                                                \
+    hipLaunchKernelGGL((r4d_gdn_recurrent_update_kernel<1, 3, VSC, NTC, 1, 0, 0, 1, CH_>),     \
+                       vgrid, vblk, 0, (hipStream_t)stream, nullptr, nullptr, nullptr, a, b,   \
+                       ab_stride, (const float*)A_log, (const float*)dt_bias,                  \
+                       (float*)state, st_slot, st_head, (unsigned short*)o,                    \
+                       (unsigned char*)oq, (float*)os, oq_pitch, os_ld, (const int*)cu,        \
+                       (const int*)sidx, sidx_stride, sidx_width, (const int*)nacc,            \
+                       (const unsigned short*)z, z_pitch, (const float*)nw, neps, nact, H,     \
+                       Hg, scale, thr, cv)
+#define RC_VS_NT(VSC, NTC)                                                                     \
+    do { if (chain) RC_VS_CH(VSC, NTC, r4dchain);                                              \
+         else       RC_VS_CH(VSC, NTC, R4dUnchained); } while (0)
+    if (nt) RC_VS_NT(2, 1);
+    else    RC_VS_NT(2, 0);
+#undef RC_VS_NT
+#undef RC_VS_CH
+    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+  }
   const dim3 grid((unsigned)(N * H)), blk(RU_V * 2);
 #define RC_LAUNCH(NTC, ANCC, SDTC, CVC)                                                       \
   do { if (oq_i8 == 3) RC_LAUNCH_NM(4, NTC, ANCC, SDTC, CVC);                                  \

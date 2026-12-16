@@ -12,6 +12,9 @@ if(NOT COMMAND rad_add_plugin)
 endif()
 
 rad_plugin_gpu_targets(GEN_GPU_TARGETS "^gfx")
+if("gfx11-generic" IN_LIST GEN_GPU_TARGETS)
+  list(FILTER GEN_GPU_TARGETS EXCLUDE REGEX "^gfx115[0-9]$")
+endif()
 if(NOT GEN_GPU_TARGETS)
   message(STATUS "libgeneric: no GPU targets in RAD_GPU_TARGETS (${RAD_GPU_TARGETS}) -- not built")
   return()
@@ -58,8 +61,16 @@ set(GEN_SRC
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_gemm_f32_nt_bias.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_gemm_bf16_nt_bias.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_gdn_conv_w4_h128_bf16.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_attn_cross.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_lora_expand.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_hc.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_moe_scatter.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_moe_gather.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_qsa_score.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_moe_iqr.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_video.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_filter.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_block_sparse.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_image.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_audio.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_rowtopk_bf16.hip
@@ -80,7 +91,8 @@ set(GEN_SRC
 )
 
 rad_add_plugin(libgeneric kernels
-  SOURCES     gen_rows.cpp gen_shapes.cpp gen_fuse.cpp gen_layout.cpp
+  SOURCES     gen_rows.cpp gen_shapes.cpp gen_fuse.cpp gen_layout.cpp gen_hc_layout.cpp
+              gen_iqr_layout.cpp
   HIP_SOURCES ${GEN_SRC}
   GPU_TARGETS ${GEN_GPU_TARGETS}
   INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR})

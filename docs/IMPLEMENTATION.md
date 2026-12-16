@@ -65,9 +65,8 @@ deploy/           compose files, chat templates, Grafana dashboards
 integrations/     clients of the HTTP API (ComfyUI nodes)
 data/             kernels.rkb and kernels_moe.rkb: recorded references rad-kbench replays with
                   no model. Two, because no one container declares the whole vocabulary.
-                  fixtures/: per-model .rkb fixtures; recipes/: quantisation recipes;
-                  vectors/: shipped control vectors, keyed <arch>-<n_embd>-<n_layers>; files may
-                           lead with the model name (qwen4exp 2560x48, 2048x40; inkling2 2304x24)
+                  fixtures/: per-model .rkb fixtures; recipes/: quantisation recipes
+                  (published control vectors are hosted at StillDeadcode/radiance-vectors on HF)
 docs/KERNELS.md   shipped kernel libraries and how to run rad-kbench verification/benchmarks
 vendor/           llama.cpp and cpp-httplib lifts tracked in vendor/UPSTREAM (chat/jinja
                   maintained in place; remaining diffs in vendor/patches/)

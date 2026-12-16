@@ -134,7 +134,8 @@ int ref_conv1d(const RadArgs* a, RadStream) {
     int64_t rmin = r0 / st, rmax = r1 / st;
     if (padded) {
         if (x->dtype != RAD_BF16) return RAD_E_DTYPE;
-        if (n_seq != 1 || r0 != 0 || r1 != rows_of(x, cin)) return RAD_E_SHAPE;
+        if (n_seq != 1 || r0 != 0 || r1 != rows_of(x, cin) || r1 + 2 * pp < dil * (k - 1) + 1)
+            return RAD_E_SHAPE;
         rmin = 0;
         rmax = (r1 + 2 * pp - dil * (k - 1) - 1) / st + 1;
     }

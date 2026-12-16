@@ -182,6 +182,19 @@ TEST(a_qwen4_moe_checkpoint_is_the_qwen4exp_architecture) {
     CHECK_EQ(ck.meta().m.n_layers, (int64_t)40);
 }
 
+/* DeepSeek-V4.1 (`model_type: deepseek_v41`) strips underscores to `deepseekv41` and is served by
+ * the `deepseek41` plugin. */
+TEST(a_deepseek_v41_checkpoint_is_the_deepseek41_architecture) {
+    const std::string dir = write_checkpoint({ bf16("x", { 2, 2 }, 0) },
+        "{\"model_type\":\"deepseek_v41\",\"text_config\":{\"model_type\":\"deepseek_v41_text\","
+        "\"hidden_size\":5120,\"num_hidden_layers\":40}}");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    CHECK_EQ(ck.meta().arch, std::string("deepseek41"));
+    CHECK_EQ(ck.meta().m.n_embd, (int64_t)5120);
+    CHECK_EQ(ck.meta().m.n_layers, (int64_t)40);
+}
+
 /* The release's tokenizer-compat/ directory is the tokenizer when nothing sits beside the weights,
  * and a tokenizer.json beside them still wins (the case from Radiance PR #802). */
 TEST(a_qwen4_moe_checkpoint_reads_the_releases_compat_tokenizer) {
@@ -5364,6 +5377,85 @@ TEST(add_lora_supports_lora_up_and_alpha_before_down) {
     }
 }
 
+/* PEFT `target_parameters`: an adapter on a fused MoE layer's stacked [E, N, K] expert tensor
+ * names only the parent module, A is [E r, K] (expert e's rank-j row at e r + j) and B [N, E r]
+ * (its column at j E + e). Each expert's slice reads W[e] + scale B_e A_e. */
+TEST(add_lora_merges_peft_target_parameters_into_stacked_experts) {
+    auto vals = [](const std::string& name, std::vector<int64_t> shape, const char* dt,
+                   const std::vector<float>& v) {
+        const uint32_t d = std::string(dt) == "F32" ? RAD_F32 : RAD_BF16;
+        T t{ name, dt, std::move(shape), {} };
+        t.bytes.resize(v.size() * (d == RAD_F32 ? 4 : 2));
+        for (size_t i = 0; i < v.size(); ++i) rad_store_f32(t.bytes.data(), d, (int64_t)i, v[i]);
+        return t;
+    };
+    auto bf16_round = [](float v) {
+        uint8_t b[2];
+        rad_store_f32(b, RAD_BF16, 0, v);
+        return rad_load_f32(b, RAD_BF16, 0);
+    };
+    const int E = 3, N = 4, K = 6, r = 2;
+    std::vector<float> w((size_t)(E * N * K)), a((size_t)(E * r * K)), b((size_t)(N * E * r));
+    for (size_t i = 0; i < w.size(); ++i) w[i] = 1.0f + 0.125f * (float)(i % 11);
+    for (size_t i = 0; i < a.size(); ++i) a[i] = 0.25f * (float)((i % 5) + 1);
+    for (size_t i = 0; i < b.size(); ++i) b[i] = 0.125f * (float)((i % 7) - 3);
+    const std::string dir = write_checkpoint(
+        { vals("model.layers.0.mlp.experts.down_proj", { E, N, K }, "BF16", w) }, kConfig);
+    const std::string ldir = fresh_dir();
+    write_file(ldir + "/adapter_config.json",
+               "{\"r\": 2, \"target_parameters\": "
+               "[\"model.layers.0.mlp.experts.down_proj\"]}");
+    write_shard(ldir + "/adapter_model.safetensors", {
+        vals("base_model.model.model.layers.0.mlp.experts.lora_A.weight", { E * r, K }, "F32", a),
+        vals("base_model.model.model.layers.0.mlp.experts.lora_B.weight", { N, E * r }, "F32", b),
+    });
+
+    /* Without the config the module has no target, and is refused by name. */
+    {
+        const std::string bare = fresh_dir();
+        write_shard(bare + "/adapter_model.safetensors", {
+            vals("base_model.model.model.layers.0.mlp.experts.lora_A.weight", { E * r, K }, "F32", a),
+            vals("base_model.model.model.layers.0.mlp.experts.lora_B.weight", { N, E * r }, "F32", b),
+        });
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        CHECK_EQ(ck.add_lora(bare, 1.0, nullptr), (int)RAD_E_NOTFOUND);
+    }
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    std::vector<std::string> merged;
+    REQUIRE_EQ(ck.add_lora(ldir, 0.5, &merged), RAD_OK);
+    REQUIRE_EQ(merged.size(), (size_t)1);
+    CHECK_EQ(merged[0], std::string("model.layers.0.mlp.experts.down_proj"));
+    CHECK_EQ(ck.owned_bytes(), (size_t)0);
+
+    const SrcTensor* X = ck.find("model.layers.0.mlp.experts.down_proj");
+    REQUIRE(X != nullptr);
+    const float scale = 0.5f;   /* no alpha tensor: strength alone */
+    for (int e = 0; e < E; ++e) {
+        const SrcTensor* S = ck.slice(*X, e, "s");
+        REQUIRE(S != nullptr);
+        CkptWeight ws;
+        ws.name = "s"; ws.rank = 2; ws.shape[0] = N; ws.shape[1] = K;
+        ws.rows = N; ws.cols = K; ws.pieces = { S }; ws.scales = { nullptr };
+        ws.enc = rad_enc_plain(RAD_BF16); ws.trivial = true;
+        std::vector<float> got((size_t)(N * K));
+        std::vector<uint16_t> pl((size_t)(N * K));
+        std::string why;
+        REQUIRE_EQ(ckpt_rows_f32(ws, 0, N, got.data(), &why), RAD_OK);
+        REQUIRE_EQ(ckpt_plane_rows(ws, 0, 0, N, pl.data(), &why), RAD_OK);
+        for (int n = 0; n < N; ++n)
+            for (int k = 0; k < K; ++k) {
+                float d = 0.0f;
+                for (int j = 0; j < r; ++j)
+                    d += scale * b[(size_t)(n * E * r + j * E + e)] * a[(size_t)((e * r + j) * K + k)];
+                const float want = bf16_round(bf16_round(w[(size_t)((e * N + n) * K + k)]) + d);
+                CHECK_EQ(got[(size_t)(n * K + k)], want);
+                CHECK_EQ(rad_bf16_to_f32(pl[(size_t)(n * K + k)]), want);
+            }
+    }
+}
+
 TEST(add_lora_matches_lightning_and_diffusers_prefixes) {
     auto make_const_bf16 = [](const std::string& name, std::vector<int64_t> shape, float val) {
         T t{ name, "BF16", shape, {} };
@@ -5721,4 +5813,125 @@ TEST(rad_map_pad_resolves_model_prefix_fallback) {
     for (int64_t r = 3; r < 5; ++r)
         for (int64_t c = 0; c < 4; ++c)
             CHECK_EQ(rows[(size_t)(r * 4 + c)], 0.0f);
+}
+
+/* SeedVR2's E4M3 DiT as ComfyUI-SeedVR2 ships it, single file and no config: the converter folds
+ * the t = 1000 timestep embedding into the modulations, builds the rotary table, folds the mask
+ * channel into vid_in's bias and lays vid_in and vid_out out for s2d3d and d2s3d, the head negated.
+ * Checked here against the same arithmetic done independently, on a small model of its shapes. */
+TEST(a_seedvr2_checkpoint_is_folded_for_its_one_step) {
+    constexpr int64_t D = 128, C = 2, P = 2 * C + 1, td = 8, F = 3;
+    auto f32 = [](const std::string& name, std::vector<int64_t> shape, auto value) {
+        T t{ name, "F32", shape, {} };
+        int64_t n = 1;
+        for (int64_t s : shape) n *= s;
+        t.bytes.resize((size_t)n * 4);
+        for (int64_t i = 0; i < n; ++i) rad_store_f32(t.bytes.data(), RAD_F32, i, (float)value(i));
+        return t;
+    };
+    auto bf = [](double v) { return (double)rad_bf16_to_f32(rad_f32_to_bf16((float)v)); };
+    auto in_w = [](int64_t i) { return (double)((i * 7) % 11 - 5) / 16; };
+    auto out_w = [](int64_t i) { return (double)((i * 5) % 13 - 6) / 32; };
+    auto emb_w = [&](int64_t i) { return (double)((i / D) % 5 - 2) / 64; };
+    const double freqs[F] = { 1.0, 0.625, 0.40625 };
+    auto checkpoint = [&](double last_freq) {
+        std::vector<T> ts = {
+            f32("vid_in.proj.weight", { D, 4 * P }, in_w),
+            f32("vid_in.proj.bias", { D }, [](int64_t i) { return (double)i / 8; }),
+            f32("vid_out.proj.weight", { 4 * C, D }, out_w),
+            f32("vid_out.proj.bias", { 4 * C }, [](int64_t i) { return (double)i - 3; }),
+            f32("vid_out_ada.out_shift", { D }, [](int64_t) { return 0.5; }),
+            f32("vid_out_ada.out_scale", { D }, [](int64_t) { return 1.0; }),
+            f32("emb_in.proj_in.weight", { D, td }, [](int64_t) { return 0.0; }),
+            f32("emb_in.proj_in.bias", { D }, [](int64_t) { return 0.5; }),
+            f32("emb_in.proj_hid.weight", { D, D }, [](int64_t) { return 0.0; }),
+            f32("emb_in.proj_hid.bias", { D }, [](int64_t) { return 0.25; }),
+            f32("emb_in.proj_out.weight", { 6 * D, D }, emb_w),
+            f32("emb_in.proj_out.bias", { 6 * D }, [](int64_t) { return 0.0; }),
+            f32("txt_in.weight", { D, 16 }, [](int64_t) { return 0.0; }),
+        };
+        for (int b = 0; b < 2; ++b) {
+            const std::string pre = "blocks." + std::to_string(b);
+            ts.push_back(f32(pre + ".attn.rope.rope.freqs", { F },
+                             [&](int64_t i) { return i == F - 1 && b ? last_freq : freqs[i]; }));
+            for (const char* s : b ? std::vector<const char*>{ "all" } : std::vector<const char*>{ "vid", "txt" })
+                for (const char* l : { "attn", "mlp" })
+                    for (const char* m : { "shift", "scale", "gate" })
+                        ts.push_back(f32(pre + ".ada." + s + "." + l + "_" + m, { D },
+                                         [](int64_t i) { return (double)(i % 4) / 4; }));
+        }
+        const std::string dir = fresh_dir();
+        write_shard(dir + "/seedvr2_ema_3b_fp8_e4m3fn.safetensors", ts);
+        return dir + "/seedvr2_ema_3b_fp8_e4m3fn.safetensors";
+    };
+
+    Checkpoint ck;
+    REQUIRE_OK(ck.open(checkpoint(freqs[F - 1])));
+    CHECK_EQ(ck.meta().arch, std::string("seedvr2"));
+    CHECK_EQ(ck.meta().m.n_layers, (int64_t)2);
+    CHECK_EQ(ck.meta().m.n_embd, D);
+    CHECK_EQ(rad_meta_geti(&ck.meta().m, "seedvr2.mm_layers", -1), (long long)1);
+    CHECK_EQ(rad_meta_geti(&ck.meta().m, "seedvr2.text_width", -1), (long long)16);
+    auto at = [](const SrcTensor* t, int64_t i) { return (double)rad_load_f32(t->data, t->rad_dtype, i); };
+
+    /* emb_in at a zero input: silu of its biases, then proj_out's rows, (channel, layer, mode). */
+    const double h = bf(bf(0.25) / (1 + std::exp(-bf(0.25))));
+    auto emb = [&](int64_t o) { return bf(emb_w(o * D) * h * D); };
+    for (const char* name : { "blocks.0.ada.vid.attn_shift", "blocks.0.ada.txt.mlp_gate",
+                              "blocks.1.ada.all.mlp_scale" }) {
+        const std::string n = name;
+        const int layer = n.find(".mlp_") != std::string::npos;
+        const int mode = n.ends_with("shift") ? 0 : n.ends_with("scale") ? 1 : 2;
+        const SrcTensor* t = ck.find(n);
+        REQUIRE(t != nullptr);
+        for (int64_t c = 0; c < D; c += 17)
+            CHECK_EQ(at(t, c), bf((double)(c % 4) / 4 + emb(c * 6 + layer * 3 + mode)));
+    }
+    const SrcTensor* shift = ck.find("vid_out_ada.out_shift");
+    REQUIRE(shift != nullptr);
+    CHECK_EQ(at(shift, 5), bf(0.5 + emb(5 * 6)));
+
+    const SrcTensor* table = ck.find("rope.table");
+    REQUIRE(table != nullptr);
+    REQUIRE(table->shape == std::vector<int64_t>({ 128, 2 * F + 2 }));
+    for (int64_t p : { 0, 1, 57, 127 }) {
+        for (int64_t j = 0; j < F; ++j) {
+            const double a = bf(p * freqs[j]);
+            CHECK_NEAR(at(table, p * (2 * F + 2) + 2 * j), std::cos(a), 1e-6);
+            CHECK_NEAR(at(table, p * (2 * F + 2) + 2 * j + 1), std::sin(a), 1e-6);
+        }
+        CHECK_EQ(at(table, p * (2 * F + 2) + 2 * F), 1.0);
+        CHECK_EQ(at(table, p * (2 * F + 2) + 2 * F + 1), 0.0);
+    }
+
+    /* vid_in: column (dy dx, c) to (c, dy dx), the mask's four columns summed into the bias. */
+    const SrcTensor* w = ck.find("vid_in.proj.weight");
+    const SrcTensor* b = ck.find("vid_in.proj.bias");
+    REQUIRE(w && b);
+    REQUIRE(w->shape == std::vector<int64_t>({ D, 8 * C }));
+    for (int64_t o = 0; o < D; o += 9) {
+        for (int64_t c = 0; c < 2 * C; ++c)
+            for (int64_t p = 0; p < 4; ++p)
+                CHECK_EQ(at(w, o * 8 * C + c * 4 + p), in_w(o * 4 * P + p * P + c));
+        double bias = (double)o / 8;
+        for (int64_t p = 0; p < 4; ++p) bias += in_w(o * 4 * P + p * P + 2 * C);
+        CHECK_NEAR(at(b, o), bias, 1e-6);
+    }
+    /* vid_out: row (dy dx, c) to (c, dy dx), negated. */
+    const SrcTensor* ow = ck.find("vid_out.proj.weight");
+    const SrcTensor* ob = ck.find("vid_out.proj.bias");
+    REQUIRE(ow && ob);
+    for (int64_t c = 0; c < C; ++c)
+        for (int64_t p = 0; p < 4; ++p) {
+            CHECK_EQ(at(ob, c * 4 + p), -((double)(p * C + c) - 3));
+            for (int64_t k = 0; k < D; k += 31)
+                CHECK_EQ(at(ow, (c * 4 + p) * D + k), -out_w((p * C + c) * D + k));
+        }
+
+    /* One rotary table serves every block, so they must agree. */
+    Checkpoint other;
+    int rc = RAD_OK;
+    const std::string err = stderr_of([&] { rc = other.open(checkpoint(0.5)); });
+    CHECK_EQ(rc, RAD_E_UNSUPPORTED);
+    CHECK(err.find("rotary frequencies differ") != std::string::npos);
 }

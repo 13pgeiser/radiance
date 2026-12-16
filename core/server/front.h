@@ -129,6 +129,7 @@ public:
     struct Ask {
         int64_t width = 0, height = 0;   /* the output picture or frame */
         int64_t refs = 0;                /* pictures sent with it */
+        int64_t n = 0;                   /* images asked for */
         double  seconds = 0;             /* a video's length */
         bool    loras = false;
         bool    low = false;             /* `priority` below 0 */
@@ -182,9 +183,13 @@ public:
     void retry(const std::string& name);
     /* A Cold model is parked (its memory waits in host RAM), or no longer is. */
     void set_parked(const std::string& name, bool parked);
-    /* The load failed: requests waiting get `why` as a 503, and so do new ones until `retry_ms`
-     * from now; after that a request asks for a load again. */
-    void fail(const std::string& name, const std::string& why, int64_t retry_ms);
+    /* The load failed: requests waiting get `why` and `code` as their refusal, and so do new ones
+     * until `retry_ms` from now; after that a request asks for a load again. The code says what
+     * kind of failure it was: insufficient_memory or load_failed (503 with Retry-After: asking
+     * again may succeed), weights_unavailable or unsupported (500: it will not, until the
+     * operator acts). A request refused insufficient_memory that may wait past `retry_ms` waits
+     * instead, and asks for the load again then. */
+    void fail(const std::string& name, const std::string& why, const char* code, int64_t retry_ms);
     /* `s` serves the model `name` from now on. */
     void attach(const std::string& name, const std::vector<std::string>& aliases, Server* s);
     /* No new request reaches `name` (they wait for it to come back); returns once every response
@@ -297,6 +302,7 @@ private:
         int64_t                  spill = 0;         /* virtual: set_spill */
         bool                     room = false;      /* set_room */
         std::string              why;               /* State::Failed: the reason */
+        std::string              code;              /* State::Failed: its kind (fail) */
         std::string              caps;              /* what it does, from when it last opened */
         std::string              declared_caps;     /* capabilities configured before first load */
         std::string              cached_caps;       /* remembered from an earlier process */
@@ -315,6 +321,7 @@ private:
         int64_t                  leases = 0;
         int64_t                  quiet_leases = 0;
         int64_t                  waiting = 0;
+        uint64_t                 wait_grace_ns = 0; /* bridges SSE keepalive slices between lease() calls */
         /* Leases taken under the name `name:adapter`, keyed by what the request put after the
          * colon. The Front knows no adapters -- it counts the name a request asked by, so the
          * suffix is just the name's tail. Only lease() fills this in; card reads, health reads

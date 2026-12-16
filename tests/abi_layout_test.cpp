@@ -58,8 +58,8 @@ std::vector<Row> cpp_rows() {
     };
 }
 
-/* The layout at RAD_ABI_VERSION 50 / RAD_FORMAT_VER 2 (see the file header). */
-constexpr uint32_t kTableAbi = 50, kTableFormat = 2;
+/* The layout at RAD_ABI_VERSION 51 / RAD_FORMAT_VER 2 (see the file header). */
+constexpr uint32_t kTableAbi = 51, kTableFormat = 2;
 const AbiRow kTable[] = {
 #include "abi_layout_table.h"
 };
@@ -240,7 +240,8 @@ TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
 TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadArchProbe, ckpt_snap_ok), (size_t)124);
     CHECK_EQ(offsetof(RadArchProbe, gen_filter), (size_t)188);   /* ABI 49 */
-    CHECK_EQ(sizeof(RadArchProbe), (size_t)192);
+    CHECK_EQ(offsetof(RadArchProbe, step_rows), (size_t)192);   /* after ABI 50 */
+    CHECK_EQ(sizeof(RadArchProbe), (size_t)200);
     CHECK_EQ(offsetof(RadBatch, ckpt_cut), (size_t)480);
     CHECK_EQ(offsetof(RadBatch, ckpt_cu), (size_t)488);
     CHECK_EQ(offsetof(RadBatch, vl_mask), (size_t)496);
@@ -250,6 +251,15 @@ TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(sizeof(RadBatch), (size_t)552);
     CHECK_EQ(offsetof(RadEncoderDecl, n_aux), (size_t)64);
     CHECK_EQ(offsetof(RadEncoderDecl, aux_out), (size_t)72);
+}
+
+/* Forced alignment: RadAudioFormat's three fields sit past its old end (n_languages), so an
+ * engine reads them only from a plugin whose struct_size covers them. */
+TEST(the_alignment_fields_are_appended_past_the_audio_formats_end) {
+    CHECK(offsetof(RadAudioFormat, align_prompt) >=
+          offsetof(RadAudioFormat, n_languages) + sizeof(uint32_t));
+    CHECK(offsetof(RadAudioFormat, align_marker) > offsetof(RadAudioFormat, align_prompt));
+    CHECK(offsetof(RadAudioFormat, align_unit_ms) > offsetof(RadAudioFormat, align_marker));
 }
 
 /* Krea 2 reference attention: the generator batch's bias and per-span timestep pointers sit past
@@ -278,7 +288,29 @@ TEST(the_logit_normal_schedule_and_qwen_positions_are_appended_past_the_declarat
     CHECK_EQ(offsetof(RadGeneratorDecl, rope_scheme), (size_t)448);
     CHECK_EQ(offsetof(RadGeneratorDecl, rope_img_offset), (size_t)452);
     CHECK_EQ(offsetof(RadGeneratorDecl, ref_latent_scale), (size_t)456);
-    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)464);
+}
+
+/* FLUX.2's reference axis, its schedule's mu, and its text encoder's padding positions
+ * and truncation, followed by the generation canvas and short-edge reference bounds,
+ * appended past the declaration's ABI 50 end. */
+TEST(the_flux2_fields_are_appended_past_the_generator_declarations_end) {
+    CHECK_EQ(offsetof(RadGeneratorDecl, rope_ref_t_stride), (size_t)464);
+    CHECK_EQ(offsetof(RadGeneratorDecl, shift_empirical_mu), (size_t)472);
+    CHECK_EQ(offsetof(RadGeneratorDecl, pad_positions), (size_t)476);
+    CHECK_EQ(offsetof(RadGeneratorDecl, max_text_tokens), (size_t)480);
+    CHECK_EQ(offsetof(RadGeneratorDecl, min_gen_area), (size_t)488);
+    CHECK_EQ(offsetof(RadGeneratorDecl, ref_short_min), (size_t)496);
+    CHECK_EQ(offsetof(RadGeneratorDecl, ref_short_max), (size_t)504);
+    CHECK_EQ(offsetof(RadGeneratorDecl, vit_short_min), (size_t)512);
+    CHECK_EQ(offsetof(RadGeneratorDecl, vit_short_max), (size_t)520);
+    CHECK_EQ(offsetof(RadGeneratorDecl, ref_crop_top_left), (size_t)528);
+    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)536);
+}
+
+/* Covered-mode flag on RadKVStream, appended past its ABI 50 72-byte end. */
+TEST(kv_stream_covered_is_appended_past_the_abi50_end) {
+    CHECK_EQ(offsetof(RadKVStream, covered), (size_t)72);
+    CHECK_EQ(sizeof(RadKVStream), (size_t)80);
 }
 
 /* What sharding a model's replicated trunk trades, and what it answers with: the plugin's shard

@@ -136,7 +136,8 @@ static const RadParamSpec pRouterGemmTopkScatter[] = {
  * positionally. */
 
 /* gemm_nt_bias: gemm_nt with a per-column bias, an optional activation ("none", "gelu",
- * "gelu_tanh") and an optional residual (absent as a null operand). */
+ * "gelu_tanh", "lrelu", "lrelu001", "mish", "sigmoid") and an optional residual (absent as a null
+ * operand). */
 static const RadParamSpec pGemmBias[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("dtype"),
                                           P_STRO("act") };
 static const RadOperandSpec oGemmBias[] = { { "a", RAD_OPD_IN, 0 },
@@ -1187,6 +1188,10 @@ static const RadConstraint cAttnDecodeH128G4I8[] = {
     C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 4), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
+static const RadConstraint cAttnDecodeH128G8I8[] = {
+    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_GE("q_len", 1), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
 static const RadConstraint cAttnDecodeH256Gqa2I8[] = {
     C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
@@ -1307,6 +1312,10 @@ static const RadConstraint cAttnDecodeGqH256G8Bs4Bf16[] = {
 };
 static const RadConstraint cAttnBf16Decode[]  = { C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
                                                   C_EQ("head_dim", 128), C_LE("q_len", 16) };
+static const RadConstraint cAttnPrefillH128G8Wmma[] = {
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"), C_EQ("head_dim", 128),
+    C_EQ("gqa", 8), C_EQ("block_size", 16), C_EQ("window", 0), C_EQ("causal", 1), C_GE("q_len", 64),
+};
 static const RadConstraint cAttnBf16Prefill[] = { C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
                                                   C_EQ("head_dim", 128), C_GE("q_len", 17) };
 static const RadConstraint cAttnFp8Decode[]   = { C_IN("q_dtype", "bf16"),
@@ -1389,22 +1398,62 @@ static const RadConstraint cQkNormRopeNeox[] = {
     C_DIV("head_dim", 32), C_GE("rotary_dim", 64), C_LE("rotary_dim", 1024),
     C_DIV("rotary_dim", 64), C_GE("M", 1), C_LE("M", 64),
 };
+static const RadConstraint cAttnPrefixSelf[] = {
+    C_EQ("head_dim", 128), C_LE("gqa", 8), C_EQ("block_size", 16), C_IN("q_dtype", "bf16"),
+    C_IN("kv_dtype", "bf16"),
+};
 static const RadConstraint cAttnDenseH128[] = {
     C_EQ("head_dim", 128), C_LE("gqa", 8), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnCrossH64[] = {
+    C_EQ("head_dim", 64), C_LE("gqa", 8), C_IN("dtype", "bf16"),
 };
 
 static const RadConstraint cAttnVitH72[] = {
     C_EQ("head_dim", 72), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cAttnDenseH64[] = {
+    C_EQ("head_dim", 64), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cAttnDenseH80[] = {
     C_EQ("head_dim", 80), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnDenseH96[] = {
+    C_EQ("head_dim", 96), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
 };
 /* Sequences of 32 rows or fewer stay on libgeneric's small kernel. */
 static const RadConstraint cAttnDenseH256G1[] = {
     C_EQ("head_dim", 256), C_EQ("gqa", 1), C_GE("max_seqlen", 33), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cAttnDenseH256G2[] = {
+    C_EQ("head_dim", 256), C_EQ("gqa", 2), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnDenseH256G4[] = {
+    C_EQ("head_dim", 256), C_EQ("gqa", 4), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnDenseH256G8[] = {
+    C_EQ("head_dim", 256), C_DIV("gqa", 8), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnDenseH512G2[] = {
+    C_EQ("head_dim", 512), C_EQ("gqa", 2), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnDenseH512G4[] = {
+    C_EQ("head_dim", 512), C_EQ("gqa", 4), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnDenseH512G8[] = {
+    C_EQ("head_dim", 512), C_DIV("gqa", 8), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cAttnDenseH384[] = {
     C_EQ("head_dim", 384), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnDenseH512[] = {
+    C_EQ("head_dim", 512), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnDenseH768[] = {
+    C_EQ("head_dim", 768), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnDenseH1152[] = {
+    C_EQ("head_dim", 1152), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cConv2dBf16[] = { C_IN("dtype", "bf16") };
 
@@ -1791,11 +1840,35 @@ static const RadKernelInfo kKernels[] = {
     r3d_i8_gemm::iqr_gated_m16,
 #endif
 
+ROW_DEV_NOTUNE("attn_prefix_self_h128_bf16", "attn_prefix_self", "attn",
+    "attention over a paged prefix and the pass's own rows, causal over the own rows or not",
+    "head_dim 128, 1/2/4/7/8 query heads a KV head, a flat grid over the sequences' query blocks; the int8 Q.K form (k_i8 / k_scale) at 1 only; the fp8 P.V form (v_scale) at 1 without a prefix",
+    "bf16 q/k/v/out and cache, bf16 operands, fp32 accumulate; or i8 Q.K codes, i32 accumulate; or E4M3 V codes and P, fp32 accumulate",
+    R3D_PRIO_ONLY, cAttnPrefixSelf, halo_rad_attn_prefix_self),
+
 ROW_DEV_NOTUNE("attn_dense_h128_bf16", "attn_dense", "attn",
     "Dense attention over cu_seqlens, causal or bidirectional",
     "head_dim 128, 1/2/4/8 query heads per KV head",
     "bf16 operands, f32 accumulation",
     R3D_PRIO_ONLY, cAttnDenseH128, halo_rad_attn_dense_h128),
+
+ROW_DEV_NOTUNE("attn_cross_h128_bf16", "attn_cross", "attn",
+    "dense varlen attention with the keys bounded apart from the queries (cross attention)",
+    "head_dim 128, 1/2/4/7/8 query heads a KV head; attn_dense_h128's kernel",
+    "bf16 operands, f32 accumulation",
+    R3D_PRIO_ONLY, cAttnDenseH128, halo_rad_attn_cross),
+
+ROW_DEV_NOTUNE("attn_cross_h64_bf16", "attn_cross", "attn",
+    "dense varlen attention with the keys bounded apart from the queries (cross attention)",
+    "head_dim 64, 1/2/4/8 query heads a KV head; attn_dense_h128's kernel at 64",
+    "bf16 operands, f32 accumulation",
+    R3D_PRIO_ONLY, cAttnCrossH64, halo_rad_attn_cross),
+
+ROW_DEV_NOTUNE("attn_dense_h64_bf16", "attn_dense", "attn",
+    "dense attention over cu_seqlens, causal or bidirectional (halo_attn_dense_bf16.hip)",
+    "head_dim 64, multi-head (no GQA), q/k/v/o at their own token pitches",
+    "bf16 operands, f32 accumulation",
+    R3D_PRIO_ONLY, cAttnDenseH64, halo_rad_attn_dense),
 
 ROW_DEV_NOTUNE("attn_dense_h80_bf16", "attn_dense", "attn",
     "dense attention over cu_seqlens, causal or bidirectional (halo_attn_dense_bf16.hip)",
@@ -1803,17 +1876,77 @@ ROW_DEV_NOTUNE("attn_dense_h80_bf16", "attn_dense", "attn",
     "bf16 operands, f32 accumulation",
     R3D_PRIO_ONLY, cAttnDenseH80, halo_rad_attn_dense),
 
+ROW_DEV_NOTUNE("attn_dense_h96_bf16", "attn_dense", "attn",
+    "dense attention over cu_seqlens, causal or bidirectional (halo_attn_dense_bf16.hip)",
+    "head_dim 96, multi-head (no GQA), q/k/v/o at their own token pitches",
+    "bf16 operands, f32 accumulation",
+    R3D_PRIO_ONLY, cAttnDenseH96, halo_rad_attn_dense),
+
 ROW_DEV_NOTUNE("attn_dense_h256_bf16", "attn_dense", "attn",
     "dense attention over cu_seqlens, causal or bidirectional (halo_attn_dense_bf16.hip)",
     "head_dim 256, multi-head (no GQA), q/k/v/o at their own token pitches",
     "bf16 operands, f32 accumulation",
     R3D_PRIO_ONLY, cAttnDenseH256G1, halo_rad_attn_dense),
 
+ROW_DEV_NOTUNE("attn_dense_h256_gqa2_bf16", "attn_dense", "attn",
+    "dense varlen attention over cu_seqlens: bidirectional with an optional two-sided window, or causal with an optional window behind",
+    "head_dim 256, two query heads a KV head in one workgroup, the key range cut to the window",
+    "bf16 query / key / value / out, f16 operands, fp32 accumulate",
+    R3D_PRIO_ONLY, cAttnDenseH256G2, halo_rad_attn_dense),
+
+ROW_DEV_NOTUNE("attn_dense_h256_gqa4_bf16", "attn_dense", "attn",
+    "dense varlen attention over cu_seqlens: bidirectional with an optional two-sided window, or causal with an optional window behind",
+    "head_dim 256, four query heads a KV head in one workgroup, the key range cut to the window",
+    "bf16 query / key / value / out, f16 operands, fp32 accumulate",
+    R3D_PRIO_ONLY, cAttnDenseH256G4, halo_rad_attn_dense),
+
+ROW_DEV_NOTUNE("attn_dense_h256_gqa8_bf16", "attn_dense", "attn",
+    "dense varlen attention over cu_seqlens: bidirectional with an optional two-sided window, or causal with an optional window behind",
+    "head_dim 256, eight query heads a KV head in one workgroup (a multiple of eight as several), the key range cut to the window",
+    "bf16 query / key / value / out, f16 operands, fp32 accumulate",
+    R3D_PRIO_ONLY, cAttnDenseH256G8, halo_rad_attn_dense),
+
+ROW_DEV_NOTUNE("attn_dense_h512_gqa2_bf16", "attn_dense", "attn",
+    "dense varlen attention over cu_seqlens: bidirectional with an optional two-sided window, or causal with an optional window behind",
+    "head_dim 512 split across two waves, two query heads a KV head in one workgroup",
+    "bf16 query / key / value / out, f16 operands, fp32 accumulate",
+    R3D_PRIO_ONLY, cAttnDenseH512G2, halo_rad_attn_dense),
+
+ROW_DEV_NOTUNE("attn_dense_h512_gqa4_bf16", "attn_dense", "attn",
+    "dense varlen attention over cu_seqlens: bidirectional with an optional two-sided window, or causal with an optional window behind",
+    "head_dim 512 split across two waves, four query heads a KV head in one workgroup",
+    "bf16 query / key / value / out, f16 operands, fp32 accumulate",
+    R3D_PRIO_ONLY, cAttnDenseH512G4, halo_rad_attn_dense),
+
+ROW_DEV_NOTUNE("attn_dense_h512_gqa8_bf16", "attn_dense", "attn",
+    "dense varlen attention over cu_seqlens: bidirectional with an optional two-sided window, or causal with an optional window behind",
+    "head_dim 512 split across two waves, eight query heads a KV head in one workgroup (a multiple of eight as several workgroups)",
+    "bf16 query / key / value / out, f16 operands, fp32 accumulate",
+    R3D_PRIO_ONLY, cAttnDenseH512G8, halo_rad_attn_dense),
+
 ROW_DEV_NOTUNE("attn_dense_h384_bf16", "attn_dense", "attn",
     "one 384-wide head over every row of a segment: an image encoder's mid-block attention",
     "head_dim 384 split across eight waves, 16 queries a workgroup",
     "bf16 operands, f32 accumulation",
     R3D_PRIO_ONLY, cAttnDenseH384, halo_rad_attn_dense_wide),
+
+ROW_DEV_NOTUNE("attn_dense_h512_bf16", "attn_dense", "attn",
+    "one 512-wide head over every row of a segment: an image encoder's mid-block attention",
+    "head_dim 512 split across eight waves, 16 queries a workgroup",
+    "bf16 operands, f32 accumulation",
+    R3D_PRIO_ONLY, cAttnDenseH512, halo_rad_attn_dense_wide),
+
+ROW_DEV_NOTUNE("attn_dense_h768_bf16", "attn_dense", "attn",
+    "one 768-wide head over every row of a segment: an image encoder's mid-block attention",
+    "head_dim 768 split across eight waves, 16 queries a workgroup",
+    "bf16 operands, f32 accumulation",
+    R3D_PRIO_ONLY, cAttnDenseH768, halo_rad_attn_dense_wide),
+
+ROW_DEV_NOTUNE("attn_dense_h1152_bf16", "attn_dense", "attn",
+    "one 1152-wide head over every row of a segment: an image decoder's mid-block attention",
+    "head_dim 1152 split across eight waves, 16 queries a workgroup",
+    "bf16 operands, f32 accumulation",
+    R3D_PRIO_ONLY, cAttnDenseH1152, halo_rad_attn_dense_wide),
 
 ROW_DEV_NOTUNE("conv2d_nhwc_bf16", "conv2d_nhwc", "conv",
     "2D convolution over NHWC activations (halo_conv2d_nhwc.hip): implicit GEMM over tap-major weights",
@@ -2431,6 +2564,13 @@ ROW_DEV_NOTUNE("attn_paged_bf16_decode", "attn_paged", "attn",
     "bf16 q and out, bf16 cache, i32 block_table and seqused; a descale on a bf16 cache is refused",
     R3D_PRIO_ATTN_DECODE, cAttnBf16Decode, r3d_rad_attn_decode_h128, attn_scratch, nullptr, nullptr, r3d_shape_attn_paged),
 
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa8_wmma_bf16", "attn_paged", "attn",
+    "single-sequence causal WMMA prefill with online softmax and batch fallback",
+    "head_dim 128, gqa 8, block 16, full context, q_len >= 64",
+    "bf16 q, kv and out, bf16 QK and f16 PV on the matrix path",
+    R3D_PRIO_ATTN_PREFILL + 5, cAttnPrefillH128G8Wmma, r3dh_rad_attn_window_h128_gqa8_bf16,
+    nullptr, nullptr, nullptr, r3d_shape_attn_paged),
+
 ROW_DEV_NOTUNE("attn_paged_bf16_prefill", "attn_paged", "attn",
     "the same walk over a 16-token query tile, for a chunk that is wider than the decode bucket",
     "head_dim 128; q_len >= 17; a workgroup is 4 waves over 16 query rows and one KV head; the tile's idle lanes clamp to the last query row instead of reading past the q plane",
@@ -2760,6 +2900,12 @@ ROW_DEV_NOTUNE("attn_decode_h128_gqa4_i8", "attn_paged", "attn",
     "head_dim 128, 4 queries per kv head, paged block 16, q_len*gqa <= 64, window taken from the launch argument (0 = full attention)",
     D_3,
     R3D_PRIO_ATTN_DECODE + 5, cAttnDecodeH128G4I8, r3d_rad_attn_decode_h128_gqa4_i8, r3d_rad_attn_decode_h128_gqa4_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
+
+ROW_DEV_NOTUNE("attn_decode_h128_gqa8w_i8", "attn_paged", "attn",
+    "paged causal attention with a sliding window, split-KV (decode / draft block)",
+    "head_dim 128, 8 queries per kv head, paged block 16, 1 to 8 query positions, positive window",
+    D_3,
+    R3D_PRIO_ATTN_DECODE + 5, cAttnDecodeH128G8I8, r3d_rad_attn_decode_h128_gqa8_i8, r3d_rad_attn_decode_h128_gqa8_i8_scratch, nullptr, nullptr, r3d_shape_attn_paged_i8),
 
 
 ROW_DEV_NOTUNE("attn_decode_ghq_h256_gqa6_bs4_i4r", "attn_paged_gate_had_quant", "attn",

@@ -27,6 +27,53 @@ static const RadConstraint cVqEncode[]       = { C_IN("dtype", "bf16 f32"), C_LE
 static const RadConstraint cAttnDenseSmallH256[] = {
     C_EQ("head_dim", 256), C_EQ("gqa", 1), C_IN("dtype", "bf16"), C_LE("max_seqlen", 32),
 };
+static const RadConstraint cAttnCrossBf16[] = {
+    C_IN("dtype", "bf16"), C_GE("head_dim", 32), C_LE("head_dim", 256), C_DIV("head_dim", 32),
+    C_GE("gqa", 1), C_GE("causal", 0), C_LE("causal", 1),
+};
+static const RadConstraint cLoraExpand[] = {
+    C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576), C_IN("dtype", "bf16 f16 f32"),
+};
+/* Qwen4-Exp's ops on a card with no library of its own that serves them (Vega 20, RDNA2): the
+ * gated residual, the routing sort and gather, the QSA block score, the vision tower's head_dim 72
+ * attention and the IQR-V4 expert GEMM. The bounds are the kernels'. */
+static const RadConstraint cAttnDenseBf16[] = {
+    C_IN("dtype", "bf16"), C_GE("head_dim", 32), C_LE("head_dim", 256), C_DIV("head_dim", 32),
+    C_GE("gqa", 1), C_GE("causal", 0), C_LE("causal", 1),
+};
+static const RadConstraint cAttnDenseH72Bf16[] = {
+    C_IN("dtype", "bf16"), C_EQ("head_dim", 72), C_GE("gqa", 1), C_GE("causal", 0), C_LE("causal", 1),
+};
+static const RadConstraint cAttnDenseH80Bf16[] = {
+    C_IN("dtype", "bf16"), C_EQ("head_dim", 80), C_GE("gqa", 1), C_GE("causal", 0), C_LE("causal", 1),
+};
+static const RadConstraint cHcRows[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cHcReadBf16[] = {
+    C_GE("M", 1), C_DIV("n", 128), C_GE("n", 128), C_LE("n", 65536), C_GE("hc", 2), C_LE("hc", 8),
+    C_DIV("lowrank", 4), C_GE("lowrank", 4), C_LE("lowrank", 512), C_LE("group", 128),
+    C_LE("inject", 1), C_IN("dtype", "bf16"), C_IN("mix", "bf16"),
+};
+static const RadConstraint cHcReadE4m3[] = {
+    C_GE("M", 1), C_DIV("n", 128), C_GE("n", 128), C_LE("n", 65536), C_GE("hc", 2), C_LE("hc", 8),
+    C_DIV("lowrank", 64), C_GE("lowrank", 64), C_LE("lowrank", 512), C_LE("group", 128),
+    C_LE("inject", 1), C_IN("dtype", "bf16"), C_IN("mix", "e4m3"),
+};
+static const RadConstraint cMoeScatterI32[] = {
+    C_GE("M", 1), C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1),
+};
+static const RadConstraint cMoeGatherBf16[] = {
+    C_IN("dtype", "bf16"), C_GE("M", 1), C_GE("n", 1), C_GE("top_k", 1), C_LE("top_k", 64),
+};
+static const RadConstraint cQsaScoreBf16[] = {
+    C_DIV("n", 32), C_GE("n", 32), C_LE("n", 256), C_GE("heads", 1), C_LE("heads", 8),
+    C_GE("blocks", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMoeGemmIqrGen[] = {
+    C_GE("M", 1), C_DIV("N", 16), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 4096),
+    C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8h"), C_IN("a_group", "128 256"),
+};
 static const RadConstraint cKvLenTrim[] = { C_GE("trim", 0), C_LE("max_seqs", 64) };
 static const RadConstraint cDflashMarkov[] = {
     C_GE("steps", 1), C_DIV("rank", 32), C_LE("rank", 512),
@@ -106,6 +153,9 @@ static const RadConstraint cQuantActI8[] = {
 static const RadConstraint cDflashConv[] = {
     C_EQ("taps", 2), C_EQ("group_size", 16), C_DIV("hidden_size", 128), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cDflashConvT4[] = {
+    C_EQ("taps", 4), C_EQ("group_size", 16), C_DIV("hidden_size", 128), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cDflashSelect[] = {
     C_GE("steps", 1), C_GE("top_k", 1), C_LE("top_k", 32),
     C_DIV("rank", 32), C_LE("rank", 512), C_IN("dtype", "bf16"),
@@ -121,6 +171,9 @@ static const RadConstraint cAttnLocalRel[] = {
 };
 static const RadConstraint cAttnNa3d[] = { C_EQ("head_dim", 64), C_IN("dtype", "bf16 f32") };
 static const RadConstraint cAttnUmt5[] = { C_IN("dtype", "bf16") };
+static const RadConstraint cBlockSelect[] = { C_LE("head_dim", 256) };
+static const RadConstraint cPoolRows[] = { C_IN("dtype", "bf16 f32") };
+static const RadConstraint cBlockSparse[] = { C_EQ("head_dim", 128), C_IN("dtype", "bf16") };
 static const RadConstraint cMoeBiasAdd[] = {
     C_GE("M", 1), C_GE("N", 1), C_GE("n_expert", 1), C_LE("n_expert", 65536),
     C_GE("top_k", 1), C_IN("dtype", "bf16"),
@@ -352,6 +405,7 @@ static const RadConstraint cU8Row4[]    = { C_IN("dtype", "u8"), C_DIV("n", 4) }
 /* The image filters' ops (gen_filter.hip). */
 static const RadConstraint cFiltElem[]  = { C_IN("dtype", "bf16 f32"), C_GE("n", 1) };
 static const RadConstraint cUnshuffle[] = { C_IN("dtype", "bf16 f32"), C_GE("C", 1), C_GE("r", 1) };
+static const RadConstraint cWaveletBlur[] = { C_IN("dtype", "bf16 f32"), C_GE("n", 1) };
 static const RadConstraint cConv2dDw[]  = { C_IN("dtype", "bf16"), C_GE("n", 1), C_GE("width", 1),
                                             C_GE("k", 1), C_IN("act", "none gelu") };
 static const RadConstraint cAttnSwin[]  = { C_IN("dtype", "bf16"), C_GE("head_dim", 1),
@@ -612,25 +666,25 @@ ROW_DEV_NOTUNE("qsa_work_bf16", "qsa_work", "attn",
     "gather the blocks completing this step into the flat list qsa_block_key reads",
     "any declared sequence maximum; any token count, any ratio",
     "bf16 keys and tail in, i32 position/cu_seqlens/block table; bf16 staging plane and i32 pages out",
-    GEN_PRIO_ONLY, cQsaWork, gen_rad_qsa_work, nullptr, nullptr, nullptr, gen_shape_qsa_work, nullptr),
+    GEN_PRIO_ONLY, cQsaWork, gen_rad_qsa_work, nullptr, nullptr, nullptr, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("qsa_tail_store_bf16", "qsa_tail_store", "attn",
     "park the raw index keys of the tokens that have not completed a block, one slot a position",
     "any token count, any width, any ratio",
     "bf16 keys in, i32 position and cu_seqlens; bf16 tail written in place",
-    GEN_PRIO_ONLY, cQsaTailStore, gen_rad_qsa_tail_store, nullptr, nullptr, nullptr, gen_shape_qsa_tail_store, nullptr),
+    GEN_PRIO_ONLY, cQsaTailStore, gen_rad_qsa_tail_store, nullptr, nullptr, nullptr, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("qsa_work_f32", "qsa_work", "attn",
     "qsa_work_bf16's gather over f32 planes: the same kernel at 32-bit elements",
     "as qsa_work_bf16",
     "f32 keys and tail in; f32 staging plane out",
-    GEN_PRIO_ONLY, cQsaWorkF32, gen_rad_qsa_work, nullptr, nullptr, nullptr, gen_shape_qsa_work, nullptr),
+    GEN_PRIO_ONLY, cQsaWorkF32, gen_rad_qsa_work, nullptr, nullptr, nullptr, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("qsa_tail_store_f32", "qsa_tail_store", "attn",
     "qsa_tail_store_bf16's store over f32 planes: the same kernel at 32-bit elements",
     "as qsa_tail_store_bf16",
     "f32 keys in, f32 tail written in place",
-    GEN_PRIO_ONLY, cQsaTailStoreF32, gen_rad_qsa_tail_store, nullptr, nullptr, nullptr, gen_shape_qsa_tail_store, nullptr),
+    GEN_PRIO_ONLY, cQsaTailStoreF32, gen_rad_qsa_tail_store, nullptr, nullptr, nullptr, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("qsa_block_key_bf16", "qsa_block_key", "attn",
     "QSA indexer compressed key: mean of ratio raw keys, RMS-normed, rotated at block's first position",
@@ -649,6 +703,12 @@ ROW_DEV_NOTUNE("dflash_conv_t2_g16_bf16", "dflash_conv", "dflash",
     "taps 2, group_size 16, hidden_size divisible by 128, block_size power of two",
     "bf16 x / delta / base / out, fp32 accumulate",
     GEN_PRIO_ONLY, cDflashConv, gen_rad_dflash_conv, nullptr, nullptr, nullptr, gen_shape_dflash_conv, nullptr),
+
+ROW_DEV_NOTUNE("dflash_conv_t4_g16_bf16", "dflash_conv", "dflash",
+    "DFlash2 grouped dynamic depthwise conv: coefficient add, four taps and block-position mask",
+    "taps 4, group_size 16, hidden_size divisible by 128, block_size power of two",
+    "bf16 x / delta / base / out, fp32 accumulate",
+    GEN_PRIO_ONLY, cDflashConvT4, gen_rad_dflash_conv, nullptr, nullptr, nullptr, gen_shape_dflash_conv, nullptr),
 
 ROW_DEV_NOTUNE("dflash_select_bf16", "dflash_select", "dflash",
     "DFlash2 candidate selector: low-rank edge scores and greedy walk, one workgroup a sequence",
@@ -791,8 +851,8 @@ ROW_DEV_NOTUNE("pool_rows_wide_bf16", "pool_rows", "elem",
 ROW_DEV_NOTUNE("pool_rows_bf16", "pool_rows", "elem",
     "mean of every k consecutive rows, then a multiplier: a vision pooler over windows its processor laid out consecutively",
     "any n and k; a workgroup an output row, a thread a column",
-    "bf16 in and out, f32 sum, two roundings",
-    GEN_PRIO_ONLY, cAttnUmt5, gen_rad_pool_rows),
+    "bf16 in, bf16 or f32 out (dtype), f32 sum, two roundings",
+    GEN_PRIO_ONLY, cPoolRows, gen_rad_pool_rows),
 ROW_DEV_NOTUNE("pool_cols_bf16", "pool_cols", "elem",
     "mean of every k consecutive columns within a row, then a multiplier: an encoder posterior's adaptive-average pooling over the feature axis",
     "any n and k with n % k == 0; a thread an output column",
@@ -888,6 +948,16 @@ ROW_DEV_NOTUNE("attn_na3d_h64", "attn_na3d", "attn",
     "head_dim 64, any window, row pitches honoured",
     "bf16 or f32 q / k / v / out, fp32 accumulate",
     GEN_PRIO_ONLY, cAttnNa3d, gen_rad_attn_na3d),
+ROW_DEV_NOTUNE("attn_block_select_f32", "attn_block_select", "attn",
+    "FlashVSR's block selection: a workgroup a (query block, head) for the probabilities, then a radix select and the mask a workgroup a head",
+    "head_dim <= 256, row pitches honoured",
+    "f32 pooled blocks and probabilities, u8 mask",
+    GEN_PRIO_ONLY, cBlockSelect, gen_rad_attn_block_select),
+ROW_DEV_NOTUNE("attn_block_sparse_h128_bf16", "attn_block_sparse", "attn",
+    "block-sparse flash attention: a workgroup a (64 query rows, head), the kept keys staged through LDS 32 at a time",
+    "head_dim 128, block a multiple of 64 with a mask, row pitches a multiple of 8",
+    "bf16 q / k / v / out, fp32 accumulate",
+    GEN_PRIO_ONLY, cBlockSparse, gen_rad_attn_block_sparse),
 ROW_DEV_NOTUNE("rope_split", "rope_split", "elem",
     "LTX-2's rotary: a workgroup a (head, 64 rows), the head's ladder in LDS, sincosf a pair",
     "any M, row pitches honoured; head_dim / 2 dividing 256; up to four axes",
@@ -1512,6 +1582,109 @@ ROW_DEV_NOTUNE("attn_dense_small_h256_bf16", "attn_dense", "attn",
     "bf16 query / key / value / out, fp32 scores and accumulate",
     GEN_PRIO_ONLY, cAttnDenseSmallH256, gen_rad_attn_dense_small_h256),
 
+/* The two ops libv20 (gfx906), libr3d (gfx11) and libr2d (gfx1030..1036) lack for d1set; behind
+ * every chip library, so libr4d's, libhalo's and libcdna's own rows still win where they exist. */
+ROW_DEV_NOTUNE("gen_attn_cross_bf16", "attn_cross", "attn",
+    "dense varlen attention, keys a run of their own per entry (cu_k): a workgroup a (row, KV head), 32-lane groups a query head, 32-key LDS tiles, online softmax",
+    "head_dim 32..256 (a multiple of 32), any gqa, causal or not (from each run's start)",
+    "bf16 q, k, v and out, i32 cu_seqlens and cu_k, f32 scores, softmax and accumulate",
+    GEN_PRIO_ONLY, cAttnCrossBf16, gen_rad_attn_cross),
+
+ROW_DEV_NOTUNE("gen_lora_expand_scalar", "lora_expand", "gemm",
+    "y += scale * (t B[slot]^T) per row, base rows neither read nor written: one thread an output, j in order (libref's bytes)",
+    "any M and N, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of t and y honoured",
+    "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y",
+    GEN_PRIO_ONLY, cLoraExpand, gen_rad_lora_expand),
+
+/* ------------------------------------------------ Qwen4-Exp on any AMD GPU (gen_hc.hip, ...) */
+ROW_DEV_NOTUNE("gen_attn_dense_bf16", "attn_dense", "attn",
+    "dense varlen self-attention: attn_cross_bf16's kernel with each entry's keys its own rows; up to eight query rows a workgroup at gqa 1",
+    "head_dim 32..256 (a multiple of 32), any gqa, causal or not; window / window_right, block mask and cu_div as libref applies them",
+    "bf16 q, k, v and out, i32 cu_seqlens, f32 scores, softmax and accumulate",
+    GEN_PRIO_ONLY, cAttnDenseBf16, gen_rad_attn_dense),
+
+ROW_DEV_NOTUNE("gen_attn_dense_h72_bf16", "attn_dense", "attn",
+    "attn_dense_bf16 at head_dim 72 (a vision tower's): the lanes past 72 of the third 32-wide slice masked",
+    "head_dim 72, any gqa, causal or not; window / window_right, block mask and cu_div as libref applies them",
+    "bf16 q, k, v and out, i32 cu_seqlens, f32 scores, softmax and accumulate",
+    GEN_PRIO_ONLY, cAttnDenseH72Bf16, gen_rad_attn_dense),
+
+ROW_DEV_NOTUNE("gen_attn_dense_h80_bf16", "attn_dense", "attn",
+    "attn_dense_bf16 at head_dim 80",
+    "head_dim 80, any gqa, causal or not; window / window_right, block mask and cu_div as libref applies them",
+    "bf16 q, k, v and out, i32 cu_seqlens, f32 scores, softmax and accumulate",
+    GEN_PRIO_ONLY, cAttnDenseH80Bf16, gen_rad_attn_dense),
+
+ROW_DEV_NOTUNE("gen_hc_enter_bf16", "hc_enter", "norm",
+    "the wide residual's entry: hc copies of each row, one thread an element",
+    "any M and n, hc 2..8",
+    "bf16 x and h",
+    GEN_PRIO_ONLY, cHcRows, gen_rad_hc_enter),
+
+ROW_DEV_NOTUNE("gen_hc_write_bf16", "hc_write", "norm",
+    "h[s] += inj[s] * y, in place, one thread an element of y",
+    "any M and n, hc 2..8",
+    "bf16 y, inj and h",
+    GEN_PRIO_ONLY, cHcRows, gen_rad_hc_write),
+
+ROW_DEV_NOTUNE("gen_hc_read_bf16", "hc_read", "norm",
+    "the gated residual's read in three launches: a row's grouped norm (double sum of squares) and inject gates, the down product a 32-lane group an output, the up product, gated mean and the plain and rotated 8-bit twins a 128-channel group",
+    "any M; n a multiple of 128; hc 2..8; lowrank a multiple of 4 up to 512; a twin's group 128",
+    "bf16 stream and mixing matrices, f32 gain, bf16 out and gates; int8 or E4M3 codes with an f32 scale for the twins",
+    GEN_PRIO_ONLY, cHcReadBf16, gen_rad_hc_read, gen_rad_hc_read_scratch),
+
+ROW_DEV_NOTUNE("gen_hc_read_e4m3", "hc_read", "norm",
+    "hc_read_bf16 over the mixing matrices stored as E4M3 rows with their f32 group scales in each row's tail (libr4d's stored form)",
+    "any M; n a multiple of 128; hc 2..8; lowrank a multiple of 64 up to 512; a twin's group 128",
+    "bf16 stream, E4M3 mixing matrices (128-column groups for mix_down, a quarter row for mix_up), f32 gain, bf16 out and gates; int8 or E4M3 twins",
+    GEN_PRIO_ONLY, cHcReadE4m3, gen_rad_hc_read, gen_rad_hc_read_scratch,
+    gen_rad_layout_hc_e4m3, gen_rad_relayout_hc_e4m3, nullptr, gen_rad_unrelayout_hc_e4m3),
+
+ROW_DEV_NOTUNE("gen_hc_write_read_bf16", "hc_write_read", "norm",
+    "the previous connection's write folded into hc_read_bf16's norm launch",
+    "as hc_read_bf16",
+    "as hc_read_bf16, plus bf16 inj_prev",
+    GEN_PRIO_ONLY, cHcReadBf16, gen_rad_hc_write_read, gen_rad_hc_read_scratch),
+
+ROW_DEV_NOTUNE("gen_hc_write_read_e4m3", "hc_write_read", "norm",
+    "the previous connection's write folded into hc_read_e4m3's norm launch",
+    "as hc_read_e4m3",
+    "as hc_read_e4m3, plus bf16 inj_prev",
+    GEN_PRIO_ONLY, cHcReadE4m3, gen_rad_hc_write_read, gen_rad_hc_read_scratch,
+    gen_rad_layout_hc_e4m3, gen_rad_relayout_hc_e4m3, nullptr, gen_rad_unrelayout_hc_e4m3),
+
+ROW_DEV_NOTUNE("gen_moe_scatter_i32", "moe_scatter", "moe",
+    "stable counting sort of the routing slots by expert: one workgroup in LDS up to 2048 slots, three tiled launches above, no atomic deciding a slot's row (libr2d's, 32-lane groups)",
+    "any M and top_k, n_expert <= 512, expert_base any non-negative slice, protect up to eight local experts",
+    "i32 expert_ids -> i32 sorted_tok, expert_offset, expert_count",
+    GEN_PRIO_ONLY, cMoeScatterI32, gen_rad_moe_scatter, gen_rad_moe_scatter_scratch),
+
+ROW_DEV_NOTUNE("gen_moe_gather_bf16", "moe_gather", "moe",
+    "weighted scatter back to token order: a lane carries each output element through the token's slots in ascending slot order, f32 with one bf16 rounding at the store (libr2d's)",
+    "dtype=bf16, i32 sorted_tok a permutation of [0, M*top_k) with its tail -1 past the live slots, top_k <= 64, any M and n, act none/sigmoid",
+    "bf16 y_expert, route weights, shared row and gate -> bf16 y",
+    GEN_PRIO_ONLY, cMoeGatherBf16, gen_rad_moe_gather),
+
+ROW_DEV_NOTUNE("gen_qsa_score_bf16", "qsa_score", "attn",
+    "the QSA indexer's block score: relu per (block, head), summed over heads, over sqrt(n); a 32-lane group a block, the queries in registers, the grid striding over the history",
+    "n a multiple of 32 up to 256, at most 8 heads, any block count and any M",
+    "bf16 queries and block keys, i32 page-id table, cu_seqlens and block counts, f32 scores; a negative page id scores -inf",
+    GEN_PRIO_ONLY, cQsaScoreBf16, gen_rad_qsa_score),
+
+ROW_DEV_NOTUNE("gen_moe_gemm_iqr", "moe_gemm_q", "moe",
+    "moe_gemm_q over IQR-V4 experts (the computed trellis, tcq_code=mad) decoded where they are read with 32-bit integer arithmetic only: a 32-lane group a 16-row weight tile, up to four sorted rows of one expert sharing each decoded 128-K unit",
+    "N a multiple of 16 a part and of the trellis's run, K a multiple of 128, group 128, a_group 128 or 256, at most 4096 experts; two to seven bits, L <= 16, one f32 scale a row and a factor a 128-K block",
+    "i8 activation with an f32 scale per (row, a_group), each expert an IQR weight and its scales in libr4d's stored form, /fwht128 against had_quant_act_i8g's activation; bf16 out, the product within f32 rounding",
+    GEN_PRIO_ONLY, cMoeGemmIqrGen, gen_rad_moe_gemm_iqr, nullptr,
+    geniq_rad_layout_moe_iqr, geniq_rad_relayout_moe_iqr, nullptr, geniq_rad_unrelayout_moe_iqr),
+
+ROW_DEV_NOTUNE("gen_moe_gemm_iqr_mod4", "moe_gemm_q_mod4", "moe",
+    "gen_moe_gemm_iqr over four classes of experts by number mod 4 (a four-rank split): the same kernel, each run reading its class's table",
+    "as gen_moe_gemm_iqr, every class",
+    "as gen_moe_gemm_iqr",
+    GEN_PRIO_ONLY, cMoeGemmIqrGen, gen_rad_moe_gemm_iqr_mod4, nullptr,
+    geniq_rad_layout_moe_iqr_mod4, geniq_rad_relayout_moe_iqr_mod4, nullptr, geniq_rad_unrelayout_moe_iqr_mod4),
+
 ROW_DEV_NOTUNE("qsa_select_i32", "qsa_select", "attn",
     "the topk highest-scoring blocks as a page-id table, with the partial page appended last",
     "any M, any block count, any topk; a decode-shaped launch splits the block list across the device and merges, and falls back to one workgroup a query when the scratch is absent",
@@ -1639,6 +1812,11 @@ ROW_DEV_NOTUNE("gather_rows_u8", "gather_rows", "elem",
     "i32 indices, u8 rows",
     GEN_PRIO_ONLY, cU8Row4, gen_rad_gather_rows_u8, nullptr, nullptr, nullptr, gen_shape_gather_rows_u8),
 
+ROW_DEV_NOTUNE("gather_rows_f32", "gather_rows", "elem",
+    "y[i, :] = x[idx[i], :] for f32 rows -- the u8 row's byte copy at four times the width",
+    "any n; source and destination row pitches are read off the operands",
+    "i32 indices, f32 rows",
+    GEN_PRIO_ONLY, cF32Row, gen_rad_gather_rows_f32, nullptr, nullptr, nullptr, gen_shape_gather_rows_f32),
 ROW_DEV_NOTUNE("scatter_rows_u8", "scatter_rows", "elem",
     "x[idx[i], :] = v[i, :] over opaque bytes, one workgroup a row, 4 bytes a thread",
     "n a multiple of 4; distinct indices; the destination pitch is read off the operand",
@@ -2105,6 +2283,11 @@ ROW_DEV_NOTUNE("pixel_shuffle", "pixel_shuffle", "elem",
     "any C and r, x's and res's row pitches honoured",
     "bf16 or f32 x, res and y",
     GEN_PRIO_ONLY, cUnshuffle, gen_rad_pixel_shuffle),
+ROW_DEV_NOTUNE("wavelet_blur", "wavelet_blur", "conv",
+    "one level of StableSR's wavelet blur (SeedVR2's colour fix)",
+    "any n and frame size, row pitches honoured, geom read on the card",
+    "bf16 or f32 x and y",
+    GEN_PRIO_ONLY, cWaveletBlur, gen_rad_wavelet_blur),
 ROW_DEV_NOTUNE("conv2d_dw_bf16", "conv2d_dw", "conv",
     "depthwise k x k over row-held pixels, gelu, gate (DAT)",
     "any n, width and odd k; x's, g's and y's row pitches honoured",
@@ -2256,11 +2439,13 @@ extern "C" int rad_kernel_chain(int i) {
         "qsa_block_key_bf16",
         "quant_act_i8",
         "dflash_conv_t2_g16_bf16",
+        "dflash_conv_t4_g16_bf16",
         "dflash_select_bf16",
         "dflash_tree_bf16",
         "situ_mul_bf16",
         "attn_res_mix_bf16",
         "ple_conv_bf16",
+        "ple_conv_bias_bf16",
         "sconv_res_bf16",
         "sconv_res_add_bf16",
         "l2_clip_bf16",
@@ -2278,10 +2463,15 @@ extern "C" int rad_kernel_chain(int i) {
         "add_f32",
         "add_rmsnorm_bf16",
         "cast_bf16",
+        "cast_bf16_f32",
+        "cast_f32_bf16",
         "embed_lookup_bf16",
+        "embed_lookup_q_bf16",
         "gather_rows_bf16",
+        "gdn_gated_rmsnorm_h128_bf16",
         "gelu_mul_bf16",
         "gemm_nt_f32_bf16",
+        "kda_update_k128_v128_bf16",
         "kv_store_bf16",
         "kv_store_i8",
         "logit_rerank_i8",
@@ -2292,6 +2482,7 @@ extern "C" int rad_kernel_chain(int i) {
         "mhc_pre_rmsnorm_had_quant_i8g",
         "mhc_post_bf16",
         "mul_bf16",
+        "mul_weight_bf16",
         "multimax_bf16",
         "multimax_f32",
         "qk_norm_rope_gate",
@@ -2311,11 +2502,12 @@ extern "C" int rad_kernel_chain(int i) {
         "router_sigmoid_topk_scatter_f32",
         "sigmoid_bf16",
         "silu_mul_bf16",
+        "ssd_update_n128_bf16",
     };
     for (int k = 0; k < NELEM(kChained); ++k)
         if (!strcmp(n, kChained[k])) return 2;
     /* DeepSeek V4.1's decode pass, behind its opt-in (RADIANCE_DS41_CHAIN=1, deepseek41.cpp), as
-     * libr4d's kChainedDs41: rows other plugins issue too, not yet measured chained in their steps.
+     * libr4d's kChainedDs41Shared: rows other plugins issue too, not yet measured chained in their steps.
      * shortcut: an environment gate, move the rows into kChained once every plugin issuing them is measured. */
     static const bool ds41 = [] {
         const char* s = std::getenv("RADIANCE_DS41_CHAIN");

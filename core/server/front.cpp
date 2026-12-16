@@ -35,8 +35,9 @@ std::string route_id(const std::string& path) {
     return path.substr(at, end == std::string::npos ? std::string::npos : end - at);
 }
 
-HttpResponse refuse(const std::string& path, int status, const char* type, const std::string& msg) {
-    return HttpResponse::json_body(status, error_body(path, status, type, msg));
+HttpResponse refuse(const std::string& path, int status, const char* type, const std::string& msg,
+                    const char* code = nullptr) {
+    return HttpResponse::json_body(status, error_body(path, status, type, msg, code));
 }
 
 /* A chat or completion request's model-free checks (precheck_request), by the route's last
@@ -442,12 +443,14 @@ void Front::set_parked(const std::string& name, bool parked) {
     changed_.notify_all();
 }
 
-void Front::fail(const std::string& name, const std::string& why, int64_t retry_ms) {
+void Front::fail(const std::string& name, const std::string& why, const char* code,
+                 int64_t retry_ms) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& p : entries_)
         if (p->name == name && !p->removed) {
             p->state = State::Failed;
             p->why = why;
+            p->code = code;
             p->retry_ns = rad_mono_ns() + (uint64_t)std::max<int64_t>(retry_ms, 0) * 1000000ull;
             p->server = nullptr;
         }
@@ -522,7 +525,9 @@ Front::Activity Front::activity(const std::string& name) const {
             if (!x) x = p.get();
             a.state = x->state;
             a.leases = x->leases;
-            a.waiting = x->waiting;
+            a.waiting = x->waiting > 0
+                ? x->waiting
+                : (x->state != State::Open && x->wait_grace_ns > rad_mono_ns() ? 1 : 0);
             a.last_used_ns = x->last_used_ns;
             a.uses = x->uses;
             a.waits = x->waits;
@@ -632,7 +637,7 @@ Front::Ask Front::read_ask(const HttpRequest& q) {
             if (p.name == "image" || p.name == "image[]") {
                 ++a.refs;
             } else if (p.name == "size" || p.name == "width" || p.name == "height" ||
-                       p.name == "seconds" || p.name == "priority" || p.name == "loras" ||
+                       p.name == "seconds" || p.name == "priority" || p.name == "loras" || p.name == "n" ||
                        p.name == "lora" || p.name == "prompt") {
                 b[p.name] = std::string(p.data.begin(), p.data.end());
             }
@@ -654,7 +659,7 @@ Front::Ask Front::read_ask(const HttpRequest& q) {
         else return;
         if (std::isfinite(v)) *out = v;
     };
-    double w = 0, h = 0, pri = 0;
+    double w = 0, h = 0, pri = 0, n = 0;
     if (const auto it = b.find("size"); it != b.end() && it->is_string()) {
         double sw = 0, sh = 0;
         if (std::sscanf(it->get<std::string>().c_str(), "%lfx%lf", &sw, &sh) == 2 &&
@@ -667,9 +672,11 @@ Front::Ask Front::read_ask(const HttpRequest& q) {
     number("height", &h);
     number("seconds", &a.seconds);
     number("priority", &pri);
+    number("n", &n);
     a.width = (w > 0 && w <= 1e9) ? (int64_t)w : 0;
     a.height = (h > 0 && h <= 1e9) ? (int64_t)h : 0;
     if (!std::isfinite(a.seconds) || a.seconds < 0) a.seconds = 0;
+    a.n = (n > 0 && n <= 1e9) ? (int64_t)n : 0;
     a.low = pri < 0;
     for (const char* k : { "loras", "lora" })
         if (const auto it = b.find(k); it != b.end() && !it->is_null() && !it->empty() &&
@@ -691,6 +698,8 @@ std::string Front::misfit(const std::string& caps, const Ask& a) {
     if (a.width > 0 && a.height > 0 && limit("image_max_output_pixels") >= 0 &&
         (double)a.width * (double)a.height > limit("image_max_output_pixels"))
         return "makes at most " + num(limit("image_max_output_pixels")) + " pixels an image";
+    if (a.n > 0 && limit("image_max_batch") >= 0 && (double)a.n > limit("image_max_batch"))
+        return "makes at most " + num(limit("image_max_batch")) + " images a request";
     if (a.refs > 0 && c.value("image_generation", false)) {
         if (!c.value("image_edit", true)) return "edits no pictures";
         if (limit("image_max_ref_images") >= 0 && (double)a.refs > limit("image_max_ref_images"))
@@ -716,12 +725,12 @@ std::string Front::pool_caps(const std::string& routed, const std::vector<std::s
     }
     /* The limits fit() reads become the widest a known member states; one that states none
      * takes anything, so the pool does too. */
-    if (c.contains("image_max_output_pixels") && c["image_max_output_pixels"].is_number()) {
+    for (const char* k : { "image_max_batch", "image_max_output_pixels" }) {
+        if (!c.contains(k) || !c[k].is_number()) continue;
         for (const json& j : known) {
-            const auto it = j.find("image_max_output_pixels");
-            if (it == j.end() || !it->is_number()) { c.erase("image_max_output_pixels"); break; }
-            if (it->get<double>() > c["image_max_output_pixels"].get<double>())
-                c["image_max_output_pixels"] = *it;
+            const auto it = j.find(k);
+            if (it == j.end() || !it->is_number()) { c.erase(k); break; }
+            if (it->get<double>() > c[k].get<double>()) c[k] = *it;
         }
     }
     const bool had_edit = c.value("image_edit", true);
@@ -746,7 +755,7 @@ std::string Front::pool_caps(const std::string& routed, const std::vector<std::s
             }
         }
         if (unlimited || !have_limit) c.erase("image_max_ref_images");
-        else c["image_max_ref_images"] = best;
+        else c["image_max_ref_images"] = (int64_t)best;
     }
     auto seconds = [](const json& j) {
         const double n = j.value("video_fps_num", 0.0), d = j.value("video_fps_den", 0.0);
@@ -766,6 +775,19 @@ std::string Front::pool_caps(const std::string& routed, const std::vector<std::s
                 else c.erase("loras");
                 break;
             }
+    /* As many adapter combinations, at as high a rank, as the widest member taking adapters
+     * holds; one that states none leaves the pool stating none. */
+    if (c.value("loras", false))
+        for (const char* k : { "max_loras", "max_lora_rank" }) {
+            bool unknown = false;
+            for (const json& j : known) {
+                if (!j.value("loras", false)) continue;
+                const auto it = j.find(k);
+                if (it == j.end() || !it->is_number()) { unknown = true; break; }
+                if (!c.contains(k) || it->get<double>() > c[k].get<double>()) c[k] = *it;
+            }
+            if (unknown) c.erase(k);
+        }
     return c.dump();
 }
 
@@ -883,19 +905,29 @@ Front::Got Front::lease(const std::string& model, const std::string& path, int64
      * reload that drops the id) then drains behind this wait, which keeps reading its members. */
     if (virt) ++virt->waiting;
     const int64_t seed_wait = t->wait_ms; /* whose timeout seeded *until_ns below */
+    /* Out of memory for now: the request waits for the load to be asked for again, when that
+     * comes before its own wait ends. */
+    auto waits_out = [&](const Entry* x) {
+        return x->code == "insufficient_memory" && x->retry_ns < *until_ns;
+    };
     for (;;) {
         if (t->removed || (virt && virt->removed && virt->abort_waiters)) break;
         if (t->state == State::Open) break;
         if (peer_gone && peer_gone()) break;
         if (t->state == State::Failed) {
-            if (rad_mono_ns() < t->retry_ns) break;
-            t->state = State::Cold;
+            if (rad_mono_ns() >= t->retry_ns) t->state = State::Cold;
+            else if (!waits_out(t)) break;
         }
         if ((t->state == State::Cold || t->state == State::Parked) && demand_) demand_(t->name);
         if (stopping()) break;
-        const auto wake_at = peer_gone
+        auto wake_at = peer_gone
             ? std::min(slice, std::chrono::steady_clock::now() + std::chrono::milliseconds(100))
             : slice;
+        if (t->state == State::Failed) {
+            const uint64_t tn = rad_mono_ns();
+            wake_at = std::min(wake_at, std::chrono::steady_clock::now() +
+                                            std::chrono::nanoseconds(t->retry_ns > tn ? t->retry_ns - tn : 0));
+        }
         const std::cv_status woke = changed_.wait_until(lk, wake_at);
         if (!virt && !t->members.empty()) {
             /* A hot reload converted this ordinary model into a virtual pool while we waited.
@@ -940,6 +972,7 @@ Front::Got Front::lease(const std::string& model, const std::string& path, int64
     if (virt) --virt->waiting;
     changed_.notify_all();
     if (t->state != State::Open && peer_gone && peer_gone()) {
+        if (t->waiting == 0) t->wait_grace_ns = 0;
         *refusal = HttpResponse::json_body(499, "{\"error\":{\"message\":\"client disconnected\"}}");
         return Got::Refused;
     }
@@ -949,25 +982,39 @@ Front::Got Front::lease(const std::string& model, const std::string& path, int64
                           "model '" + gone + "' is no longer served here");
         return Got::Refused;
     }
+    if (t->state == State::Failed && waits_out(t) && std::chrono::steady_clock::now() < limit &&
+        !stopping()) {
+        t->wait_grace_ns = rad_mono_ns() + 2000000000ull;
+        return Got::Waiting;
+    }
     if (t->state == State::Failed) {
         /* The failure prose quotes fetch errors and filesystem paths: operator-facing. A
          * stranger learns the model failed -- that is public anyway -- never why. */
-        *refusal = refuse(path, 503, "service_unavailable",
+        const bool again = t->code != "weights_unavailable" && t->code != "unsupported";
+        *refusal = refuse(path, again ? 503 : 500, again ? "service_unavailable" : "server_error",
                           "model '" + named(t) + "' could not be loaded" +
-                              (operator_ok ? ": " + t->why : std::string()));
+                              (operator_ok ? ": " + t->why : std::string()),
+                          t->code.c_str());
         const uint64_t tr = rad_mono_ns();
-        refusal->set_header("Retry-After",
-                            std::to_string(t->retry_ns > tr ? (t->retry_ns - tr) / 1000000000ull + 1 : 1));
+        if (again)
+            refusal->set_header("Retry-After", std::to_string(t->retry_ns > tr
+                                                                  ? (t->retry_ns - tr) / 1000000000ull + 1
+                                                                  : 1));
         return Got::Refused;
     }
     if (t->state != State::Open) {
-        if (std::chrono::steady_clock::now() < limit && !stopping()) return Got::Waiting;
+        if (std::chrono::steady_clock::now() < limit && !stopping()) {
+            t->wait_grace_ns = rad_mono_ns() + 2000000000ull;
+            return Got::Waiting;
+        }
         *refusal = refuse(path, 503, "service_unavailable",
                           "model '" + named(t) + "' is " + state_name(t->state) +
-                              " and did not open within the load timeout; try again");
+                              " and did not open within the load timeout; try again",
+                          "load_timeout");
         refusal->set_header("Retry-After", "5");
         return Got::Refused;
     }
+    t->wait_grace_ns = 0;
     *out = t;
     /* A request may name an adapter within the model's name (`base:adapter`): the base's server
      * runs it and the base's lease covers it, but what is running is the named tail. A model's

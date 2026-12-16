@@ -60,7 +60,7 @@ constexpr int kQT      = 4;               // query rows a workgroup, and the gri
 // max_ctx and would mostly score padding. nc is an upper bound for every query in the chunk;
 // qsa_select applies the exact per-query bound from `pos`.
 template <int VPL, int HEADS>
-__global__ __launch_bounds__(kThreads) void qsa_score_kernel(
+__global__ __launch_bounds__(kThreads) R4D_WAVES(HEADS * VPL >= 32 ? 6 : 8) void qsa_score_kernel(
     const __hip_bfloat16* __restrict__ q, const __hip_bfloat16* __restrict__ bk,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
     const int32_t* __restrict__ nc, float* __restrict__ out,
@@ -248,7 +248,8 @@ constexpr long long kMxMinTiles    = 4;
 #define QSA_SCORE_MX_PARAMS                                                                     \
     const unsigned short* __restrict__ q, const unsigned short* __restrict__ bk,                \
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,                             \
-    const int32_t* __restrict__ nc, float* __restrict__ out, int M, int nb, int nseq,           \
+    const int32_t* __restrict__ nc, float* __restrict__ out,                                    \
+    const int32_t* __restrict__ pos, int ratio, int M, int nb, int nseq,                        \
     int tpw, int q_ld, int bk_ld, int bt_ld, int out_ld, int vec
 template <int HEADS>
 __device__ __forceinline__ void qsa_score_mx_body(QSA_SCORE_MX_PARAMS) {
@@ -258,6 +259,18 @@ __device__ __forceinline__ void qsa_score_mx_body(QSA_SCORE_MX_PARAMS) {
     const int m0 = (int)blockIdx.y * kMxQ;
     const int wb0 = ((int)blockIdx.x * kMxWaves + wave) * tpw * 16;
     if (m0 >= M || wb0 >= nb) return;       /* wave-uniform, and nothing below synchronises */
+    /* Causal early exit before loading the 16 query rows: qsa_select only reads blocks
+     * b < (pos[row] + 1) / ratio, so a wave whose first block lies past every query in this
+     * tile has zero visible scores. */
+    if (pos && ratio > 0) {
+        int mp = (m0 + col < M) ? pos[m0 + col] : -1;
+        mp = max(mp, __shfl_xor(mp, 8));
+        mp = max(mp, __shfl_xor(mp, 4));
+        mp = max(mp, __shfl_xor(mp, 2));
+        mp = max(mp, __shfl_xor(mp, 1));
+        const int cmax = mp >= 0 ? (mp + 1) / ratio : 0;
+        if (wb0 >= cmax) return;
+    }
     const float inv = rsqrtf((float)(kMxKS * 16));
 
     /* B operand: query row `col` of the tile, every head and K step. A row past the batch reads
@@ -287,7 +300,16 @@ __device__ __forceinline__ void qsa_score_mx_body(QSA_SCORE_MX_PARAMS) {
         if (seq < 0) return;                /* past the batch: so is every later row */
         const int mend = cu[seq + 1] < mlim ? cu[seq + 1] : mlim;
         const bool live = row >= m && row < mend;
-        const int nbs  = nc[seq] < nb ? nc[seq] : nb;
+        int nbs  = nc[seq] < nb ? nc[seq] : nb;
+        if (pos && ratio > 0) {
+            int mp = live ? pos[row] : -1;
+            mp = max(mp, __shfl_xor(mp, 8));
+            mp = max(mp, __shfl_xor(mp, 4));
+            mp = max(mp, __shfl_xor(mp, 2));
+            mp = max(mp, __shfl_xor(mp, 1));
+            const int cmax = mp >= 0 ? (mp + 1) / ratio : 0;
+            if (cmax < nbs) nbs = cmax;
+        }
         const int bend = wb0 + tpw * 16 < nbs ? wb0 + tpw * 16 : nbs;
         const int32_t* tab = bt + (size_t)seq * bt_ld;
 
@@ -347,8 +369,8 @@ template <int HEADS, class CH>
 __global__ __launch_bounds__(kMxWaves * kWave)
 void qsa_score_mx_kernel(QSA_SCORE_MX_PARAMS) {
     if (CH::on) r4d_chain_wait();
-    qsa_score_mx_body<HEADS>(q, bk, bt, cu, nc, out, M, nb, nseq, tpw, q_ld, bk_ld, bt_ld, out_ld,
-                             vec);
+    qsa_score_mx_body<HEADS>(q, bk, bt, cu, nc, out, pos, ratio, M, nb, nseq, tpw, q_ld, bk_ld,
+                             bt_ld, out_ld, vec);
     if (CH::on) r4d_chain_done();
 }
 #undef QSA_SCORE_MX_PARAMS
@@ -368,7 +390,7 @@ extern "C" void r4d_qsa_score_pin_form(int form) { g_qsa_form = form; }
 //   nc   [nseq]          i32, complete blocks a sequence; the block loop's bound
 //   out  [M][nb]         f32, `out_ld` elements a row (0 = nb)
 static int r4d_qsa_score_bf16_emit(long q, long bk, long bt, long cu, long nc, long out,
-                                  int M, int n, int heads, int nb, int nseq,
+                                  long pos, int ratio, int M, int n, int heads, int nb, int nseq,
                                   int q_ld, int bk_ld, int bt_ld, int out_ld, RadStream stream,
                                   bool chain) {
     int emit_rc = RAD_OK;
@@ -398,7 +420,8 @@ static int r4d_qsa_score_bf16_emit(long q, long bk, long bt, long cu, long nc, l
                            dim3(kMxWaves * kWave), 0, (const unsigned short*)q,                   \
                            (const unsigned short*)bk,                                             \
                            (const int32_t*)bt, (const int32_t*)cu, (const int32_t*)nc,            \
-                           (float*)out, M, nb, nseq, (int)tpw, q_ld, bk_ld, bt_ld, out_ld, vec)
+                           (float*)out, (const int32_t*)pos, ratio, M, nb, nseq, (int)tpw, q_ld,  \
+                           bk_ld, bt_ld, out_ld, vec)
 #define RAD_QSA_MX(H)                                                                             \
         do { if (chain) RAD_QSA_MX_E(H, r4dchain); else RAD_QSA_MX_E(H, R4dUnchained); } while (0)
         switch (heads) {
@@ -452,23 +475,29 @@ static int r4d_qsa_score_bf16_emit(long q, long bk, long bt, long cu, long nc, l
 
 // ============================================================== the plugin ABI entry point
 
-enum { QS_Q = 0, QS_BK = 1, QS_BT = 2, QS_CU = 3, QS_NC = 4, QS_OUT = 5 };
+enum { QS_Q = 0, QS_BK = 1, QS_BT = 2, QS_CU = 3, QS_NC = 4, QS_OUT = 5, QS_POS = 6 };
 
 extern "C" int r4d_rad_qsa_score(const RadArgs* a, RadStream stream) {
-    const RadTensor* q  = r4d_opt(a, QS_Q);
-    const RadTensor* bk = r4d_opt(a, QS_BK);
-    const RadTensor* bt = r4d_opt(a, QS_BT);
-    const RadTensor* cu = r4d_opt(a, QS_CU);
-    const RadTensor* nc = r4d_opt(a, QS_NC);
-    const RadTensor* o  = r4d_opt(a, QS_OUT);
+    const RadTensor* q   = r4d_opt(a, QS_Q);
+    const RadTensor* bk  = r4d_opt(a, QS_BK);
+    const RadTensor* bt  = r4d_opt(a, QS_BT);
+    const RadTensor* cu  = r4d_opt(a, QS_CU);
+    const RadTensor* nc  = r4d_opt(a, QS_NC);
+    const RadTensor* o   = r4d_opt(a, QS_OUT);
+    const RadTensor* pos = r4d_opt(a, QS_POS);
     if (!q || !bk || !bt || !cu || !nc || !o) return R4D_NO(RAD_E_INVAL);
     /* bk may be a rank-4 KV cache (see r4d_qsa_block_key_bf16.hip); a page holds n contiguous
      * values either way. */
     if (bk->rank < 2 || bt->rank != 2 || o->rank != 2) return R4D_NO(RAD_E_SHAPE);
     const long long n     = r4d_geti_or(a, "n", 0);
     const long long heads = r4d_geti_or(a, "heads", 0);
+    const long long ratio = r4d_geti_or(a, "ratio", 0);
     if (n <= 0 || heads <= 0) return R4D_NO(RAD_E_INVAL);
     const long long M = o->shape[0];
+    if (pos) {
+        if (pos->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
+        if (r4d_numel(pos) < M) return R4D_NO(RAD_E_SHAPE);
+    }
     /* nb = min(table width, score-plane width). Both are sized for max_ctx / ratio (by the KV
      * manager and the architecture respectively, and may round differently), so the minimum is
      * never below the live count. qsa_select bounds its reads by nc regardless. */
@@ -486,6 +515,7 @@ extern "C" int r4d_rad_qsa_score(const RadArgs* a, RadStream stream) {
     if (qp < 0 || kp < 0 || tp < 0 || op < 0) return R4D_NO(RAD_E_STRIDE);
     return r4d_qsa_score_bf16_emit(r4d_addr(q), r4d_addr(bk), r4d_addr(bt), r4d_addr(cu),
                                    r4d_addr(nc), r4d_addr(o),
+                                   (pos && ratio > 0) ? r4d_addr(pos) : 0L, (int)ratio,
                                    (int)M, (int)n, (int)heads, (int)nb, (int)nseq,
                                    (int)qp, (int)kp, (int)tp, (int)op, stream,
                                    r4d_geti_or(a, "chain", 0) != 0);

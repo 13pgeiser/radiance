@@ -598,7 +598,7 @@ struct CbCall {
     const RadTensor* Wq[4] = {};
     const RadTensor* wsq[4] = {};
     int64_t Nq[4] = {}, Kq[4] = {};
-    int     nc = 2;
+    int     nc = 2, skip = -1;
     int64_t parts = 1, n_expert = 0, top_k = 1, N = 0, K = 0, T = 0, AR = 0, y_rs = 0, y_cs = 1;
     bool    sorted_a = false;
     Mat     ma{};
@@ -849,9 +849,12 @@ static int moe_codebook(const CbCall& c) {
      * fastest decode every expert admits; the chunk decode packs u4 and u5 rows differently, so
      * a call mixing them takes the generic one. */
     int path = AVX_LEVEL == 3 ? kCbLines : AVX_LEVEL == 2 ? kCbChunks : kCbGeneric;
+    int first_bits = 0;
     for (int64_t e = 0; e < ne; ++e) {
+        if (c.skip >= 0 && e % 6 == c.skip) { ex[e] = CbExp{}; continue; }
         const int q = (int)(e % nc);
-        const int64_t ix = e / nc, n = c.Nq[q], k = c.Kq[q];
+        const int64_t ix = c.skip >= 0 ? e - (e + 5 - c.skip) / 6 : e / nc;
+        const int64_t n = c.Nq[q], k = c.Kq[q];
         const RadTensor w = expert_entry(c.Wq[q], ix);
         if (!w.data) return RAD_E_STRIDE;
         if (w.rank < 2 || w.shape[0] < n || w.shape[1] < k) return RAD_E_SHAPE;
@@ -867,11 +870,12 @@ static int moe_codebook(const CbCall& c) {
         if (jc == 0) return RAD_E_DTYPE;
         const int js = cb_scale(c.wsq[q] ? &s : nullptr, &x);
         if (js < 0) return js;
+        if (first_bits == 0) first_bits = x.bits;
 #if AVX_LEVEL == 3
         if (path == kCbLines && !cb_lines(x)) path = kCbChunks;
 #endif
         if (path == kCbChunks &&
-            (k % kCbCH != 0 || x.group % kCbCH != 0 || x.bits != ex[0].bits))
+            (k % kCbCH != 0 || x.group % kCbCH != 0 || x.bits != first_bits))
             path = kCbGeneric;
     }
 
@@ -881,19 +885,17 @@ static int moe_codebook(const CbCall& c) {
     const int64_t row_lo = ldi(c.off, offlin(c.off, 0));
     const int64_t row_hi = ldi(c.off, offlin(c.off, ne));
     std::memset(used, 0, (size_t)AR);
-    for (int64_t i = 0; i < T; ++i) {
-        if (i < row_lo || i >= row_hi) { atok[i] = -1; continue; }
-        const int64_t flat = ldi(c.sorted, offlin(c.sorted, i));
-        const int64_t tok = flat < 0 ? -1 : (c.sorted_a ? i : flat / c.top_k);
-        atok[i] = (tok >= 0 && tok < AR) ? tok : -1;
-        if (atok[i] >= 0) used[atok[i]] = 1;
-    }
     {
         int64_t e = 0;
         for (int64_t i = 0; i < T; ++i) {
-            if (i < row_lo || i >= row_hi) { aexp[i] = -1; continue; }
+            if (i < row_lo || i >= row_hi) { aexp[i] = -1; atok[i] = -1; continue; }
             while (e + 1 < ne && ldi(c.off, offlin(c.off, e + 1)) <= i) ++e;
+            if (c.skip >= 0 && e % 6 == c.skip) { aexp[i] = -1; atok[i] = -1; continue; }
             aexp[i] = e;
+            const int64_t flat = ldi(c.sorted, offlin(c.sorted, i));
+            const int64_t tok = flat < 0 ? -1 : (c.sorted_a ? i : flat / c.top_k);
+            atok[i] = (tok >= 0 && tok < AR) ? tok : -1;
+            if (atok[i] >= 0) used[atok[i]] = 1;
         }
     }
 
@@ -901,7 +903,7 @@ static int moe_codebook(const CbCall& c) {
     AVX_PARALLEL_FOR_IF(AR * K >= AVX_PAR_MIN)
     for (int64_t t = 0; t < AR; ++t) {
         if (!used[t]) continue;
-        cb_pack(c, t, K, ex[0].bits, apk + t * K, scratch_f32_b((size_t)K), path);
+        cb_pack(c, t, K, first_bits, apk + t * K, scratch_f32_b((size_t)K), path);
     }
 
     /* Zeros: every column of a dropped row (at or past off[0]), and each part's columns past a
@@ -956,7 +958,7 @@ static int moe_codebook(const CbCall& c) {
  * row per token, down reads one per (token, slot), and a meaning that depended on the extent would
  * be invisible to a checker that sizes the operand one way. */
 static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
-    const int n_opd = quant ? (ncls == 4 ? 13 : 9) : 5;
+    const int n_opd = quant ? (ncls == 4 ? 13 : ncls == 1 ? 7 : 9) : 5;
     if (!rad_args_have(a, n_opd)) return RAD_E_INVAL;
     const RadTensor* A = &a->t[0];
     const RadTensor* as_ = quant ? rad_arg_in(a, 1) : nullptr;
@@ -964,13 +966,16 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
     const RadTensor* ws_ = quant ? rad_arg_in(a, 3) : nullptr;
     const RadTensor* sorted = &a->t[quant ? 4 : 2];
     const RadTensor* off = &a->t[quant ? 5 : 3];
-    const RadTensor* Y = &a->t[quant ? (ncls == 4 ? 12 : 8) : 4];
+    const RadTensor* Y = &a->t[quant ? (ncls == 4 ? 12 : ncls == 1 ? 6 : 8) : 4];
     /* Quantised experts are split into tables by parity: expert e is entry e / 2 of class e % 2
-     * (for `moe_gemm_q_mod4`, entry e / 4 of class e % 4). The plain arm has one table. */
+     * (for `moe_gemm_q_mod4`, entry e / 4 of class e % 4; for `moe_gemm_q_sparse6`, one compact
+     * table omitting e % 6 == skip_mod6). The plain arm has one table. */
     const bool two = quant;
     const int  nc  = quant ? ncls : 1;
-    const RadTensor* W1 = two ? &a->t[6] : W;
-    const RadTensor* ws1_ = two ? rad_arg_in(a, 7) : nullptr;
+    const int  skip = quant && ncls == 1 ? (int)p_int(a, "skip_mod6", -1) : -1;
+    if (quant && ncls == 1 && (skip < 0 || skip > 5)) return RAD_E_SHAPE;
+    const RadTensor* W1 = (two && ncls != 1) ? &a->t[6] : W;
+    const RadTensor* ws1_ = (two && ncls != 1) ? rad_arg_in(a, 7) : nullptr;
     const RadTensor* Wq[4]  = { W, W1, quant && nc == 4 ? &a->t[8] : W,
                                 quant && nc == 4 ? &a->t[10] : W };
     const RadTensor* wsq[4] = { ws_, ws1_, quant && nc == 4 ? rad_arg_in(a, 9) : nullptr,
@@ -1002,7 +1007,8 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
         if (Nq[q] <= 0 || Kq[q] <= 0 || Nq[q] % parts) return RAD_E_SHAPE;
         if (Nq[q] > N) N = Nq[q];
         if (Kq[q] > K) K = Kq[q];
-        const int64_t neq = (n_expert + nc - 1 - q) / nc;
+        const int64_t neq = skip >= 0 ? n_expert - (n_expert + 5 - skip) / 6
+                                      : (n_expert + nc - 1 - q) / nc;
         if (neq > 0 && (Wq[q]->rank < 3 || Wq[q]->shape[0] < neq)) return RAD_E_SHAPE;
     }
     const int64_t T = numel(Y) / N;
@@ -1029,7 +1035,7 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
         for (int q = 0; q < 4; ++q) {
             c.Wq[q] = Wq[q]; c.wsq[q] = wsq[q]; c.Nq[q] = Nq[q]; c.Kq[q] = Kq[q];
         }
-        c.nc = nc; c.parts = parts; c.n_expert = n_expert; c.top_k = top_k;
+        c.nc = nc; c.skip = skip; c.parts = parts; c.n_expert = n_expert; c.top_k = top_k;
         c.N = N; c.K = K; c.T = T; c.AR = AR; c.y_rs = y_rs; c.y_cs = y_cs;
         c.sorted_a = sorted_a;
         c.ma = ma; c.SA = SA;
@@ -1060,10 +1066,11 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
      * any parallel region, since an OpenMP body cannot return. */
     bool fine_a = false;
     for (int64_t e = 0; e < n_expert; ++e) {
+        if (skip >= 0 && e % 6 == skip) continue;
         const int q = (int)(e % nc);
         const RadTensor* tw = Wq[q];
         const RadTensor* ts = wsq[q];
-        const int64_t ix = e / nc;
+        const int64_t ix = skip >= 0 ? e - (e + 5 - skip) / 6 : e / nc;
         const int64_t n = Nq[q], k = Kq[q];
         we[e] = expert_entry(tw, ix);
         if (!we[e].data) return RAD_E_STRIDE;
@@ -1107,6 +1114,7 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
         for (int64_t i = 0; i < T; ++i) {
             if (i < row_lo || i >= row_hi) { aexp[i] = -1; continue; }
             while (e + 1 < n_expert && ldi(off, offlin(off, e + 1)) <= i) ++e;
+            if (skip >= 0 && e % 6 == skip) { aexp[i] = -1; atok[i] = -1; continue; }
             aexp[i] = e;
         }
     }
@@ -1206,6 +1214,7 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
 AVX_KERNEL(moe_gemm)   { return moe_gemm_impl(a, false); }
 AVX_KERNEL(moe_gemm_q) { return moe_gemm_impl(a, true); }
 AVX_KERNEL(moe_gemm_q_mod4) { return moe_gemm_impl(a, true, 4); }
+AVX_KERNEL(moe_gemm_q_sparse6) { return moe_gemm_impl(a, true, 1); }
 
 /* ------------------------------------------------------------------ moe_gather */
 /* y[t] = sum over the token's slots of expert_w[t, j] * y_expert[position of (t, j)], summed in

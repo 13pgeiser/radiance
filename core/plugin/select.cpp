@@ -131,8 +131,9 @@ const KernelRow* Registry::select(std::string_view op, const Geometry& g, int do
         record_winner(*best, derived_keys, t);
     } else if (!rows) {
         const std::string did = near_miss(op);
+        const bool hint = !did.empty() && did != t.op;
         t.reason = fmt("no loaded kernel plugin implements op '%s'%s", t.op.c_str(),
-                       did.empty() ? "" : fmt("; did you mean '%s'?", did.c_str()).c_str());
+                       hint ? fmt("; did you mean '%s'?", did.c_str()).c_str() : "");
     } else if (misses.empty()) {
         t.reason = fmt("no %s kernel for op '%s' in any plugin", domain_name(domain), t.op.c_str());
     } else {
@@ -478,6 +479,40 @@ std::string Registry::selection_table() const {
     return out;
 }
 
+std::shared_ptr<const ResolvedPluginOptions> Registry::resolved_options_() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!options_) {
+        std::vector<PluginOptionSchema> declared;
+        for (const Plugin& p : set_->plugins) declared.push_back({ p.name, p.options });
+        auto d = std::make_shared<ResolvedPluginOptions>();
+        resolve_plugin_options(declared, {}, d.get());
+        options_ = std::move(d);
+    }
+    return options_;
+}
+
+/* See registry.h: scratch_size. */
+int64_t Registry::scratch_size(const Resolved& r, int rank, int world_size) {
+    if (!r.row || !r.row->info) return RAD_E_INVAL;
+    const RadKernelInfo* k = r.row->info;
+    if (!k->scratch) return 0;
+
+    std::shared_ptr<const ResolvedPluginOptions> opts = resolved_options_();
+    const Geometry* g = &r.geom;
+    Geometry ext;
+    if (opts->of(r.row->plugin)) {
+        ext = r.geom;
+        opts->add_to(r.row->plugin, &ext);
+        g = &ext;
+    }
+    RadArgs a{};
+    a.p          = g->params();
+    a.n_p        = g->n_params();
+    a.rank       = rank;
+    a.world_size = world_size;
+    return k->scratch(&a);
+}
+
 /* ------------------------------------------------------------------ instances */
 /* See registry.h: init_instance. */
 int Registry::init_instance(Resolved& r, int rank, int world_size) {
@@ -494,18 +529,7 @@ int Registry::init_instance(Resolved& r, int rank, int world_size) {
      * defaults. The extended copy lives as long as the instance, as the frozen geometry does, since
      * an init may keep pointers into what it was handed. */
     const Geometry* g = &r.geom;
-    std::shared_ptr<const ResolvedPluginOptions> opts;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (!options_) {
-            std::vector<PluginOptionSchema> declared;
-            for (const Plugin& p : set_->plugins) declared.push_back({ p.name, p.options });
-            auto d = std::make_shared<ResolvedPluginOptions>();
-            resolve_plugin_options(declared, {}, d.get());
-            options_ = std::move(d);
-        }
-        opts = options_;
-    }
+    std::shared_ptr<const ResolvedPluginOptions> opts = resolved_options_();
     if (tp_group_ >= 0 || ar_windowed_ || opts->of(r.row->plugin)) {
         std::lock_guard<std::mutex> lk(mu_);
         init_geoms_.push_back(r.geom);

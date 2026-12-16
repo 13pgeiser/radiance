@@ -4,14 +4,20 @@
  * its row-piece maps). */
 #include "iface.h"
 #include "format/checkpoint.h"
+#include "format/quantise.h"
+#include "format/recipe.h"
 #include "mm/processor.h"
+#include "plugin/registry.h"
 #include "text/tokenizer.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <fstream>
 #include <map>
+#include <sstream>
 #include <sys/stat.h>
 #include <tuple>
 #include <unistd.h>
@@ -63,12 +69,12 @@ struct VisionJob {
     int64_t index = -1;
 };
 
-int copy_vocab(RadWriter& writer, const RadFile& base, bool aux) {
+int copy_vocab(RadWriter& writer, const RadFile& base, bool aux, const char* tag = "--add-vision") {
     const VocabSection section = aux ? base.aux_vocab() : base.vocab();
     if (!section) return RAD_OK;
     if (section.h->flags & ~uint64_t(RAD_VOCAB_IGNORE_MERGES)) {
-        RAD_ERR("--add-vision: the container's %svocabulary carries flags 0x%llx this tool "
-                "does not copy", aux ? "auxiliary " : "", (unsigned long long)section.h->flags);
+        RAD_ERR("%s: the container's %svocabulary carries flags 0x%llx this tool "
+                "does not copy", tag, aux ? "auxiliary " : "", (unsigned long long)section.h->flags);
         return RAD_E_UNSUPPORTED;
     }
     VocabBuild vocab;
@@ -374,6 +380,355 @@ int rad_add_vision(const std::string& base_path, const std::string& input,
         return RAD_E_IO;
     }
     RAD_INFO("--add-vision: wrote %s", out.c_str());
+    return RAD_OK;
+}
+
+int rad_replace_draft(const std::string& base_path, const std::string& draft_dir,
+                      const std::string& recipe_file, const std::string& out,
+                      const std::string& home, const std::vector<std::string>& hierarchy,
+                      bool plan_only) {
+    struct stat st{};
+    if (::lstat(out.c_str(), &st) == 0 || errno != ENOENT) {
+        RAD_ERR("%s: --replace-draft requires a new output path", out.c_str());
+        return RAD_E_INVAL;
+    }
+    RadFile base;
+    RAD_TRY(base.open(base_path.c_str()));
+    const RadFileHeader& h = base.header();
+    if (!base.vocab()) {
+        RAD_ERR("--replace-draft requires a container with its vocabulary");
+        return RAD_E_UNSUPPORTED;
+    }
+
+    MetaOwn meta;
+    meta.arch  = base.str(h.arch_id);
+    meta.name  = base.str(h.model_name);
+    meta.quant = base.str(h.quant);
+    base.get_i("n_layers",        &meta.m.n_layers);
+    base.get_i("n_embd",          &meta.m.n_embd);
+    base.get_i("n_head",          &meta.m.n_head);
+    base.get_i("n_head_kv",       &meta.m.n_head_kv);
+    base.get_i("head_dim",        &meta.m.head_dim);
+    base.get_i("n_ff",            &meta.m.n_ff);
+    base.get_i("n_vocab",         &meta.m.n_vocab);
+    base.get_i("n_expert",        &meta.m.n_expert);
+    base.get_i("n_ctx_train",     &meta.m.n_ctx_train);
+    base.get_i("n_expert_used",   &meta.m.n_expert_used);
+    base.get_i("n_expert_shared", &meta.m.n_expert_shared);
+    double fval = 0;
+    if (base.get_f("rms_eps",    &fval)) meta.m.rms_eps    = (float)fval;
+    if (base.get_f("rope_theta", &fval)) meta.m.rope_theta = (float)fval;
+    for (int64_t i = 0; i < base.meta_count(); ++i) {
+        const RadFileKV& kv = base.meta_at(i);
+        const char* key = base.str(kv.key);
+        if (kv.type != RAD_P_STR && kv.type != RAD_P_INT && kv.type != RAD_KV_F64) {
+            RAD_ERR("--replace-draft: cannot preserve the unknown metadata type of '%s'", key);
+            return RAD_E_FORMAT;
+        }
+        if (std::strncmp(key, "draft.", 6) == 0) continue;
+        meta.kv(key, meta_value(base, kv));
+    }
+
+    Checkpoint ck;
+    RAD_TRY(ck.add_draft(draft_dir, "draft."));
+    const MetaOwn& dmeta = ck.meta();
+    for (size_t i = 0; i < dmeta.keys.size(); ++i) {
+        if (dmeta.keys[i].starts_with("draft."))
+            meta.set(dmeta.keys[i], dmeta.vals[i]);
+    }
+    meta.finish();
+
+    LoadedPlugins plugins;
+    RAD_TRY(rad_tools_load_plugins(home, hierarchy, meta.arch, meta.quant, &plugins));
+    Registry& reg = rad_tools_registry();
+
+    const std::string base_recipe = base.str(h.recipe);
+    std::string rtext;
+    std::string rorigin = "base container recipe";
+    if (!recipe_file.empty()) {
+        std::ifstream rf(recipe_file);
+        if (!rf) {
+            RAD_ERR("--replace-draft: cannot read recipe '%s'", recipe_file.c_str());
+            return RAD_E_IO;
+        }
+        std::ostringstream ss;
+        ss << rf.rdbuf();
+        rtext = ss.str();
+        rorigin = recipe_file;
+    } else {
+        rtext = base_recipe;
+    }
+
+    Recipe recipe;
+    std::string why;
+    if (!rtext.empty() && recipe.add_text(rtext, rorigin, &why) < 0) {
+        RAD_ERR("--replace-draft: %s", why.c_str());
+        return RAD_E_FORMAT;
+    }
+    std::deque<CompiledRule> compiled;
+    std::map<const RecipeRule*, const CompiledRule*> by_rule;
+    for (const RecipeRule& r : recipe.rules()) {
+        if (r.quantizer == kImportRule || is_rank_pattern(r.pattern)) continue;
+        compiled.emplace_back();
+        if (compiled.back().build(r, reg, &why) < 0) {
+            RAD_ERR("--replace-draft: %s", why.c_str());
+            return RAD_E_INVAL;
+        }
+        by_rule[&r] = &compiled.back();
+    }
+
+    RadArchProbe probe{};
+    RAD_TRY(rad_tools_probe(plugins, meta.m, &probe));
+    RadBuildCtx ctx{};
+    ctx.world_size = 1;
+    ctx.max_tok = 2048;
+    ctx.max_seqs = 1;
+    ctx.max_ctx = meta.m.n_ctx_train > 0 ? meta.m.n_ctx_train : 32768;
+    ctx.max_spec = probe.draft_depth > 0 ? probe.draft_depth : 8;
+    ctx.kv_dtype = RAD_I8;
+    if (probe.enc_merge > 0 &&
+        (rad_meta_geti(&meta.m, "vision_config.patch_size", 0) > 0 ||
+         rad_meta_geti(&meta.m, "vision_config.image_size", 0) > 0)) {
+        ctx.max_enc_patches = 16384 - 16384 % probe.enc_merge;
+    }
+    ctx.scope = "";
+
+    struct DraftLogical {
+        CkptWeight cw;
+        RadEncoding enc{};
+        const CompiledRule* rule = nullptr;
+        bool declared = false;
+        int32_t layer = -1, expert = -1, slot = 0;
+    };
+    auto is_new_draft = [](const std::string& n) {
+        return n.starts_with("dflash.") && n != "dflash.draft_head.weight";
+    };
+    const auto stored = rad_container_sources(base);
+    std::map<std::string, DraftLogical> dplan;
+    auto provide = [&](const std::string& name, const Program& p, WeightSource* ws) -> int {
+        if (!is_new_draft(name)) return stored(name, p, ws);
+        auto it = dplan.find(name);
+        if (it == dplan.end()) {
+            DraftLogical dl;
+            std::string err;
+            const int rc = ckpt_resolve(ck, p, name, false, &dl.cw, &err);
+            if (rc < 0) {
+                RAD_ERR("--replace-draft: %s: %s", name.c_str(), err.c_str());
+                return rc;
+            }
+            const RecipeRule* rr = recipe.match(name);
+            auto bit = rr ? by_rule.find(rr) : by_rule.end();
+            if (bit != by_rule.end()) {
+                dl.rule = bit->second;
+                RadQuantWeight qw{};
+                qw.name = name.c_str();
+                qw.rank = dl.cw.rank;
+                std::copy_n(dl.cw.shape, RAD_MAX_RANK, qw.shape);
+                qw.rows = dl.cw.rows;
+                qw.cols = dl.cw.cols;
+                const int qrc = dl.rule->q->encoding(dl.rule->params.data(),
+                                                     (int)dl.rule->params.size(), &qw, &dl.enc);
+                if (qrc == RAD_E_UNSUPPORTED && dl.cw.trivial) {
+                    dl.rule = nullptr;
+                    dl.enc = dl.cw.enc;
+                } else if (qrc != RAD_OK) {
+                    RAD_ERR("--replace-draft: %s (%s): %s", name.c_str(),
+                            dl.rule->q->name, rad_strerror(qrc));
+                    return qrc;
+                }
+            } else {
+                if (!dl.cw.trivial) {
+                    RAD_ERR("--replace-draft: '%s' is non-trivial and matches no recipe rule",
+                            name.c_str());
+                    return RAD_E_UNSUPPORTED;
+                }
+                dl.enc = dl.cw.enc;
+            }
+            it = dplan.emplace(name, std::move(dl)).first;
+        }
+        ws->enc = it->second.enc;
+        ws->rank = it->second.cw.rank;
+        std::copy_n(it->second.cw.shape, RAD_MAX_RANK, ws->shape);
+        return RAD_OK;
+    };
+
+    Program prog;
+    RAD_TRY(rad_tools_declare(plugins, meta.m, ctx, &prog, {}, nullptr, provide, false));
+    for (size_t i = 1; i < prog.ops.size(); ++i) {
+        const OpInfo& op = prog.ops[i];
+        if (std::none_of(op.bands.begin(), op.bands.end(), [](const Band& b) {
+                return b.dom[RAD_DOMAIN_HOST] || b.dom[RAD_DOMAIN_DEVICE];
+            })) {
+            RAD_ERR("--replace-draft: no kernel resolved for '%s'", op.op.c_str());
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+
+    struct DraftJob {
+        RadWriter::Weight weight;
+        const RadFileEntry* base = nullptr;
+        const DraftLogical* draft = nullptr;
+        int64_t index = -1;
+    };
+    std::vector<DraftJob> jobs;
+    int64_t kept_count = 0;
+    for (int64_t i = 0; i < base.entry_count(); ++i) {
+        const RadFileEntry& e = base.entry(i);
+        std::string nm = base.str(e.name);
+        if (is_new_draft(nm)) continue;
+        RadWriter::Weight w{nm, base.str(e.quantizer), base.str(e.options),
+                            base.encoding(e), e.rank};
+        std::copy_n(e.shape, RAD_MAX_RANK, w.shape);
+        w.layer = e.layer; w.expert = e.expert; w.slot = e.slot;
+        jobs.push_back({std::move(w), &e, nullptr, -1});
+        ++kept_count;
+    }
+    int64_t draft_count = 0;
+    for (size_t i = 1; i < prog.weights.size(); ++i) {
+        const WeightInfo& w = prog.weights[i];
+        if (!is_new_draft(w.source)) continue;
+        auto it = dplan.find(w.source);
+        if (it == dplan.end()) return RAD_E_NOTFOUND;
+        DraftLogical& dl = it->second;
+        if (!w.enc_known || !rad_enc_equal(&w.enc, &dl.enc)) {
+            RAD_ERR("--replace-draft: '%s' was declared over an encoding of '%s' other than the "
+                    "one planned for it", w.name.c_str(), w.source.c_str());
+            return RAD_E_SHAPE;
+        }
+        const auto& g = w.decl.group;
+        if (dl.declared) {
+            if (dl.layer != g.layer || dl.expert != g.expert || dl.slot != g.slot) {
+                RAD_ERR("--replace-draft: '%s' puts '%s' in a different movement group",
+                        w.name.c_str(), w.source.c_str());
+                return RAD_E_FORMAT;
+            }
+            continue;
+        }
+        dl.declared = true;
+        dl.layer = g.layer; dl.expert = g.expert; dl.slot = g.slot;
+        std::string qname = dl.rule ? dl.rule->rule->quantizer : "";
+        std::string qopts = dl.rule ? dl.rule->rule->options_text() : "";
+        RadWriter::Weight nw{w.source, qname, qopts, dl.enc, dl.cw.rank};
+        std::copy_n(dl.cw.shape, RAD_MAX_RANK, nw.shape);
+        nw.layer = g.layer; nw.expert = g.expert; nw.slot = g.slot;
+        jobs.push_back({std::move(nw), nullptr, &dl, -1});
+        ++draft_count;
+    }
+    if (draft_count == 0) {
+        RAD_ERR("--replace-draft: architecture declared no DFlash2 weights for '%s'",
+                draft_dir.c_str());
+        return RAD_E_UNSUPPORTED;
+    }
+    RAD_INFO("--replace-draft: keeping %lld base weights (preserving draft_head), "
+             "replacing %lld DFlash2 weights from %s",
+             (long long)kept_count, (long long)draft_count, draft_dir.c_str());
+    if (plan_only) return RAD_OK;
+
+    std::sort(jobs.begin(), jobs.end(), [](const DraftJob& a, const DraftJob& b) {
+        const auto key = [](const RadWriter::Weight& w) {
+            return std::make_tuple(w.layer < 0 ? -1 : w.layer, w.expert, w.slot, w.name);
+        };
+        return key(a.weight) < key(b.weight);
+    });
+
+    PendingOutput pending;
+    RAD_TRY(pending.begin(out));
+    RadWriter writer;
+    RAD_TRY(writer.begin(pending.path.c_str()));
+    writer.set_arch(meta.arch);
+    writer.set_model_name(meta.name);
+    writer.set_quant(meta.quant);
+    writer.set_recipe(base_recipe.empty() ? rtext : base_recipe);
+    writer.set_created_by(base.str(h.created_by));
+    for (int64_t i = 0; i < base.meta_count(); ++i) {
+        const RadFileKV& kv = base.meta_at(i);
+        const char* key = base.str(kv.key);
+        if (std::strncmp(key, "draft.", 6) == 0) continue;
+        if (kv.type == RAD_P_INT) writer.meta_i(key, kv.v.i);
+        else if (kv.type == RAD_KV_F64) writer.meta_f(key, kv.v.f);
+        else writer.meta_s(key, base.str(kv.v.s));
+    }
+    for (size_t i = 0; i < dmeta.keys.size(); ++i) {
+        if (dmeta.keys[i].starts_with("draft."))
+            writer.meta_s(dmeta.keys[i], dmeta.vals[i]);
+    }
+    for (int64_t i = 0; i < base.profile_count(); ++i) {
+        const RadFileProfile& p = base.profile()[i];
+        writer.add_profile(p.layer, p.expert, p.share);
+    }
+    RAD_TRY(copy_vocab(writer, base, false, "--replace-draft"));
+    RAD_TRY(copy_vocab(writer, base, true, "--replace-draft"));
+    for (DraftJob& job : jobs) {
+        job.index = writer.add_weight(job.weight);
+        if (job.index < 0) return (int)job.index;
+    }
+    RAD_TRY(writer.seal());
+
+    constexpr int64_t chunk = 4 << 20;
+    std::vector<uint8_t> buf((size_t)chunk);
+    for (const DraftJob& job : jobs) {
+        if (job.base) {
+            for (uint32_t k = 0; k < job.base->n_planes; ++k) {
+                const RadFilePlane& plane = base.plane(*job.base, (int)k);
+                if (writer.plane_bytes(job.index, (int)k) != (int64_t)plane.bytes)
+                    return RAD_E_FORMAT;
+                for (int64_t off = 0; off < (int64_t)plane.bytes; off += chunk) {
+                    const int64_t n = std::min(chunk, (int64_t)plane.bytes - off);
+                    RAD_TRY(base.read_at(buf.data(), n, plane.offset + off));
+                    RAD_TRY(writer.write_plane(job.index, (int)k, off, buf.data(), n));
+                }
+                base.drop_range(plane.offset, plane.bytes);
+            }
+        } else {
+            const DraftLogical& dl = *job.draft;
+            if (!dl.rule) {
+                for (int k = 0; k < dl.enc.n_planes; ++k) {
+                    int64_t pr = 0, pc = 0;
+                    rad_enc_plane_dims(&dl.enc.plane[k], dl.cw.rows, dl.cw.cols, &pr, &pc);
+                    const int64_t rb = rad_enc_row_bytes(dl.enc.plane[k].dtype, pc);
+                    const int64_t step = std::max<int64_t>(1, chunk / std::max<int64_t>(rb, 1));
+                    for (int64_t r0 = 0; r0 < pr; r0 += step) {
+                        const int64_t nr = std::min(step, pr - r0);
+                        buf.resize((size_t)std::max(chunk, nr * rb));
+                        RAD_TRY(ckpt_plane_rows(dl.cw, k, r0, nr, buf.data(), &why));
+                        RAD_TRY(writer.write_plane(job.index, k, r0 * rb, buf.data(), nr * rb));
+                    }
+                }
+            } else {
+                RadQuantWeight qw{};
+                qw.name = job.weight.name.c_str();
+                qw.rank = dl.cw.rank;
+                std::copy_n(dl.cw.shape, RAD_MAX_RANK, qw.shape);
+                qw.rows = dl.cw.rows;
+                qw.cols = dl.cw.cols;
+                qw.layer = dl.layer;
+                qw.expert = dl.expert;
+                QuantIo io;
+                io.read = [&](int64_t r0, int64_t n, float* out_f, std::string* w1) {
+                    return ckpt_rows_f32(dl.cw, r0, n, out_f, w1);
+                };
+                io.write = [&](int k, int64_t off, const void* data, int64_t bytes) {
+                    return writer.write_plane(job.index, k, off, data, bytes);
+                };
+                const int st = quantise_weight(*dl.rule->q, dl.rule->params.data(),
+                                               (int)dl.rule->params.size(), qw, dl.enc,
+                                               kQuantBandBytes, io, &why);
+                if (st != RAD_OK) {
+                    RAD_ERR("--replace-draft: '%s': %s", job.weight.name.c_str(), why.c_str());
+                    return st;
+                }
+            }
+        }
+    }
+    RAD_TRY(writer.finish());
+    RadFile result;
+    RAD_TRY(result.open(pending.path.c_str()));
+    if (result.entry_count() != (int64_t)jobs.size()) return RAD_E_FORMAT;
+    if (::link(pending.path.c_str(), out.c_str()) != 0) {
+        RAD_ERR("%s: cannot publish a new container: %s", out.c_str(), std::strerror(errno));
+        return RAD_E_IO;
+    }
+    RAD_INFO("--replace-draft: wrote %s", out.c_str());
     return RAD_OK;
 }
 

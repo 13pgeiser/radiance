@@ -105,6 +105,21 @@ libref's hooks store, and a selection the `dtype` does not name is refused at de
 `RAD_E_DTYPE`, as libref refuses it. At launch both libraries refuse with `RAD_E_DTYPE` a joined
 form of other planes, plain and codebook experts in one call, and a joined scale beside plain codes.
 
+`gemm_nt_q` reads packed column trellises for `i8a8h` with `fwht128` (including IQ4R).
+The activation is already rotated. Each 128-column group uses a bf16 scale, an f32 row scale
+times `scale.col`, or an E4M3 scale times `scale.1` rounded to bf16. A tile starting in the
+middle of a run reads the preceding codes from that run. At its start they wrap from the end
+of the same run, including a short final run. Scales shared across multiple rows
+(`tcq_rb > 1`) and separately rotated parts are refused.
+
+For u4, u5 and u6 MAD, AVX2 advances 32 columns at once. The AVX-512 level checks for VNNI
+at runtime and advances 64 columns with it, falling back to the 32-column path without it.
+For one token the fast path multiplies the four MAD bytes directly by the activation and
+subtracts `126 * sum(x)` once per group. For prefill it reuses a decoded panel across tokens.
+The VNNI panel dot flips each weight's sign bit to make it unsigned and subtracts the
+corresponding `128 * sum(x)`. Other code widths and literal tables use the stored table.
+The u4 stream stays packed at four bits per code throughout.
+
 Two things are deliberately narrower than libref and say so at the call site:
 
 - **`all_reduce` / `all_gather` serve world size 1** and refuse anything wider by name. libref's
@@ -640,6 +655,13 @@ product rounded before its add. Its coarse branch is held to the tolerance. `att
 per (head, query tile), 64 keys of a visible tile packed at a time for broadcast products and an
 online softmax, as `attn_prefix_self`'s f32 form; a prefix query tile sees every tile, so the tasks
 are scheduled dynamically.
+
+FlashVSR+'s block-sparse attention adds two (`avx_block_sparse.cpp`). `attn_block_select`'s mask is
+libref's bit for bit, since one block more or less changes what a whole query block sees: each
+logit's dot runs over the head in libref's order with the vector lanes across key blocks and every
+product rounded before its add, and the softmax and per-head threshold are libref's step for step.
+`attn_block_sparse` is one task per (query block, head): the kept blocks' keys and values are widened
+once, then each query row takes vector dots, a two-pass softmax and P V, held to the tolerance.
 
 Its latent upscaler adds six (`avx_video.cpp`). `conv3d_ndhwc` is GEMMs over bands of patch rows, as
 `conv2d_nhwc`: the weight re-laid once a launch as `[cout][dt][kh][kw][cin]`, an output voxel's

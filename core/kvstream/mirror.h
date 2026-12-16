@@ -9,6 +9,7 @@
 #pragma once
 #include "mem/pools.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <vector>
@@ -44,7 +45,11 @@ class KVStreamStore {
 public:
     using Map = RadKVStream;
 
-    KVStreamStore() = default;
+    KVStreamStore() {
+        for (auto& x : cov_gate_)  x.store(0, std::memory_order_relaxed);
+        for (auto& x : cov_ident_) x.store(1, std::memory_order_relaxed);
+        for (auto& x : cov_pr_)    x.store(0, std::memory_order_relaxed);
+    }
     ~KVStreamStore();
 
     /* The tokens of `group`'s context its device pool backs; 0 (the default) is all of it. Only the
@@ -97,6 +102,18 @@ public:
 
     KVStreamStats stats(const std::vector<KVGroupPlan>& plans) const;
 
+    /* Covered mode (docs/KV-STREAMING.md §3.10), per-group host verdicts: gate (opened by an
+     * identity hand-off fill, closed when a trunk stage pass builds or a draft stage pass runs),
+     * identity latch (broken by a past-ring resolve with misses, healed by an identity hand-off),
+     * and per-step-parity past-ring observation (ordered against look-ahead build). */
+    void set_covered_gate(int32_t group, bool open) const;
+    bool covered_gate(int32_t group) const;
+    bool identity_intact(int32_t group) const;
+    void reset_identity(int32_t group) const;
+    void note_stream_past_ring(int32_t group, int step_parity, bool past) const;
+    bool stream_past_ring(int32_t group, int step_parity) const;
+    void break_identity(int32_t group);
+
     /* Charged by the engine, which reads the resolve's counters where a step has drained. Atomic
      * (relaxed): stats() is also read by the dashboard's snapshot on an HTTP thread while a step
      * may be in flight; only the values carry meaning, not their order. */
@@ -112,6 +129,10 @@ private:
     MemAllocator*         host_alloc_ = nullptr; /* allocator that backed maps_[].host */
     std::atomic<uint64_t> misses_{0};         /* note_traffic() */
     std::atomic<uint64_t> bytes_in_{0};
+    static constexpr size_t kCovMaxGroups = 32;
+    mutable std::array<std::atomic<uint8_t>, kCovMaxGroups>     cov_gate_;  /* by group handle: 1 after identity hand-off fill */
+    mutable std::array<std::atomic<uint8_t>, kCovMaxGroups>     cov_ident_; /* by group handle: 1 while ring identity intact */
+    mutable std::array<std::atomic<uint8_t>, kCovMaxGroups * 2> cov_pr_;    /* [group*2 + (step&1)]: 1 when step went past ring */
 };
 
 }  /* namespace rad */

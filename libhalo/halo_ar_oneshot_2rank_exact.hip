@@ -25,13 +25,15 @@
 #include <hip/hip_bf16.h>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <stdexcept>
 #include <string>
 
 #define HALO_AR_SPIN_MAX 4000000000ULL
 #define HALO_AR_MAX_BLOCKS 512
-#define HIPOK(e) do { hipError_t _e = (e); if (_e != hipSuccess) \
-    throw std::runtime_error(std::string("hip: ") + hipGetErrorString(_e)); } while (0)
+#define HIPOK(e) do { hipError_t _e = (e); if (_e == hipErrorOutOfMemory) throw std::bad_alloc(); \
+    if (_e != hipSuccess) \
+        throw std::runtime_error(std::string("hip: ") + hipGetErrorString(_e)); } while (0)
 
 __device__ __forceinline__ void store_sys_rel(unsigned int* p, unsigned int v) {
   __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -343,14 +345,16 @@ long halo_ar_ipc_alloc(long size, int finegrained, char* out_handle, int* out_le
   // The handle is for an out-of-process peer. libhalo's ranks are threads of one process and share
   // the pointer itself (halo_ar_entry.hip), so a refused export is not fatal: beside another engine
   // on the same cards hipIpcGetMemHandle answers invalid argument while the allocation is fine.
-  hipIpcMemHandle_t h;
-  if (hipIpcGetMemHandle(&h, p) == hipSuccess) {
-    std::memcpy(out_handle, &h, sizeof(h));
-    *out_len = (int)sizeof(h);
-  } else {
-    (void)hipGetLastError();
-    std::memset(out_handle, 0, HALO_AR_HANDLE_BYTES);
-    *out_len = 0;
+  if (out_handle && out_len) {
+    hipIpcMemHandle_t h;
+    if (hipIpcGetMemHandle(&h, p) == hipSuccess) {
+      std::memcpy(out_handle, &h, sizeof(h));
+      *out_len = (int)sizeof(h);
+    } else {
+      (void)hipGetLastError();
+      std::memset(out_handle, 0, HALO_AR_HANDLE_BYTES);
+      *out_len = 0;
+    }
   }
   return (long)p;
 }

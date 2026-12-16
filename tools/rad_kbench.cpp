@@ -28,6 +28,7 @@
 #include "kfixture.h"
 #include "opshapes.h"
 #include "format/encoding.h"
+#include "rad_host_common.h"
 
 #include "rad_device.h"
 #include "sample/sampler.h"
@@ -1476,6 +1477,15 @@ bool Replay::draw_case(const KfCase& c, std::vector<Drawn>* in, std::string* why
         kf_draw(c.opd, k, c.m, vocab_rows, kf_operand_seed(c.seed, (int)k), bytes.get());
         out.bytes = bytes;
     }
+    /* Inputs derived from others, as the recorder derived them (kf_derive). */
+    const Geometry g = case_geometry(c);
+    for (const KfDerived& d : kf_derived_inputs(reg_->schema(c.op), c.opd)) {
+        const Drawn& src = (*in)[d.from];
+        Drawn& dst = (*in)[d.k];
+        if (!src.bytes || !dst.bytes) continue;
+        auto bytes = std::make_shared<Bytes>(*dst.bytes);
+        if (kf_derive(d, c.opd, g, src.bytes->data(), bytes->data())) dst.bytes = bytes;
+    }
     return true;
 }
 
@@ -1767,6 +1777,18 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
             mine = cached[ci++];
         } else {
             PhaseTimer pt(&ph_, kb::PH_COMPARE);
+            /* group_norm's `stats` holds groups * (2 + 3 * 1024) f32 where only stats[0 .. 2*groups)
+             * (mean, rstd) are outputs and the tail is per-part device scratch left untouched by
+             * libref. Restore the scratch tail from the drawn input so comparison covers outputs only. */
+            if (c.op == "group_norm" && std::strcmp(name_of(k), "stats") == 0 && in[k].bytes) {
+                long long groups = 0;
+                if (g.get_i("groups", &groups) && groups > 0) {
+                    const size_t head = (size_t)(2 * groups) * (size_t)rad_dtype_bytes(d.dtype, 1);
+                    const Bytes& src = *in[k].bytes;
+                    if (own[k].size() == src.size() && head < own[k].size())
+                        std::memcpy(own[k].data() + head, src.data() + head, own[k].size() - head);
+                }
+            }
             std::vector<float> got;
             rad_widen(own[k].data(), d.dtype, d.ref_n, &got);
             if ((int64_t)got.size() < d.ref_n) continue;
@@ -1937,6 +1959,21 @@ int Replay::record_case(const KfCase& base, KfCase* out, std::string* why) {
         if (d.absent || !in[k].bytes) continue;
         t[k] = host_tensor(d, in[k].bytes->data());
         const int role = schema->operands[k].role;
+        if (role == RAD_OPD_WEIGHT || role == RAD_OPD_WTAB) {
+            Bytes laid;
+            const bool ok = role == RAD_OPD_WEIGHT
+                                ? lay_out(base, k, schema, run, in[k], &laid, &t[k])
+                                : lay_out_table(base, k, schema, run, &laid, &t[k]);
+            if (!ok) {
+                *why = std::string(run.row->info->name) + " refused operand layout";
+                return RAD_E_STATE;
+            }
+            if (!laid.empty()) {
+                own[k].swap(laid);
+                t[k].data = own[k].data();
+            }
+            continue;
+        }
         if (role == RAD_OPD_OUT || role == RAD_OPD_INOUT) {
             own[k] = *in[k].bytes;
             t[k].data = own[k].data();
@@ -2195,7 +2232,20 @@ int Replay::finish() {
                                 path.c_str());
                     continue;
                 }
-                const kb::Ratchet r = kb::ratchet(listed, cv.reached, cv.unknown);
+                std::set<std::string> reached = cv.reached;
+                std::set<std::string> unknown = cv.unknown;
+                /* Rows migrated from a device library to libgeneric remain covered on the device
+                 * when libgeneric reached them for the same fixture. */
+                if (lib != "libgeneric" && lib != "libavx" && lib != "libref") {
+                    const auto git = cov_[fi].find("libgeneric");
+                    if (git != cov_[fi].end()) {
+                        for (const std::string& row : listed) {
+                            if (git->second.reached.count(row)) reached.insert(row);
+                            if (git->second.unknown.count(row)) unknown.insert(row);
+                        }
+                    }
+                }
+                const kb::Ratchet r = kb::ratchet(listed, reached, unknown);
                 for (const std::string& s : r.lost)
                     std::printf("coverage: %s/%s is no longer reached by %s\n", lib.c_str(),
                                 s.c_str(), o_.fixtures[fi].c_str());
@@ -2287,6 +2337,12 @@ void usage() {
         "                     is checked at this bound. Attention is swept over context depth as\n"
         "                     well as query length, which covers the block table, the KV split\n"
         "                     and the window.\n"
+        "      --world N --rank R  with -m: declare as rank R of an N-way tensor-parallel\n"
+        "                     engine (default 1 and 0). Collectives need peer ranks, so this\n"
+        "                     is for --graph: a card family's coverage of a TP graph it has\n"
+        "                     too few cards to serve\n"
+        "      --graph FILE   with -m: write the declared graph (what --debug-graph prints)\n"
+        "                     to FILE and stop, checking nothing\n"
         "      --home DIR     $RADIANCE_HOME\n"
         "      --kernels A:B  the kernel libraries to load, first wins; default every "
         "library found\n"
@@ -2391,6 +2447,9 @@ int main(int argc, char** argv) {
      * depth is allocated per case (67 MB for the 27B at 16384). The sweep takes 2048 and 16384:
      * one past the window where the block table rebases, one well past it. */
     int64_t  max_ctx_flag = 0;
+    /* --world / --rank: the tensor-parallel place declare runs at; --graph: dump and stop. */
+    int      tp_world = 1, tp_rank = 0;
+    std::string graph_path;
     int      kv_dtype = RAD_DT_INVALID;
     int64_t  sweep_max_ctx = 16384;
     /* --record writes a fixture; with no model and no --record the tool replays one. */
@@ -2487,6 +2546,9 @@ int main(int argc, char** argv) {
         }
         else if (a == "--max-tok") max_tok = rint("--max-tok", 1);
         else if (a == "--max-ctx") max_ctx_flag = rint("--max-ctx", 0);
+        else if (a == "--world") tp_world = (int)rint("--world", 1);
+        else if (a == "--rank") tp_rank = (int)rint("--rank", 0);
+        else if (a == "--graph") graph_path = next("--graph");
         else if (a == "--mm-max-patches") mm_max_patches = rint("--mm-max-patches", 0);
         else if (a == "--max-bytes") max_case_bytes = rint("--max-bytes", 1) << 20;
         else if (a == "--bench-flush") { topts.footprint = rint("--bench-flush", 0) << 20; bench = true; }
@@ -2626,7 +2688,16 @@ int main(int argc, char** argv) {
      * ...) are checked; max_spec 0 would leave them out. The default depth is the plugin's
      * (rad_arch_probe), as in the engine and rad-tune, so the checked graph is the served one. */
     RadBuildCtx ctx{};
-    ctx.rank = 0; ctx.world_size = 1; ctx.max_tok = max_tok;
+    if (tp_rank >= tp_world) {
+        std::fprintf(stderr, "rad-kbench: --rank %d is not below --world %d\n", tp_rank, tp_world);
+        return 2;
+    }
+    if (tp_world > 1 && graph_path.empty()) {
+        std::fprintf(stderr, "rad-kbench: --world > 1 declares a rank whose collectives have no "
+                             "peers; use it with --graph\n");
+        return 2;
+    }
+    ctx.rank = tp_rank; ctx.world_size = tp_world; ctx.max_tok = max_tok;
     RadArchProbe probe{};
     (void)rad_tools_probe(plugins, meta, &probe);
     ctx.max_spec = n_spec >= 0 ? n_spec : probe.draft_depth;
@@ -2675,10 +2746,24 @@ int main(int argc, char** argv) {
         return RAD_OK;
     };
 
+    /* --graph launches nothing, so it initialises nothing: a collective's init() rendezvouses
+     * with peers a lone rank does not have (it would wait out the timeout on a GPU, and fail at
+     * once without one). */
     Program prog;
-    if (rad_tools_declare(plugins, meta, ctx, &prog, also, nullptr,
-                          rad_container_sources(f)) < 0) return 1;
+    if (rad_tools_declare(plugins, meta, ctx, &prog, also, nullptr, rad_container_sources(f),
+                          /*instances=*/graph_path.empty()) < 0) return 1;
     load_t.stop();
+
+    if (!graph_path.empty()) {
+        FILE* gf = std::fopen(graph_path.c_str(), "w");
+        if (!gf) { std::fprintf(stderr, "rad-kbench: cannot write %s\n", graph_path.c_str()); return 1; }
+        const std::string g = dump_graph_str(prog);
+        std::fwrite(g.data(), 1, g.size(), gf);
+        std::fclose(gf);
+        std::printf("rad-kbench: rank %d/%d, %zu ops declared, graph written to %s\n", tp_rank,
+                    tp_world, prog.ops.size() - 1, graph_path.c_str());
+        return 0;
+    }
 
     Registry& reg = rad_tools_registry();
 
@@ -3074,14 +3159,36 @@ int main(int argc, char** argv) {
                             from_container = true;
                         }
                         std::string why;
-                        if (kf_planes_logical(kop[k], pl, &ref_out[k], &why) != RAD_OK) {
-                            skipped_ops[o.op + "  ('" + wi->source + "' as " +
-                                        enc_name(wi->enc) + " does not make the operand '" +
-                                        opd_name + "' the reference reads: " + why + ")"]++;
-                            unusable = true;
-                            break;
+                        if (kf_planes_logical(kop[k], pl, &ref_out[k], &why) == RAD_OK) {
+                            t_ref[k] = mk(ref_out[k]);
+                        } else {
+                            /* A selection that decodes to nothing on its own (a zero-point
+                             * grid's scale and zero, which libref reads joined,
+                             * abi/rad_host_planes.h) reaches the oracle in the oracle's own
+                             * layout, as it would at load. A recording keeps the skip: replay
+                             * hands the reference decoded tensors only. */
+                            RadLayout olay{};
+                            const int orc =
+                                recording || !oracle
+                                    ? RAD_E_UNSUPPORTED
+                                    : kf_lay_weight(oracle->info, g.params(), g.n_params(),
+                                                    (int)k, kop[k], pl, &olay, &ref_out[k]);
+                            if (orc != RAD_OK) {
+                                const std::string lay_why =
+                                    recording ? "a recording hands the reference decoded "
+                                                "tensors only"
+                                    : !oracle ? "no oracle exists for it"
+                                              : std::string(oracle->info->name) +
+                                                    " cannot lay it out: " + rad_strerror(orc);
+                                skipped_ops[o.op + "  ('" + wi->source + "' as " +
+                                            enc_name(wi->enc) + " does not make the operand '" +
+                                            opd_name + "' the reference reads: " + why + "; " +
+                                            lay_why + ")"]++;
+                                unusable = true;
+                                break;
+                            }
+                            kf_describe_laid(kop[k], olay, ref_out[k].data(), &t_ref[k]);
                         }
-                        t_ref[k] = mk(ref_out[k]);
                         RadLayout lay{};
                         std::vector<uint8_t> laid;
                         const int lrc = kf_lay_weight(r.row->info, g.params(), g.n_params(),
@@ -3196,6 +3303,12 @@ int main(int argc, char** argv) {
                     t_test[k] = mk(bufs[k]);
                     t_ref[k]  = mk(ref_out[k]);
                 }
+                /* Inputs derived from others (kf_derive), read alike by both sides. */
+                if (!unusable)
+                    for (const KfDerived& d : kf_derived_inputs(o.schema, kop))
+                        if (kf_derive(d, kop, g, bufs[d.from].data(), bufs[d.k].data()))
+                            std::copy(bufs[d.k].begin(), bufs[d.k].end(),
+                                      ref_out[d.k].begin());
                 draw_t.stop();
                 if (unusable) { ++st.skipped; continue; }
 

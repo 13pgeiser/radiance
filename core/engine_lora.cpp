@@ -288,6 +288,7 @@ static int run_rank_copy_stream(size_t ri, int device, int slot, const char* wha
 
 int Engine::lora_copy(int slot, const std::vector<std::vector<lora::PackedSite>>& packed,
                       std::string* err, const LoraReplacements* replacements) {
+    EngineScope es(owner_, cfg_.served_model_name.c_str());
     /* Each rank on a stream of its own: the compute stream may be recording a pass. */
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
         Rank& r = *ranks_[ri];
@@ -654,9 +655,9 @@ int Engine::gen_lora_validate(const std::vector<LoraUse>& uses, std::string* err
     return gen_lora_request(uses, &slot, &hold, nullptr, err, true);
 }
 
-int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
-                             std::shared_ptr<void>* hold, std::string* note, std::string* err,
-                             bool validate_only) {
+int Engine::gen_lora_slot(const std::vector<LoraUse>& uses_in, int32_t* slot,
+                          std::shared_ptr<void>* hold, std::string* note, std::string* err,
+                          bool validate_only) {
     *slot = -1;
     hold->reset();
     if (note) note->clear();

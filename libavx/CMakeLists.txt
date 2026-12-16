@@ -43,6 +43,7 @@ set(AVX_KERNEL_SRC
   avx_mla.cpp
   avx_quant.cpp
   avx_gemm.cpp
+  avx_trellis.cpp
   avx_gemm_tile.cpp
   avx_planes.cpp
   avx_lora.cpp
@@ -66,6 +67,7 @@ set(AVX_KERNEL_SRC
   avx_wan.cpp
   avx_ltx.cpp
   avx_vsa.cpp
+  avx_block_sparse.cpp
   avx_audio.cpp
   avx_lili.cpp
   avx_attn_res.cpp
@@ -110,6 +112,10 @@ endforeach()
 # Sampler outputs are token ids and thresholded candidate masks, where a 1-ulp FMA contraction
 # in `cum += exp(v - mx) * inv` flips a boundary draw (issue #795).
 set_source_files_properties(avx_sample.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+
+# Trellis dots are exact integers. Keep the two scale multiplies and the add in
+# libref's order too, including the scalar tail of a tile.
+set_source_files_properties(avx_trellis.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 
 # The GEMMs over llama.cpp's native blocks dequantise with libquant's one definition of them, its
 # sources compiled once into the plugin as libref compiles them (nothing is linked, so abi/ stays the

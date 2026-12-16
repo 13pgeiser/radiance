@@ -22,11 +22,15 @@
 #include "text/tokenizer.h"
 #include "util/stallwatch.h"
 
+#include "rad_align.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -417,6 +421,7 @@ int Engine::run_server() {
     const bool have_tpl = !gen_ && vocab_ && !vocab_->chat_template().empty() &&
                           chat_bridge.init(*vocab_, declared_format, plugins_.arch_plugin) >= 0 &&
                           chat_bridge.ready();
+    if (have_tpl && !cfg_.keep_tokens.empty()) chat_bridge.set_keep_tokens(*vocab_, cfg_.keep_tokens);
     if (embedding_) {
         /* No chat endpoint: the model's template, when it has one, renders a `messages` input. */
         if (have_tpl) embed_info.tpl = &chat_bridge;
@@ -432,6 +437,12 @@ int Engine::run_server() {
     o.image_model = img_gen_ != nullptr;
     o.audio_model = aud_gen_ != nullptr;
     o.voice_dir = cfg_.voice_dir;
+    o.aligner = cfg_.aligner;
+    if (!o.aligner.empty() && !aud_gen_) {
+        RAD_ERR("--aligner %s: this model makes no speech to align (it declares no audio "
+                "generator)", o.aligner.c_str());
+        return RAD_E_INVAL;
+    }
     if (!o.voice_dir.empty()) {
         std::error_code ec;
         if (!std::filesystem::is_directory(o.voice_dir, ec)) {
@@ -459,6 +470,30 @@ int Engine::run_server() {
      * and reads each question with (server/adapters/laya.h); rad-convert writes them from the checkpoint's
      * rl_agent_config.json and tokenizer/. */
     /* Mica's calibration: one temperature, and a bias on a noul's true logit (server/adapters/mica.h). */
+    /* Decider's pointer head biases and temperature, which the server applies to the head's
+     * projections (server/adapters/decider.h); rad-convert writes them with --set. */
+    if (o.decision_type == "decider") {
+        o.decider.temperature = rad_meta_getf(&meta_, "decision.decider.temperature", 1.0);
+        auto floats = [&](const char* key) {
+            std::vector<double> v;
+            const char* s = rad_meta_gets(&meta_, key, "");
+            for (const char* p = s ? s : ""; *p;) {
+                char* end = nullptr;
+                const double x = std::strtod(p, &end);
+                if (end == p) break;
+                v.push_back(x);
+                p = end;
+                while (*p == ' ' || *p == ',') ++p;
+            }
+            return v;
+        };
+        o.decider.q_bias = floats("decision.decider.q_bias");
+        o.decider.k_bias = floats("decision.decider.k_bias");
+        if (!o.decider.ok())
+            RAD_WARN("decider: decision.decider.q_bias / k_bias / temperature are incomplete "
+                     "(%zu, %zu); /v1/systemone will refuse", o.decider.q_bias.size(),
+                     o.decider.k_bias.size());
+    }
     if (o.decision_type == "mica") {
         o.mica.temperature     = rad_meta_getf(&meta_, "decision.mica.temperature", 1.0);
         o.mica.noul_logit_bias = rad_meta_getf(&meta_, "decision.mica.noul_logit_bias", 0.0);
@@ -494,6 +529,32 @@ int Engine::run_server() {
             if (end > at) r.codes.push_back(codes.substr(at, end - at));
             at = end + 1;
         }
+    }
+    /* d1-2B's prompt settings and calibration (server/adapters/d1set.h); rad-convert writes them
+     * from the checkpoint's config.json, tokenizer and calibration.json. */
+    if (o.decision_type == "d1set") {
+        server::D1SetSettings& d = o.d1set;
+        d.bos      = rad_meta_gets(&meta_, "decision.d1set.bos", "<|startoftext|>");
+        d.lead     = rad_meta_gets(&meta_, "decision.d1set.lead", "<think></think>");
+        d.codes    = (int)rad_meta_geti(&meta_, "decision.d1set.codes", 1);
+        d.numbers  = rad_meta_geti(&meta_, "decision.d1set.numbers", 0) != 0;
+        d.set_size = (int)rad_meta_geti(&meta_, "decision.d1set.set_size", 16);
+        try {
+            const server::json sp = server::json::parse(std::string(rad_meta_gets(&meta_, "decision.d1set.specials", "[]")));
+            for (const server::json& t : sp)
+                if (t.is_string() && t.get<std::string>().size() > 1) d.specials.push_back(t.get<std::string>());
+            std::stable_sort(d.specials.begin(), d.specials.end(),
+                             [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
+            const server::json cal = server::json::parse(std::string(rad_meta_gets(&meta_, "decision.d1set.calibration", "{}")));
+            if (cal.contains("default")) d.default_temperature = cal["default"].get<double>();
+            if (cal.contains("temperatures")) d.temperatures = cal["temperatures"];
+            if (cal.contains("tables")) d.tables = cal["tables"];
+        } catch (const std::exception& e) {
+            RAD_WARN("d1set: decision.d1set.specials / calibration do not parse (%s)", e.what());
+        }
+        if (d.specials.empty())
+            RAD_WARN("d1set: no decision.d1set.specials; a state holding a special token's text "
+                     "will read as that token");
     }
     o.plugin_words = ranks_.empty() ? 0 : ranks_[0]->program.plugin_words;
     o.model_id = !cfg_.served_model_name.empty() ? cfg_.served_model_name
@@ -599,6 +660,9 @@ int Engine::run_server() {
             return gen_lora_validate(uses, err);
         };
         o.gen_loras = [this] { return gen_loras(); };
+        o.gen_max_loras = cfg_.lora.slots();
+        o.gen_max_lora_rank = cfg_.lora.rank(true);
+        o.gen_lora_merge = cfg_.lora.merge != LoraConfig::kMergeOff;
         o.lora_load = [this](const std::string& n, const std::string& d, std::string* e) {
             return lora_load(n, d, e);
         };
@@ -895,6 +959,19 @@ int Engine::run_server() {
             for (uint32_t i = 0; afmt->languages && i < afmt->n_languages; ++i)
                 speech_fmt.languages.emplace_back(str(afmt->languages[2 * i]),
                                                   str(afmt->languages[2 * i + 1]));
+            /* Forced alignment, read only from a plugin built with those fields (struct_size). */
+            if (afmt->struct_size >= offsetof(RadAudioFormat, align_unit_ms) + sizeof(uint32_t) &&
+                afmt->align_prompt && *afmt->align_prompt) {
+                if (!embedding_ || pooled_dim_ < RAD_ALIGN_POOLED) {
+                    RAD_ERR("the architecture plugin states an alignment prompt but declares no "
+                            "pooled output of %d values to answer in (rad_declare_pooled, "
+                            "abi/rad_align.h)", (int)RAD_ALIGN_POOLED);
+                    return RAD_E_INVAL;
+                }
+                RAD_TRY(one_token(afmt->align_marker, &speech_fmt.align_marker));
+                speech_fmt.align_prompt  = afmt->align_prompt;
+                speech_fmt.align_unit_ms = (int32_t)afmt->align_unit_ms;
+            }
         }
         if (ac.tok_start < 0 || ac.tok_end < 0) {
             RAD_ERR("the '%s' encoder's clips have no opening or closing token: the container "
@@ -928,9 +1005,11 @@ int Engine::run_server() {
         mm_bridge = std::make_unique<server::MultimodalBridge>(
             mm_proc.get(), encd.modalities | aend.modalities);
         d.mm = mm_bridge.get();
-        if (speech_fmt.transcribes() && o.allow_audio) {
+        if ((speech_fmt.transcribes() || speech_fmt.aligns()) && o.allow_audio) {
             d.speech = &speech_fmt;
-            RAD_INFO("speech: /v1/audio/transcriptions through '%s', %zu languages",
+            RAD_INFO("speech: %s through '%s', %zu languages",
+                     speech_fmt.transcribes() ? "/v1/audio/transcriptions"
+                                              : "/v1/audio/align",
                      ranks_[0]->program.audio_encoder_name.c_str(), speech_fmt.languages.size());
         }
     }
@@ -1021,11 +1100,17 @@ int Engine::run_server() {
         // A JOINT_STEP image template declares grounded vision plus latent references (Krea)
         // unless vit_ref_area selects dual-resolution independent reference sizing (Qwen-Image-Edit).
         in.refs_fit_output = gd.layout == RAD_GEN_LAYOUT_JOINT_STEP && !in.refs_encoder_only &&
-                             gd.vit_ref_area <= 0;
+                             gd.vit_ref_area <= 0 && gd.vit_short_max <= 0;
         in.max_refs = mm_proc || in.refs_encoder_only ? gen::refs_within(gd, o.max_ctx) : 0;
         in.ref_shrink_only = gd.ref_shrink_only != 0;
         in.ref_area = gd.ref_area;
         in.vit_ref_area = gd.vit_ref_area;
+        in.min_gen_area = gd.min_gen_area;
+        in.ref_short_min = gd.ref_short_min;
+        in.ref_short_max = gd.ref_short_max;
+        in.vit_short_min = gd.vit_short_min;
+        in.vit_short_max = gd.vit_short_max;
+        in.ref_crop_top_left = gd.ref_crop_top_left != 0;
         in.ref_multiple = gd.ref_latent_scale > 0 ? gd.ref_latent_scale : gd.size_multiple;
         in.default_width = gd.default_width;
         in.default_height = gd.default_height;
@@ -1040,6 +1125,7 @@ int Engine::run_server() {
         in.default_negative = pg.gen_str.default_negative;
         in.min_tokens = gd.min_tokens;
         in.pad_token = gd.pad_token;
+        in.max_text_tokens = gd.max_text_tokens;
         in.aux_tokens = gd.aux_tokens != 0;
         in.aux_max_tokens = gd.aux_max_tokens;
         if (in.aux_tokens) {

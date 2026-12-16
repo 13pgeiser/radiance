@@ -364,21 +364,28 @@ __device__ __forceinline__ void r4d_ar_handshake_lds(const R4DArWidePeers<S, NPE
 // ar_vsum over words already in registers: own[] in rank order, the same fp32 adds from zero in
 // ascending rank and the same single rounding, so the stored word is ar_vsum's bit for bit.
 template <int WS>
-__device__ __forceinline__ int4 ar_vsum_words(const int4 (&wv)[WS]) {
+__device__ __forceinline__ int4 ar_vsum_words(const R4dArI4 (&wv)[WS]) {
   float acc[8];
 #pragma unroll
   for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
 #pragma unroll
   for (int r = 0; r < WS; ++r) {
-    const __hip_bfloat16* pv = reinterpret_cast<const __hip_bfloat16*>(&wv[r]);
+    const unsigned int wu[4] = {(unsigned int)wv[r].x, (unsigned int)wv[r].y,
+                                (unsigned int)wv[r].z, (unsigned int)wv[r].w};
 #pragma unroll
-    for (int j = 0; j < 8; ++j) acc[j] += r4d_ar_to_f(pv[j]);
+    for (int q = 0; q < 4; ++q) {
+      acc[2 * q + 0] += bf2f((unsigned short)(wu[q] & 0xFFFFu));
+      acc[2 * q + 1] += bf2f((unsigned short)(wu[q] >> 16));
+    }
   }
-  int4 o;
-  __hip_bfloat16* po = reinterpret_cast<__hip_bfloat16*>(&o);
+  unsigned int ou[4];
 #pragma unroll
-  for (int j = 0; j < 8; ++j) r4d_ar_from_f(acc[j], po[j]);
-  return o;
+  for (int q = 0; q < 4; ++q) {
+    const unsigned short lo = f2bf(acc[2 * q + 0]);
+    const unsigned short hi = f2bf(acc[2 * q + 1]);
+    ou[q] = (unsigned int)lo | ((unsigned int)hi << 16);
+  }
+  return make_int4((int)ou[0], (int)ou[1], (int)ou[2], (int)ou[3]);
 }
 
 // The fold and the write behind the handshake, shared by both register kernels: the three peer
@@ -390,13 +397,14 @@ __device__ __forceinline__ void r4d_ar_wide_reg_finish(int4* __restrict__ y4,
                                                        int row, int i0, int n, int hc, long hrow,
                                                        int parity, int rank, int slot_stride16,
                                                        const int4& v, R4dArHcPre& pre) {
-  int4 wv[WS];
+  R4dArI4 wv[WS];
 #pragma unroll
   for (int r = 0; r < WS; ++r)
-    wv[r] = (r == rank) ? v : my_base[((size_t)parity * WS + r) * (size_t)slot_stride16 + k];
+    wv[r] = (r == rank) ? R4dArI4(v)
+                        : R4dArI4(my_base[((size_t)parity * WS + r) * (size_t)slot_stride16 + k]);
   const int4 o = ar_vsum_words<WS>(wv);
   y4[k] = o;
-  r4d_ar_hc_write_apply(h, row, i0, n, hc, hrow, reinterpret_cast<const unsigned short*>(&o), pre);
+  r4d_ar_hc_write_apply_i4(h, row, i0, n, hc, hrow, o, pre);
 }
 
 template <int WS, class CH>
@@ -748,6 +756,19 @@ void r4d_ar_hc_write_4rank(long peer_scratch0, long peer_scratch1, long peer_scr
                              pub, gate, gate_ctr, chain, reg);
 }
 
+void r4d_ar_hc_write_6rank(long peer_scratch0, long peer_scratch1, long peer_scratch2, long peer_scratch3, long peer_scratch4,
+                           long peer_flags0, long peer_flags1, long peer_flags2, long peer_flags3, long peer_flags4,
+                           long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+                           long y, long inj, long h, long M, long n, long hc, long irow,
+                           long hrow, long rank, long stream, long nblocks, long nthreads,
+                           long drain, long acq, long pub, long gate, long gate_ctr) {
+  const long ps[5] = {peer_scratch0, peer_scratch1, peer_scratch2, peer_scratch3, peer_scratch4};
+  const long pf[5] = {peer_flags0, peer_flags1, peer_flags2, peer_flags3, peer_flags4};
+  ar_hc_write_wide_launch<6>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, y, inj, h,
+                             M, n, hc, irow, hrow, rank, stream, nblocks, nthreads, drain, acq,
+                             pub, gate, gate_ctr, /*chain=*/0, /*reg=*/0);
+}
+
 // ar_hc_write_wide_launch's checks plus the gather's, and the two-rank gather's grid rule: enough
 // blocks that none spans more than R4D_ARG_ROWS rows, or, when that exceeds the requested count and
 // `inv` is given, the requested count over the inverse table. Every rank makes the same choice from
@@ -788,10 +809,12 @@ static void ar_gather_hc_write_wide_launch(
   int nb = (int)nblocks;
   if (nb < 1) nb = R4D_AR_NB_DESIGN;
   if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;
-  /* A block of w words starting anywhere touches at most (w - 1) / wpr + 2 rows. */
-  const int wmax = (R4D_ARG_ROWS - 2) * wpr + 1;
+  /* A block of w words starting anywhere touches at most 2 + (w - 2) / wpr rows (1 for w == 1),
+   * which is <= R4D_ARG_ROWS whenever w <= (R4D_ARG_ROWS - 1) * wpr. Keep chained decode steps
+   * on the single-launch LDS-table form whenever nb_min fits the flag table. */
+  const int wmax = (R4D_ARG_ROWS - 1) * wpr;
   const int nb_min = (n16 + wmax - 1) / wmax;
-  const bool by_inv = inv != 0 && nb_min > nb;
+  const bool by_inv = inv != 0 && nb_min > nb && (!chain || M > 64 || nb_min > R4D_AR_WIDE_MAX_BLOCKS);
   if (!by_inv && nb < nb_min) nb = nb_min;
   if (nb > n16) nb = n16;
   if (nb > R4D_AR_WIDE_MAX_BLOCKS)
@@ -893,8 +916,38 @@ void r4d_ar_gather_hc_write_4rank(long peer_scratch0, long peer_scratch1, long p
                                     nthreads, drain, acq, pub, inv, gate, gate_ctr, chain, reg);
 }
 
+void r4d_ar_gather_hc_write_6rank(long peer_scratch0, long peer_scratch1, long peer_scratch2, long peer_scratch3, long peer_scratch4,
+                                  long peer_flags0, long peer_flags1, long peer_flags2, long peer_flags3, long peer_flags4,
+                                  long my_scratch, long my_flags, long seq_ctrs,
+                                  long slot_stride16, long y, long inj, long h, long M, long n,
+                                  long hc, long irow, long hrow, long ye, long ew, long sorted,
+                                  long sh, long sg, long ye_ld, long ew_ld, long sh_ld,
+                                  long sg_ld, long top_k, long sig, long rank, long stream,
+                                  long nblocks, long nthreads, long drain, long acq, long pub,
+                                  long inv, long gate, long gate_ctr) {
+  const long ps[5] = {peer_scratch0, peer_scratch1, peer_scratch2, peer_scratch3, peer_scratch4};
+  const long pf[5] = {peer_flags0, peer_flags1, peer_flags2, peer_flags3, peer_flags4};
+  ar_gather_hc_write_wide_launch<6>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, y,
+                                    inj, h, M, n, hc, irow, hrow, ye, ew, sorted, sh, sg, ye_ld,
+                                    ew_ld, sh_ld, sg_ld, top_k, sig, rank, stream, nblocks,
+                                    nthreads, drain, acq, pub, inv, gate, gate_ctr, /*chain=*/0, /*reg=*/0);
+}
+
 void r4d_ar_wide_dims(int* max_blocks, int* nb_design, int* max_peers) {
   if (max_blocks) *max_blocks = R4D_AR_WIDE_MAX_BLOCKS;
   if (nb_design) *nb_design = R4D_AR_NB_DESIGN;
   if (max_peers) *max_peers = R4D_AR_WIDE_MAX_PEERS;
+}
+
+void r4d_ar_oneshot_6rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2, long peer_scratch3, long peer_scratch4,
+                                long peer_flags0, long peer_flags1, long peer_flags2, long peer_flags3, long peer_flags4,
+                                long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+                                long inp, long out, long n_elem, long dtype, long rank,
+                                long stream, long nblocks, long nthreads, long drain, long acq,
+                                long pub) {
+  const long ps[5] = {peer_scratch0, peer_scratch1, peer_scratch2, peer_scratch3, peer_scratch4};
+  const long pf[5] = {peer_flags0, peer_flags1, peer_flags2, peer_flags3, peer_flags4};
+  /* No link gate at six ranks: the row answers 1, the engine releases by barrier. */
+  ar_wide_launch<6>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
+                    dtype, rank, stream, nblocks, nthreads, drain, acq, pub, 0L, 0L);
 }

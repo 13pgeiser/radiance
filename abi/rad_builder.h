@@ -1186,7 +1186,8 @@ enum { RAD_GEN_PASS_COND = 1, RAD_GEN_PASS_DENOISE = 2, RAD_GEN_PASS_DECODE = 3 
  *                positions are four f32 components (t, h, w, l): a text or padding row is (0, 0,
  *                0, l), l its index with `rope_text_l` and 0 without; a picture's token at row h,
  *                column w (from 0) is (0, s h, s w, l) with s `rope_hw_scale`, l -(1 + k) for
- *                the k-th reference picture and 0 for the image being made. */
+ *                the k-th reference picture and 0 for the image being made (with
+ *                `rope_ref_t_stride` the pictures are told apart on t instead). */
 enum { RAD_GEN_LAYOUT_JOINT_GRID = 1, RAD_GEN_LAYOUT_JOINT_STEP = 2 };
 
 typedef struct RadGeneratorDecl {
@@ -1355,6 +1356,39 @@ typedef struct RadGeneratorDecl {
      * same. A reference's sides are then multiples of it, and its grid in the layout is its
      * size over it. */
     int64_t     ref_latent_scale;
+
+    /* ---- appended for FLUX.2 [klein] (the release assigns the ABI version) */
+    /* JOINT_STEP: when > 0, the k-th reference picture (from 0) sits on the rotary's t axis, its
+     * tokens at (t (1 + k), s h, s w, 0) with t `rope_ref_t_stride`, in place of l = -(1 + k). */
+    double      rope_ref_t_stride;
+    /* With `dyn_shift`: 1 takes mu from the image's token count AND the request's step count, as
+     * diffusers' FLUX.2 pipelines do (compute_empirical_mu), instead of the linear fit through
+     * base_shift and max_shift. */
+    int32_t     shift_empirical_mu;
+    /* JOINT_STEP: 1 puts each padding token at its own index in the rotary (a transformers model
+     * run over right-padded input with no position ids), 0 at position 1. Either way it attends
+     * to the prompt alone. */
+    int32_t     pad_positions;
+    /* The most tokens of prompt after `drop_prefix` the conditioning reads; the rest are cut off,
+     * as a reference tokenizer's truncation does. 0: no limit of its own. */
+    int32_t     max_text_tokens;
+
+    /* ---- appended with the generation canvas and short-edge references (ABI 51) */
+    /* A request for fewer than `min_gen_area` pixels is made on a larger canvas at its aspect,
+     * each side scaled by sqrt(min_gen_area / (w h)) and rounded to the nearest `size_multiple`
+     * (at least one), and the decoded image is resized back to the request's size (PIL's
+     * LANCZOS). 0: every image is made at its request's size. Not with RAD_GEN_COND_INPAINT. */
+    int64_t     min_gen_area;
+    /* With `ref_short_max` > 0, a reference picture is sized by its short edge: kept when that is
+     * in [ref_short_min, ref_short_max], otherwise resized at its aspect (PIL's LANCZOS) so the
+     * short edge lands on the nearer bound, each side rounded to the nearest reference multiple
+     * (at least one), then cut to that multiple. `ref_area` stays the most pixels one may have,
+     * which the core sizes its staging for. `vit_short_*` size the vision tower's copy the same
+     * way, rounded to `size_multiple` and in place of `vit_ref_area`. 0: the area rules above. */
+    int64_t     ref_short_min, ref_short_max;
+    int64_t     vit_short_min, vit_short_max;
+    /* 1: a reference picture is cut to its multiple from the top-left corner; 0: centred. */
+    int32_t     ref_crop_top_left;
 } RadGeneratorDecl;
 
 /* RadGeneratorDecl::rope_scheme. */
@@ -1395,13 +1429,23 @@ int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d);
  * `clip_output`, a device U8 buffer of at least [clip_frames * tile_side * tile_side, 3] the decoder
  * writes those frames to; 0 for both restores stills only. A window of the clip runs through the video
  * passes, staged by rad_arch_encode_geom (below); a longer clip is cut into windows that overlap by
- * at least a quarter and cross-fade. */
+ * at least a quarter and cross-fade.
+ *
+ * A model that streams declares `clip_history` > 0 and keeps its state from one window to the
+ * next. Window w (RadVideoGenBatch::chunk, from 0 of n_chunks) then stages the encode geometry's
+ * entry 23 frames from clip frame w clip_frames - clip_history, a frame before the first or past
+ * the last standing in for it; its decoder writes the clip_frames frames from
+ * w clip_frames - clip_delay, those outside the clip dropped. The windows are consecutive,
+ * ceil((frames + clip_delay) / clip_frames) of them, and window w draws its noise from the
+ * request's seed plus w. */
 typedef struct RadRestorationDecl {
     int32_t tile_side;
     int32_t latent_scale;
     rad_buf output;
     int32_t clip_frames;
     rad_buf clip_output;
+    int32_t clip_history;
+    int32_t clip_delay;
 } RadRestorationDecl;
 
 int rad_declare_restoration(RadBuilder* b, const RadRestorationDecl* d);
@@ -2195,6 +2239,13 @@ typedef struct RadArchProbe {
     /* Nonzero for an image filter (rad_declare_image_filter), which the engine sizes as it does a
      * shape generator from `gen_rows` (a tile's pixels). It keeps no KV. */
     int32_t gen_filter;
+
+    /* ---- appended in ABI 51 */
+    /* Nonzero for a model that answers a request in one step with no KV cache (a pooled output,
+     * such as a forced aligner reading a whole clip and its words): the rows its longest request
+     * carries. The engine raises the default --max-num-batched-tokens to it, so such a request is
+     * not refused for a step sized for chunked prompts; an operator-given value is kept. */
+    int64_t step_rows;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);
@@ -2410,6 +2461,19 @@ typedef struct RadAudioFormat {
      * a request's `language` matches either spelling, and the name is what {language} takes. */
     const char* const* languages;
     uint32_t    n_languages;
+
+    /* ---- appended in ABI 51 */
+    /* Forced alignment (POST /v1/audio/align), for a model that answers where each word of a
+     * known transcript is spoken rather than writing one. Such a model declares a pooled output
+     * and reads its words as abi/rad_align.h lays them out. `align_prompt` has two slots, {audio}
+     * the clip and {words} the transcript's words, each followed by `align_marker` twice: the
+     * word's start, then its end. The model answers one class a marker, `align_unit_ms`
+     * milliseconds a class. NULL `align_prompt`: this model does not align. A model that aligns
+     * and does not transcribe leaves `transcribe_prompt` NULL; `languages` are then the ones it
+     * aligns. */
+    const char* align_prompt;
+    const char* align_marker;
+    uint32_t    align_unit_ms;
 } RadAudioFormat;
 
 /* Return the format, or NULL when this model serves no speech route. Called once at startup. */

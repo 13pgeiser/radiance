@@ -106,7 +106,7 @@ void IdleTiers::relist(const BlockHash& key, Rec& r) {
 }
 
 bool IdleTiers::wants_copy(const Rec& r) const {
-    if (r.pending || r.doomed) return false;
+    if (r.pending || r.doomed || r.wb_fails >= 3) return false;
     return host_on() && r.tier == KVTier::Device && r.host_slot < 0 && !r.blocks.empty();
 }
 
@@ -203,6 +203,7 @@ void IdleTiers::rebound(const BlockHash& key, const std::vector<int32_t>& blocks
     unlist(r);
     free_host(r);
     r.tier = KVTier::Device;
+    r.wb_fails = 0;
     r.blocks = blocks;
     r.used_ns = now_ns;
     r.depth = depth;
@@ -538,6 +539,7 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
         if (r.reborn) {
             r.doomed = false;
             r.reborn = false;
+            r.wb_fails = 0;
             r.tier = KVTier::Device;
             r.blocks = std::move(r.reborn_blocks);
             r.reborn_blocks.clear();
@@ -555,15 +557,19 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
             if (job.host_slot >= 0) {
                 if (ok && r.tier == KVTier::Device && r.host_slot < 0) {
                     r.host_slot = job.host_slot;
+                    r.wb_fails = 0;
                     ++stats_.to_host;
                 } else {
                     give_slot(job.host_slot);
+                    if (!ok && r.wb_fails < 3) ++r.wb_fails;
                 }
+            } else if (!ok && r.wb_fails < 3) {
+                ++r.wb_fails;
             }
             relist(job.key, r);
             /* Clean now: the cache is asked whether the VRAM copy can go. */
             if (r.tier == KVTier::Device && r.host_slot >= 0) queue_clean(job.key, r);
-            /* A copy that failed is tried again. */
+            /* Retry transient failures up to the cap; persistent failures leave the entry in VRAM. */
             queue_copy(job.key, r);
             return;
         }

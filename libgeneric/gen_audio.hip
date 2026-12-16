@@ -968,10 +968,11 @@ __global__ __launch_bounds__(kT) void sub_i32_kernel(const int* __restrict__ x,
 }
 
 // ---------------------------------------------------------------------------- attention
-// Dense causal attention over short sequences, head_dim 256, one query head a key head: a depth
-// decoder runs a frame's handful of positions, the codebooks so far. A workgroup a (sequence,
-// head) holds the sequence's keys and values in LDS; each of eight waves takes query rows, a lane
-// eight dims. Sequences are at most kSmallSeq rows (the row's predicate).
+// Dense attention over short sequences, head_dim 256, one query head a key head: a depth decoder
+// runs a frame's handful of positions, the codebooks so far. A workgroup a (sequence, head) holds
+// the sequence's keys and values in LDS; each of eight waves takes query rows, a lane eight dims.
+// Sequences up to kSmallSeq rows stay in one LDS load; longer segments (when max_seqlen is a
+// capacity hint smaller than a segment) tile K/V in kSmallSeq chunks with online softmax.
 constexpr int kSmallSeq = 32;
 
 __global__ __launch_bounds__(kT) void attn_small_h256_kernel(
@@ -982,43 +983,104 @@ __global__ __launch_bounds__(kT) void attn_small_h256_kernel(
     __shared__ __attribute__((aligned(16))) uint16_t sk[kSmallSeq * HD];
     __shared__ __attribute__((aligned(16))) uint16_t sv[kSmallSeq * HD];
     const int sq = blockIdx.x, h = blockIdx.y;
-    const int r0 = cu[sq], len = min(cu[sq + 1] - r0, kSmallSeq);
-    for (int i = threadIdx.x; i < len * (HD / 8); i += kT) {
-        const int r = i / (HD / 8), c = (i % (HD / 8)) * 8;
-        *(uint4*)(sk + r * HD + c) = *(const uint4*)(k + (size_t)(r0 + r) * k_ld + h * HD + c);
-        *(uint4*)(sv + r * HD + c) = *(const uint4*)(v + (size_t)(r0 + r) * v_ld + h * HD + c);
-    }
-    __syncthreads();
+    const int r0 = cu[sq], len = cu[sq + 1] - r0;
+    if (len <= 0) return;
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    for (int i = wave; i < len; i += kT / 32) {
+    if (len <= kSmallSeq) {
+        for (int i = threadIdx.x; i < len * (HD / 8); i += kT) {
+            const int r = i / (HD / 8), c = (i % (HD / 8)) * 8;
+            *(uint4*)(sk + r * HD + c) = *(const uint4*)(k + (size_t)(r0 + r) * k_ld + h * HD + c);
+            *(uint4*)(sv + r * HD + c) = *(const uint4*)(v + (size_t)(r0 + r) * v_ld + h * HD + c);
+        }
+        __syncthreads();
+        for (int i = wave; i < len; i += kT / 32) {
+            float qf[8];
+            ld8(q + (size_t)(r0 + i) * q_ld + h * HD + lane * 8, qf);
+            const int nk = causal ? i + 1 : len;
+            float sc[kSmallSeq];
+            float mx = -INFINITY;
+            for (int j = 0; j < nk; ++j) {
+                float kf[8];
+                ld8(sk + j * HD + lane * 8, kf);
+                float d = 0.f;
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) d += qf[e] * kf[e];
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) d += __shfl_xor(d, off, 32);
+                sc[j] = d * scale;
+                mx = fmaxf(mx, sc[j]);
+            }
+            float tot = 0.f, acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+            for (int j = 0; j < nk; ++j) {
+                const float p = expf(sc[j] - mx);
+                tot += p;
+                float vf[8];
+                ld8(sv + j * HD + lane * 8, vf);
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) acc[e] += p * vf[e];
+            }
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) acc[e] /= tot;
+            st8(o + (size_t)(r0 + i) * o_ld + h * HD + lane * 8, acc);
+        }
+        return;
+    }
+
+    constexpr int kWaves = kT / 32;
+    for (int qb = 0; qb < len; qb += kWaves) {
+        const int i = qb + wave;
+        const bool active = i < len;
         float qf[8];
-        ld8(q + (size_t)(r0 + i) * q_ld + h * HD + lane * 8, qf);
-        const int nk = causal ? i + 1 : len;
-        float sc[kSmallSeq];
-        float mx = -INFINITY;
-        for (int j = 0; j < nk; ++j) {
-            float kf[8];
-            ld8(sk + j * HD + lane * 8, kf);
-            float d = 0.f;
+        if (active) ld8(q + (size_t)(r0 + i) * q_ld + h * HD + lane * 8, qf);
+        float mx = -INFINITY, tot = 0.f, acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        const int batch_nk = causal ? min(qb + kWaves, len) : len;
+        for (int kt = 0; kt < batch_nk; kt += kSmallSeq) {
+            const int tlen = min(kSmallSeq, batch_nk - kt);
+            __syncthreads();
+            for (int idx = threadIdx.x; idx < tlen * (HD / 8); idx += kT) {
+                const int r = idx / (HD / 8), c = (idx % (HD / 8)) * 8;
+                *(uint4*)(sk + r * HD + c) =
+                    *(const uint4*)(k + (size_t)(r0 + kt + r) * k_ld + h * HD + c);
+                *(uint4*)(sv + r * HD + c) =
+                    *(const uint4*)(v + (size_t)(r0 + kt + r) * v_ld + h * HD + c);
+            }
+            __syncthreads();
+            if (!active) continue;
+            const int nk = causal ? min(i + 1 - kt, tlen) : tlen;
+            if (nk <= 0) continue;
+            float sc[kSmallSeq];
+            float tmx = mx;
+            for (int j = 0; j < nk; ++j) {
+                float kf[8];
+                ld8(sk + j * HD + lane * 8, kf);
+                float d = 0.f;
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) d += qf[e] * kf[e];
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) d += __shfl_xor(d, off, 32);
+                sc[j] = d * scale;
+                tmx = fmaxf(tmx, sc[j]);
+            }
+            const float alpha = tot > 0.f ? expf(mx - tmx) : 0.f;
+            tot *= alpha;
             #pragma unroll
-            for (int e = 0; e < 8; ++e) d += qf[e] * kf[e];
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) d += __shfl_xor(d, off, 32);
-            sc[j] = d * scale;
-            mx = fmaxf(mx, sc[j]);
+            for (int e = 0; e < 8; ++e) acc[e] *= alpha;
+            mx = tmx;
+            for (int j = 0; j < nk; ++j) {
+                const float p = expf(sc[j] - mx);
+                tot += p;
+                float vf[8];
+                ld8(sv + j * HD + lane * 8, vf);
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) acc[e] += p * vf[e];
+            }
         }
-        float tot = 0.f, acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-        for (int j = 0; j < nk; ++j) {
-            const float p = expf(sc[j] - mx);
-            tot += p;
-            float vf[8];
-            ld8(sv + j * HD + lane * 8, vf);
+        if (active) {
+            const float inv = tot > 0.f ? 1.f / tot : 0.f;
             #pragma unroll
-            for (int e = 0; e < 8; ++e) acc[e] += p * vf[e];
+            for (int e = 0; e < 8; ++e) acc[e] *= inv;
+            st8(o + (size_t)(r0 + i) * o_ld + h * HD + lane * 8, acc);
         }
-        #pragma unroll
-        for (int e = 0; e < 8; ++e) acc[e] /= tot;
-        st8(o + (size_t)(r0 + i) * o_ld + h * HD + lane * 8, acc);
     }
 }
 

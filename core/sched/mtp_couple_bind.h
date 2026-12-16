@@ -45,7 +45,7 @@ inline int mtp_couple_bind_rounds(const MtpCoupleBindPoint& p, const RadMtpCoupl
     *n_bound = 0;
     if (n_malformed) *n_malformed = 0;
     if (!p.live) return RAD_OK;
-    const bool sampled = d.mode == 1;
+    const bool sampled = (d.mode & 0xFFu) == 1u;
     for (int rd = 1; rd <= done; ++rd) {
         const RadMtpCoupleState& st = rb[(size_t)(rd - 1) * (size_t)rb_stride];
         const bool malformed = sampled && st.status == -1;

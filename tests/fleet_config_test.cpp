@@ -77,6 +77,22 @@ TEST(cold_card_capabilities_are_typed_and_specific_to_the_model) {
     CHECK(refused("models: {a: {model: /a.rad, capabilities: true}}\n"));
 }
 
+/* keep-token is a per-model list, like lora: the OCR model's table tokens, not the chat model's. */
+TEST(keep_token_is_a_per_model_list) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  ocr:\n    model: /m/o.rad\n    keep-token: [\"<td>\", \"</td>\", \"<tr>\", \"</tr>\"]\n"
+                  "  chat:\n    model: /m/c.rad\n", &fc), RAD_OK);
+    REQUIRE_EQ(fc.models.size(), 2u);
+    for (const fleet::ModelEntry& m : fc.models) {
+        if (m.name == "ocr") {
+            REQUIRE_EQ(m.cfg.keep_tokens.size(), 4u);
+            CHECK_EQ(m.cfg.keep_tokens[3], "</tr>");
+        } else {
+            CHECK(m.cfg.keep_tokens.empty());
+        }
+    }
+}
+
 TEST(server_and_memory_keys_reach_every_model) {
     fleet::FleetConfig fc;
     CHECK_EQ(yload("server:\n  host: \"::\"\n  port: 8123\n  log: debug\n  allow-host: [a.example, b.example]\n"
@@ -151,6 +167,32 @@ TEST(pinned_host_memory_can_name_its_node) {
     CHECK(refused("memory:\n  pinned-numa-node: node0\nmodels:\n  a: {model: /m/a.rad}\n"));
     /* The fleet's own key: a model entry that names it is the misplaced message, not a misspelling. */
     CHECK(refused("models:\n  a: {model: /m/a.rad, pinned-numa-node: 0}\n"));
+}
+
+TEST(host_floor_is_a_memory_key) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK_EQ(fc.host_floor_mib, 8192);
+    CHECK_EQ(yload("memory:\n  host-floor-mib: 2048\nmodels:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK_EQ(fc.host_floor_mib, 2048);
+    CHECK_EQ(yload("memory:\n  host-floor-mib: 16384\nmodels:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK_EQ(fc.host_floor_mib, 16384);
+    const std::string top = std::to_string(fleet::kMaxHostFloorMib);
+    CHECK_EQ(yload("memory:\n  host-floor-mib: " + top + "\nmodels:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK_EQ(fc.host_floor_mib, fleet::kMaxHostFloorMib);
+    /* Below the minimum, past the top (the floor plus the loads' reservations stay in an int64_t)
+     * and anything but a whole number of MiB. */
+    CHECK(refused("memory:\n  host-floor-mib: 2047\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("memory:\n  host-floor-mib: 0\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("memory:\n  host-floor-mib: -1\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("memory:\n  host-floor-mib: " + std::to_string(fleet::kMaxHostFloorMib + 1) +
+                  "\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("memory:\n  host-floor-mib: 8G\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("memory:\n  host-floor-mib: 4096.5\nmodels:\n  a: {model: /m/a.rad}\n"));
+    /* The fleet's own key: not a model's, not the defaults', not the server's. */
+    CHECK(refused("models:\n  a: {model: /m/a.rad, host-floor-mib: 4096}\n"));
+    CHECK(refused("defaults:\n  host-floor-mib: 4096\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("server:\n  host-floor-mib: 4096\nmodels:\n  a: {model: /m/a.rad}\n"));
 }
 
 TEST(structured_values_are_spelled_for_their_flag) {
@@ -1212,6 +1254,71 @@ TEST(yaml_alias_bomb_deep_nesting_and_nonfinite_numbers_are_refused) {
     REQUIRE_EQ(fc_big.models.size(), (size_t)1);
     const rad::Json meta = rad::Json::parse(fc_big.models[0].metadata);
     CHECK(meta.at("big").is_number_float());
+}
+
+TEST(memory_keep_sweep_buffers) {
+    /* Unset (default): false for a 1-model fleet, true for a multi-model fleet. */
+    {
+        fleet::FleetConfig one;
+        REQUIRE_EQ(yload("models:\n  a: {model: /m/a.rad}\n", &one), RAD_OK);
+        CHECK(!one.keep_sweep_buffers.has_value());
+        CHECK(!one.keep_sweep_buffers_enabled());
+
+        fleet::FleetConfig two;
+        REQUIRE_EQ(yload(
+            "models:\n"
+            "  a: {model: /m/a.rad}\n"
+            "  b: {model: /m/b.rad}\n", &two), RAD_OK);
+        CHECK(!two.keep_sweep_buffers.has_value());
+        CHECK(two.keep_sweep_buffers_enabled());
+    }
+
+    /* Explicit false disables keeping sweep buffers even in a multi-model fleet. */
+    {
+        fleet::FleetConfig fc;
+        REQUIRE_EQ(yload(
+            "memory:\n"
+            "  keep-sweep-buffers: false\n"
+            "models:\n"
+            "  a: {model: /m/a.rad}\n"
+            "  b: {model: /m/b.rad}\n", &fc), RAD_OK);
+        REQUIRE(fc.keep_sweep_buffers.has_value());
+        CHECK(!*fc.keep_sweep_buffers);
+        CHECK(!fc.keep_sweep_buffers_enabled());
+    }
+
+    /* Explicit true enables keeping sweep buffers even in a 1-model fleet. */
+    {
+        fleet::FleetConfig fc;
+        REQUIRE_EQ(yload(
+            "memory:\n"
+            "  keep-sweep-buffers: true\n"
+            "models:\n"
+            "  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+        REQUIRE(fc.keep_sweep_buffers.has_value());
+        CHECK(*fc.keep_sweep_buffers);
+        CHECK(fc.keep_sweep_buffers_enabled());
+    }
+
+    /* Non-boolean value and misplaced key outside memory: are refused. */
+    CHECK(refused("memory:\n  keep-sweep-buffers: yes\nmodels:\n  a: {model: /m/a.rad}\n"));
+    {
+        bool bad = false;
+        const std::string log = stderr_of([&] {
+            bad = refused("models:\n  a: {model: /m/a.rad, keep-sweep-buffers: false}\n");
+        });
+        CHECK(bad);
+        CHECK(has(log, "memory:"));
+    }
+    {
+        bool bad = false;
+        const std::string log = stderr_of([&] {
+            bad = refused("server:\n  keep-sweep-buffers: false\nmodels:\n  a: {model: /m/a.rad}\n");
+        });
+        CHECK(bad);
+        CHECK(has(log, "memory:"));
+    }
+    CHECK(refused("scheduler:\n  keep-sweep-buffers: false\nmodels:\n  a: {model: /m/a.rad}\n"));
 }
 
 RAD_TEST_MAIN()

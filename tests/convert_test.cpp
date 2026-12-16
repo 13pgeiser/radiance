@@ -785,6 +785,102 @@ TEST(lora_strips_wrapper_prefixes_and_scales_by_alpha) {
     CHECK(entry_bytes(h, *c) == entry_bytes(rh, *e));
 }
 
+/* Bare `.lora_A` / `.lora_B` suffixes (pilot_lora_v1) merge the same way, taking their scalar
+ * alpha from safetensors `__metadata__` when no per-module `.alpha` tensor is shipped; a
+ * non-numeric `__metadata__.alpha` is refused. */
+TEST(lora_accepts_bare_ab_suffixes_and_header_alpha) {
+    World& w = world();
+    REQUIRE(w.ok);
+    const std::string target = "model.layers.0.mlp.down_proj.weight";
+    const auto it = w.src.find(target);
+    REQUIRE(it != w.src.end());
+    const int64_t N = it->second.shape[0], K = it->second.shape[1];
+    const std::string mod = target.substr(0, target.size() - 7);
+
+    tiny::TempDir d("convert_lpilot");
+    auto write_pilot = [&](const std::string& path, const std::string& module,
+                           const std::string& alpha_str) {
+        std::vector<tiny::Tensor> ts;
+        tiny::Tensor A{ module + ".lora_A", "F32", { 2, K }, {} };
+        A.bytes.resize((size_t)(2 * K) * 4);
+        for (int64_t i = 0; i < 2 * K; ++i) rad_store_f32(A.bytes.data(), RAD_F32, i, 0.25f);
+        tiny::Tensor B{ module + ".lora_B", "F32", { N, 2 }, {} };
+        B.bytes.resize((size_t)(N * 2) * 4);
+        for (int64_t i = 0; i < N * 2; ++i) rad_store_f32(B.bytes.data(), RAD_F32, i, 0.5f);
+        ts.push_back(std::move(A));
+        ts.push_back(std::move(B));
+        Json meta = { { "format", "pilot_lora_v1" }, { "rank", "2" }, { "alpha", alpha_str } };
+        return tiny::write_safetensors(path, ts, &meta);
+    };
+
+    REQUIRE(write_pilot(d / "pilot.safetensors", mod, "4"));
+    std::string log;
+    REQUIRE_EQ(convert(w.ckpt, { "-o", d / "merged.rad", "--recipe", w.recipe,
+                                 "--lora", d / "pilot.safetensors" }, &log), 0);
+    /* alpha 4 / rank 2 = scale 2 -> delta is 0.5 * 0.25 * 2 * 2 = 0.5 everywhere. */
+    REQUIRE(copy_ckpt_raised(w, d / "ref", target, 0.5f * 0.25f * 2.f * 2.f));
+    REQUIRE_EQ(convert(d / "ref", { "-o", d / "ref.rad", "--recipe", w.recipe }, nullptr), 0);
+    RadFile m, rf;
+    REQUIRE_EQ(m.open((d / "merged.rad").c_str()), RAD_OK);
+    REQUIRE_EQ(rf.open((d / "ref.rad").c_str()), RAD_OK);
+    const RadFileEntry* a = m.find("blk.0.ffn_down.weight");
+    const RadFileEntry* b = rf.find("blk.0.ffn_down.weight");
+    REQUIRE(a && b);
+    CHECK(entry_bytes(m, *a) == entry_bytes(rf, *b));
+
+    /* Malformed __metadata__.alpha is refused explicitly. */
+    REQUIRE(write_pilot(d / "bad_alpha.safetensors", mod, "bogus"));
+    CHECK(convert(w.ckpt, { "-o", d / "bad.rad", "--recipe", w.recipe,
+                            "--lora", d / "bad_alpha.safetensors" }, &log) != 0);
+    CHECK(has(log, "__metadata__.alpha"));
+    CHECK(!exists(d / "bad.rad"));
+}
+
+/* Text-only adapters (`model.*`) resolve against VLM checkpoints (`model.language_model.*`) and
+ * vice versa, mirroring core/lora/lora.cpp without disturbing explicit --lora-map rules. */
+TEST(lora_bridges_model_and_language_model_prefix) {
+    World& w = world();
+    REQUIRE(w.ok);
+    const std::string target = "model.layers.0.mlp.down_proj.weight";
+    const auto it = w.src.find(target);
+    REQUIRE(it != w.src.end());
+    const int64_t N = it->second.shape[0], K = it->second.shape[1];
+
+    /* 1. model.language_model.* adapter -> model.* checkpoint (via rad-convert). */
+    tiny::TempDir d("convert_lvlm");
+    const std::string lm_mod = "model.language_model." + target.substr(6, target.size() - 13);
+    REQUIRE(write_lora(d / "lm.safetensors", lm_mod, N, K, 2, nullptr));
+    REQUIRE_EQ(convert(w.ckpt, { "-o", d / "merged.rad", "--recipe", w.recipe,
+                                 "--lora", d / "lm.safetensors" }, nullptr), 0);
+    REQUIRE(copy_ckpt_raised(w, d / "ref", target, 0.5f * 0.25f * 2.f));
+    REQUIRE_EQ(convert(d / "ref", { "-o", d / "ref.rad", "--recipe", w.recipe }, nullptr), 0);
+    RadFile m, rf;
+    REQUIRE_EQ(m.open((d / "merged.rad").c_str()), RAD_OK);
+    REQUIRE_EQ(rf.open((d / "ref.rad").c_str()), RAD_OK);
+    const RadFileEntry* a = m.find("blk.0.ffn_down.weight");
+    const RadFileEntry* b = rf.find("blk.0.ffn_down.weight");
+    REQUIRE(a && b);
+    CHECK(entry_bytes(m, *a) == entry_bytes(rf, *b));
+
+    /* 2. model.* adapter -> model.language_model.* checkpoint (direct Checkpoint::add_lora). */
+    const std::string vlm_ck = d / "vlm_ckpt";
+    REQUIRE_EQ(mkdir(vlm_ck.c_str(), 0755), 0);
+    REQUIRE(copy_file(w.ckpt + "/config.json", vlm_ck + "/config.json"));
+    std::vector<tiny::Tensor> vlm_ts;
+    tiny::Tensor W{ "model.language_model.layers.0.mlp.down_proj.weight", "BF16", { N, K },
+                    std::vector<uint8_t>((size_t)(N * K) * 2, 0) };
+    vlm_ts.push_back(std::move(W));
+    REQUIRE(tiny::write_safetensors(vlm_ck + "/model.safetensors", vlm_ts));
+    REQUIRE(write_lora(d / "txt.safetensors", "base_model.model.model.layers.0.mlp.down_proj",
+                       N, K, 2, nullptr));
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(vlm_ck), RAD_OK);
+    std::vector<std::string> merged;
+    REQUIRE_EQ(ck.add_lora(d / "txt.safetensors", 1.0, &merged), RAD_OK);
+    REQUIRE_EQ(merged.size(), (size_t)1);
+    CHECK_EQ(merged[0], std::string("model.language_model.layers.0.mlp.down_proj.weight"));
+}
+
 /* A module the checkpoint does not ship is refused by name; A and B that do not fit the target
  * are refused with the shapes; --lora with --in-place is refused where --changed is. */
 TEST(lora_refusals_name_the_module_the_shapes_or_the_flag) {
@@ -1632,6 +1728,174 @@ TEST(decision_type_hsdecide_refuses_a_decision_json_of_another_format) {
     CHECK(st != 0);
     CHECK(log.find("decision.json") != std::string::npos);
     CHECK(!exists(d / "bad.rad"));
+}
+
+TEST(flux2_klein_diffusers_plan_resolves_bf16_and_iq8r_recipes) {
+    tiny::TempDir d("convert_flux2");
+    REQUIRE(d.ok());
+    const std::string ckpt = d / "flux2-klein";
+    REQUIRE_EQ(mkdir(ckpt.c_str(), 0755), 0);
+    for (const char* sub : { "text_encoder", "transformer", "vae", "scheduler", "tokenizer" })
+        REQUIRE_EQ(mkdir((ckpt + "/" + sub).c_str(), 0755), 0);
+
+    tiny::Rng rng(0xF102ULL);
+    using oj = Json;
+    oj idx;
+    idx["_class_name"] = "Flux2KleinPipeline";
+    idx["is_distilled"] = true;
+    REQUIRE(tiny::write_text(ckpt + "/model_index.json", idx.dump(2)));
+
+    const int64_t H = 256, F_te = 512, V = 320;
+    oj te_cfg;
+    te_cfg["model_type"] = "qwen3";
+    te_cfg["vocab_size"] = V;
+    te_cfg["hidden_size"] = H;
+    te_cfg["intermediate_size"] = F_te;
+    te_cfg["num_hidden_layers"] = 27;
+    te_cfg["num_attention_heads"] = 2;
+    te_cfg["num_key_value_heads"] = 2;
+    te_cfg["head_dim"] = 128;
+    te_cfg["rms_norm_eps"] = 1e-6;
+    te_cfg["rope_theta"] = 1000000.0;
+    std::vector<tiny::Tensor> tt;
+    tt.push_back(tiny::noise("model.embed_tokens.weight", { V, H }, rng, 0.1f));
+    for (int l = 0; l < 27; ++l) {
+        const std::string p = "model.layers." + std::to_string(l) + ".";
+        tt.push_back(tiny::noise(p + "input_layernorm.weight", { H }, rng, 0.05f, 1.0f));
+        tt.push_back(tiny::noise(p + "post_attention_layernorm.weight", { H }, rng, 0.05f, 1.0f));
+        tt.push_back(tiny::noise(p + "self_attn.q_norm.weight", { 128 }, rng, 0.05f, 1.0f));
+        tt.push_back(tiny::noise(p + "self_attn.k_norm.weight", { 128 }, rng, 0.05f, 1.0f));
+        tt.push_back(tiny::linear(p + "self_attn.q_proj.weight", H, H, rng));
+        tt.push_back(tiny::linear(p + "self_attn.k_proj.weight", H, H, rng));
+        tt.push_back(tiny::linear(p + "self_attn.v_proj.weight", H, H, rng));
+        tt.push_back(tiny::linear(p + "self_attn.o_proj.weight", H, H, rng));
+        tt.push_back(tiny::linear(p + "mlp.gate_proj.weight", F_te, H, rng));
+        tt.push_back(tiny::linear(p + "mlp.up_proj.weight", F_te, H, rng));
+        tt.push_back(tiny::linear(p + "mlp.down_proj.weight", H, F_te, rng));
+    }
+    REQUIRE(tiny::write_text(ckpt + "/text_encoder/config.json", te_cfg.dump(2)));
+    REQUIRE(tiny::write_safetensors(ckpt + "/text_encoder/model.safetensors", tt));
+
+    const int64_t D = 256, F_dit = 512, C = 128;
+    oj tr_cfg;
+    tr_cfg["num_layers"] = 1;
+    tr_cfg["num_single_layers"] = 1;
+    tr_cfg["attention_head_dim"] = 128;
+    tr_cfg["num_attention_heads"] = 2;
+    tr_cfg["mlp_ratio"] = 2.0;
+    tr_cfg["joint_attention_dim"] = 3 * H;
+    tr_cfg["in_channels"] = C;
+    tr_cfg["rope_theta"] = 2000.0;
+    tr_cfg["axes_dims_rope"] = { 32, 32, 32, 32 };
+    std::vector<tiny::Tensor> dt;
+    dt.push_back(tiny::linear("context_embedder.weight", D, 3 * H, rng));
+    dt.push_back(tiny::linear("x_embedder.weight", D, C, rng));
+    dt.push_back(tiny::linear("time_guidance_embed.timestep_embedder.linear_1.weight", D, 256, rng));
+    dt.push_back(tiny::linear("time_guidance_embed.timestep_embedder.linear_2.weight", D, D, rng));
+    dt.push_back(tiny::linear("double_stream_modulation_txt.linear.weight", 6 * D, D, rng));
+    dt.push_back(tiny::linear("double_stream_modulation_img.linear.weight", 6 * D, D, rng));
+    dt.push_back(tiny::linear("single_stream_modulation.linear.weight", 3 * D, D, rng));
+    dt.push_back(tiny::linear("norm_out.linear.weight", 2 * D, D, rng));
+    dt.push_back(tiny::linear("proj_out.weight", C, D, rng));
+    {
+        const std::string p = "transformer_blocks.0.";
+        dt.push_back(tiny::noise(p + "attn.norm_added_q.weight", { 128 }, rng, 0.05f, 1.0f));
+        dt.push_back(tiny::noise(p + "attn.norm_added_k.weight", { 128 }, rng, 0.05f, 1.0f));
+        dt.push_back(tiny::noise(p + "attn.norm_q.weight", { 128 }, rng, 0.05f, 1.0f));
+        dt.push_back(tiny::noise(p + "attn.norm_k.weight", { 128 }, rng, 0.05f, 1.0f));
+        for (const char* k : { "add_q_proj", "add_k_proj", "add_v_proj", "to_add_out",
+                               "to_q", "to_k", "to_v", "to_out.0" })
+            dt.push_back(tiny::linear(p + "attn." + k + ".weight", D, D, rng));
+        dt.push_back(tiny::linear(p + "ff_context.linear_in.weight", 2 * F_dit, D, rng));
+        dt.push_back(tiny::linear(p + "ff_context.linear_out.weight", D, F_dit, rng));
+        dt.push_back(tiny::linear(p + "ff.linear_in.weight", 2 * F_dit, D, rng));
+        dt.push_back(tiny::linear(p + "ff.linear_out.weight", D, F_dit, rng));
+    }
+    {
+        const std::string p = "single_transformer_blocks.0.attn.";
+        dt.push_back(tiny::noise(p + "norm_q.weight", { 128 }, rng, 0.05f, 1.0f));
+        dt.push_back(tiny::noise(p + "norm_k.weight", { 128 }, rng, 0.05f, 1.0f));
+        dt.push_back(tiny::linear(p + "to_qkv_mlp_proj.weight", 3 * D + 2 * F_dit, D, rng));
+        dt.push_back(tiny::linear(p + "to_out.weight", D, D + F_dit, rng));
+    }
+    REQUIRE(tiny::write_text(ckpt + "/transformer/config.json", tr_cfg.dump(2)));
+    REQUIRE(tiny::write_safetensors(ckpt + "/transformer/diffusion_pytorch_model.safetensors", dt));
+
+    const int64_t zc = 32, ch[2] = { 32, 32 };
+    oj vae_cfg;
+    vae_cfg["latent_channels"] = zc;
+    vae_cfg["block_out_channels"] = { 32, 32 };
+    vae_cfg["layers_per_block"] = 1;
+    vae_cfg["norm_num_groups"] = 8;
+    std::vector<tiny::Tensor> vt;
+    auto vconv = [&](const std::string& n, int64_t co, int64_t ci, int64_t k) {
+        vt.push_back(tiny::noise(n + ".weight", { co, ci, k, k }, rng, 0.05f, 0.0f, "F32"));
+        vt.push_back(tiny::noise(n + ".bias", { co }, rng, 0.01f, 0.0f, "F32"));
+    };
+    auto vgn = [&](const std::string& n, int64_t c) {
+        vt.push_back(tiny::noise(n + ".weight", { c }, rng, 0.05f, 1.0f, "F32"));
+        vt.push_back(tiny::noise(n + ".bias", { c }, rng, 0.01f, 0.0f, "F32"));
+    };
+    auto vlin = [&](const std::string& n, int64_t co, int64_t ci) {
+        vt.push_back(tiny::noise(n + ".weight", { co, ci }, rng, 0.05f, 0.0f, "F32"));
+        vt.push_back(tiny::noise(n + ".bias", { co }, rng, 0.01f, 0.0f, "F32"));
+    };
+    auto vres = [&](const std::string& n, int64_t ci, int64_t co) {
+        if (ci != co) vconv(n + ".conv_shortcut", co, ci, 1);
+        vgn(n + ".norm1", ci);
+        vconv(n + ".conv1", co, ci, 3);
+        vgn(n + ".norm2", co);
+        vconv(n + ".conv2", co, co, 3);
+    };
+    auto vattn = [&](const std::string& n, int64_t c) {
+        vgn(n + ".group_norm", c);
+        vlin(n + ".to_q", c, c);
+        vlin(n + ".to_k", c, c);
+        vlin(n + ".to_v", c, c);
+        vlin(n + ".to_out.0", c, c);
+    };
+    vt.push_back(tiny::noise("bn.running_mean", { 4 * zc }, rng, 0.05f, 0.0f, "F32"));
+    vt.push_back(tiny::noise("bn.running_var", { 4 * zc }, rng, 0.05f, 1.0f, "F32"));
+    vconv("encoder.conv_in", ch[0], 3, 3);
+    vres("encoder.down_blocks.0.resnets.0", ch[0], ch[0]);
+    vconv("encoder.down_blocks.0.downsamplers.0.conv", ch[0], ch[0], 3);
+    vres("encoder.down_blocks.1.resnets.0", ch[0], ch[1]);
+    vres("encoder.mid_block.resnets.0", ch[1], ch[1]);
+    vattn("encoder.mid_block.attentions.0", ch[1]);
+    vres("encoder.mid_block.resnets.1", ch[1], ch[1]);
+    vgn("encoder.conv_norm_out", ch[1]);
+    vconv("encoder.conv_out", 2 * zc, ch[1], 3);
+    vconv("quant_conv", 2 * zc, 2 * zc, 1);
+    vconv("post_quant_conv", zc, zc, 1);
+    vconv("decoder.conv_in", ch[1], zc, 3);
+    vres("decoder.mid_block.resnets.0", ch[1], ch[1]);
+    vattn("decoder.mid_block.attentions.0", ch[1]);
+    vres("decoder.mid_block.resnets.1", ch[1], ch[1]);
+    for (int r = 0; r < 2; ++r)
+        vres("decoder.up_blocks.0.resnets." + std::to_string(r), ch[1], ch[1]);
+    vconv("decoder.up_blocks.0.upsamplers.0.conv", ch[1], ch[1], 3);
+    for (int r = 0; r < 2; ++r)
+        vres("decoder.up_blocks.1.resnets." + std::to_string(r), ch[1], ch[0]);
+    vgn("decoder.conv_norm_out", ch[0]);
+    vconv("decoder.conv_out", 3, ch[0], 3);
+    REQUIRE(tiny::write_text(ckpt + "/vae/config.json", vae_cfg.dump(2)));
+    REQUIRE(tiny::write_safetensors(ckpt + "/vae/diffusion_pytorch_model.safetensors", vt));
+
+    oj sch;
+    sch["shift"] = 3.0;
+    sch["use_dynamic_shifting"] = true;
+    REQUIRE(tiny::write_text(ckpt + "/scheduler/scheduler_config.json", sch.dump(2)));
+    REQUIRE(tiny::write_text(ckpt + "/tokenizer/tokenizer.json", tiny::tokenizer_json()));
+
+    const std::string src = __FILE__;
+    const std::string rdir = src.substr(0, src.find_last_of('/')) + "/../data/recipes";
+    for (const char* recipe_name : { "flux2-klein-bf16.recipe", "flux2-klein-iq8r.recipe" }) {
+        std::string log;
+        const int rc = convert(ckpt, { "--plan-only", "-o", d / "out.rad",
+                                       "--recipe", rdir + "/" + recipe_name }, &log);
+        if (rc != 0) fprintf(stderr, "%s:\n%s\n", recipe_name, log.c_str());
+        CHECK_EQ(rc, 0);
+    }
 }
 
 RAD_TEST_MAIN()

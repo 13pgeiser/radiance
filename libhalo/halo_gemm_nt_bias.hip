@@ -6,8 +6,9 @@
 //
 // three RNE roundings in the store, as the unfused chain's tensors would round. The f32
 // accumulation order is the kernel's own (the row's tolerance allows it); what is pinned is
-// the roundings and the activation forms (gelu erf, gelu_tanh). `res` may be the output
-// itself: each element is read by the lane that overwrites it.
+// the roundings and the activation forms (gelu erf, gelu_tanh, and the image filters' lrelu,
+// mish, sigmoid and lrelu001). `res` may be the output itself: each element is read by the lane
+// that overwrites it.
 #include "halo.h"
 #include "halo_gemm_args.h"
 #include "halo_common.h"
@@ -27,6 +28,8 @@ __device__ __forceinline__ float nb_act(int act, float t) {
     const float u = 0.7978845608028654f * (t + 0.044715f * t * t * t);
     return 0.5f * t * (1.0f + tanhf(u));
   }
+  // The image filters' activations, as libr4d's vit_act and libref's gemm_epilogue: 3 leaky ReLU
+  // at 0.2 (ESRGAN's), 4 Mish (softplus x above 20), 5 sigmoid, 6 leaky ReLU at 0.01.
   if (act == 3) return t < 0.0f ? __fmul_rn(0.2f, t) : t;
   if (act == 4) return t * tanhf(t > 20.0f ? t : log1pf(expf(t)));
   if (act == 5) return 1.0f / (1.0f + expf(-t));

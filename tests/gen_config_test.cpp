@@ -11,6 +11,7 @@
 #include "rad_test.h"
 
 #include "gen_config.h"
+#include "rad_internal.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -29,6 +30,22 @@ std::function<const char*(const char*)> kv_of(const std::map<std::string, std::s
         auto it = m.find(k);
         return it == m.end() ? nullptr : it->second.c_str();
     };
+}
+
+/* How many times `what` occurs in `s`. */
+int count_of(const std::string& s, const std::string& what) {
+    int n = 0;
+    for (size_t at = s.find(what); at != std::string::npos; at = s.find(what, at + 1)) ++n;
+    return n;
+}
+
+/* The log `fn` writes at info and above. */
+std::string info_log_of(const std::function<void()>& fn) {
+    const Log was = log_level();
+    log_set_level(Log::Info);
+    const std::string out = stderr_of(fn);
+    log_set_level(was);
+    return out;
 }
 
 std::string write_temp(const char* name, const std::string& body) {
@@ -283,6 +300,68 @@ TEST(gen_config_reads_suppress_tokens) {
     GenSampling flat;
     CHECK(gen_sampling_parse(R"({"top_k": 64, "suppress_tokens": 7})", "test", &flat));
     CHECK(flat.suppress.empty());
+}
+
+/* A field the sampler does not read is named rather than dropped unseen: one warning for the
+ * settings it does not apply (Qwen2.5-Instruct's repetition_penalty 1.05), one info line for the
+ * ids and version stamps the file carries for other readers. */
+TEST(gen_config_names_the_fields_it_does_not_read) {
+    const std::string path = write_temp("unread", R"({
+    "bos_token_id": 151643,
+    "do_sample": true,
+    "eos_token_id": [151645, 151643],
+    "pad_token_id": 151643,
+    "repetition_penalty": 1.05,
+    "temperature": 0.7,
+    "top_k": 20,
+    "top_p": 0.8,
+    "transformers_version": "4.37.0"
+})");
+    REQUIRE(!path.empty());
+    GenSampling g;
+    bool took = false;
+    const std::string log = info_log_of([&] { took = gen_sampling_from_file(path, false, &g); });
+    CHECK(took);
+    CHECK_EQ(g.top_k, 20);
+    CHECK_EQ(count_of(log, "not read, so not applied"), 1);
+    CHECK_EQ(count_of(log, path + ": not read, so not applied: repetition_penalty\n"), 1);
+    CHECK_EQ(count_of(log, path + ": not sampler fields: bos_token_id, eos_token_id, "
+                               "pad_token_id, transformers_version\n"), 1);
+
+    /* Only read fields: nothing to name. */
+    const std::string quiet = info_log_of([&] {
+        GenSampling q;
+        gen_sampling_parse(R"({"temperature": 0.7, "top_k": 20})", "test", &q);
+    });
+    CHECK_EQ(count_of(quiet, "not read"), 0);
+    CHECK_EQ(count_of(quiet, "not sampler fields"), 0);
+}
+
+/* The container's copy holds the same fields under generation.*; read field by field, the ones
+ * not read are named the same way when the caller lists what the container holds. */
+TEST(gen_config_names_the_container_fields_it_does_not_read) {
+    const std::map<std::string, std::string> table = {
+        { "eos_token_id",       "151645 151643" },
+        { "max_new_tokens",     "2048" },
+        { "repetition_penalty", "1.05" },
+        { "temperature",        "0.7" },
+    };
+    std::vector<std::string> fields;
+    for (const auto& kv : table) fields.push_back(kv.first);
+    GenSampling g;
+    bool took = false;
+    const std::string log =
+        info_log_of([&] { took = gen_sampling_from_kv(kv_of(table), &g, &fields); });
+    CHECK(took);
+    CHECK_NEAR(g.temp, 0.7f, 1e-6);
+    CHECK_EQ(count_of(log, "the container's generation metadata: not read, so not applied: "
+                           "max_new_tokens, repetition_penalty\n"), 1);
+    CHECK_EQ(count_of(log, "the container's generation metadata: not sampler fields: "
+                           "eos_token_id\n"), 1);
+
+    /* Without the list nothing is named: the reader sees only the fields it asks for. */
+    const std::string quiet = info_log_of([&] { gen_sampling_from_kv(kv_of(table), &g); });
+    CHECK_EQ(count_of(quiet, "not read"), 0);
 }
 
 RAD_TEST_MAIN()

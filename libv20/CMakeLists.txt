@@ -18,18 +18,24 @@ endif()
 set(V20_HIP_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_gemma4_fused.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_had_quant_i8g.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/v20_quant_fp8.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/v20_gemm_fp8.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_attn_paged.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/v20_attn_dense.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_gdn_prefill.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_gdn_decode.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_gemm_w4a8.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_gemm_w8a8.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/v20_gemm_mxfp4.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_gemm_iqr.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_logits_vocab.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_logits_i8.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_gemm_w2a8.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_gemm_bf16.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/v20_gemm_bias_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_vocab_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v20_collectives.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/v20_moe.hip
 )
 
 set(V20_DECL_SRCS

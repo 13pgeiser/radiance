@@ -290,9 +290,17 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
             exp = b.expert_ceiling;
         } else if (b.lends) {
             /* The cache lends: size it for what live requests could need; it gives back what
-             * they do not. The experts keep what the host pool cannot hold. */
+             * they do not. The experts keep what the host pool cannot hold. When the fleet broker
+             * capped the grant below one full-length sequence's cache floor so the model fits on
+             * the card, keep the expert floor intact and let the cache size to the remaining room
+             * above its fixed per-sequence state. */
             exp = std::min(b.expert_floor, b.elastic);
-            kv  = std::min(kv_cap, std::max(b.elastic - exp, kv_one));
+            const int64_t kv_min =
+                (claimed && b.expert_floor > 0 && b.elastic < b.expert_floor + kv_one &&
+                 b.elastic - b.expert_floor >= b.kv_fixed + kMiB)
+                    ? b.kv_fixed + kMiB
+                    : kv_one;
+            kv  = std::min(kv_cap, std::max(b.elastic - exp, kv_min));
             exp = std::min(std::max(b.expert_ceiling, b.expert_floor), b.elastic - kv);
             /* One full-length sequence wins; experts it pushes off the card have no tier and the
              * planner refuses them. Warn here too, with the flags that fix it. */

@@ -1248,7 +1248,19 @@ void VideoDriver::finish_pass_locked(int64_t now) {
     case RAD_GEN_PASS_ADECODE: {
         VideoEvent e;
         e.kind = VideoEvent::AUDIO;
-        e.samples.assign(audio_host_, audio_host_ + j->n_samples * decl_.audio_channels);
+        /* Trim decoded audio to the exact video duration (round(frames / fps * sample_rate),
+         * ties to even) so an audio latent rounding up past the final video frame does not append
+         * an audible edge overhang/click after the video ends. */
+        int64_t emit_samples = j->n_samples;
+        if (decl_.fps_num > 0 && decl_.fps_den > 0 && j->geom.frames > 0 && decl_.sample_rate > 0) {
+            const int64_t num = (int64_t)j->geom.frames * decl_.fps_den * decl_.sample_rate;
+            const int64_t den = decl_.fps_num;
+            int64_t q = num / den;
+            const int64_t r2 = 2 * (num % den);
+            if (r2 > den || (r2 == den && (q & 1))) ++q;
+            if (q >= 0 && q < emit_samples) emit_samples = q;
+        }
+        e.samples.assign(audio_host_, audio_host_ + emit_samples * decl_.audio_channels);
         j->req->ticket->push(std::move(e));
         j->audio_done = true;
         break;

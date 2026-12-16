@@ -127,10 +127,8 @@ struct HyperConn {
     rad_buf    wr_[6] = { 0, 0, 0, 0, 0, 0 };
     int        n_wr_ = 0;
     /* The block input's own int8 pair is the rotated one (ActQ::q8_rot, a trunk stored rotated):
-     * the read writes its rotated codes there and its plain ones into `pq` / `ps`, a pair of this
-     * connection's that nothing reads. */
+     * the read writes its rotated codes directly there and omits plain codes. */
     bool       xrot = false;
-    rad_buf    pq = 0, ps = 0;
     /* The write with the all-reduce folded in; 0 when not requested or not served.
      * `op_ar_write6` is the same on the rotated 6-bit wire, declared only when a lossy payload is
      * accepted and issued on the steps ar_wire_is_exact rejects (every trunk all-reduce at a
@@ -306,10 +304,7 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
     int n_wr = 1;
     if (c.inject) wr[n_wr++] = w.inj;
     if (xrot) {
-        pq = decl_b(b, nm.f("%s.plain.q8", name), RAD_I8, { g.max_tok, g.n_embd });
-        ps = decl_b(b, nm.f("%s.plain.s8", name), RAD_F32, { g.max_tok, scale_groups(g.n_embd) });
-        if (!pq || !ps || w.x.g8 != RAD_SCALE_GROUP) return RAD_E_INVAL;
-        wr[n_wr++] = pq;     wr[n_wr++] = ps;
+        if (w.x.g8 != RAD_SCALE_GROUP) return RAD_E_INVAL;
         wr[n_wr++] = w.x.q8; wr[n_wr++] = w.x.s8;
     } else {
         if (c.quant)  { wr[n_wr++] = c.codes_i8 ? w.x.q8 : w.x.q; wr[n_wr++] = c.codes_i8 ? w.x.s8 : w.x.s; }
@@ -346,8 +341,11 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
         /* An unresolved handle is 0, not an error: without the fused kernel the pair runs and
          * takes_ar() always answers no. At four ranks only the exact form exists, declared over the
          * decode and verify rows. `wire` 0 is stated, not omitted, because rows constrain it. */
+        /* A library set none of whose rows is the fused write (Vega 20's, RDNA2's: libv20 or
+         * libr2d with libgeneric) does not know the op's name at all, which declare refuses as a
+         * misspelling rather than leaving the handle 0, so ask first. */
         const int64_t ar_rows = ar_exact_write_rows(g);
-        if (c.reduce && ar_rows >= 1)
+        if (c.reduce && ar_rows >= 1 && rad_op_declared(b, "ar_hc_write"))
             op_ar_write = rw(b, RAD_OP(b, "ar_hc_write",
                                 RAD_PARAMS(RAD_RANGE("M", 1, ar_rows), RAD_INT("n", g.n_embd),
                                            RAD_INT("hc", c.hc), RAD_INT("world_size", g.world),
@@ -370,9 +368,10 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
 
 inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
     if (!op_ar_write || src.top_k <= 0 || !src.ye || !src.ew || !src.sorted) return RAD_OK;
-    /* Two or four ranks. At four only the exact form exists (op_ar_write6 is 0). Other widths keep
-     * the block's own gather and both bounds stay 0. */
-    if (g.world != 2 && g.world != 4) return RAD_OK;
+    /* Two, four or six ranks. At four and six only the exact form exists (op_ar_write6 is 0).
+     * Other widths keep the block's own gather and both bounds stay 0. */
+    if (g.world != 2 && g.world != 4 && g.world != 6) return RAD_OK;
+    if (!rad_op_declared(b, "ar_gather_hc_write")) return RAD_OK;   /* as ar_hc_write, above */
     const bool shared = src.sh && src.sg;
     gsrc = src;
     /* Up to one pass's rows, capped at the write's own bound (ar_exact_write_rows): prefill chunks
@@ -456,10 +455,10 @@ inline void HyperConn::wread(RadCtx* c_, int64_t T) const {
                 RAD_W(w_inj),
                 brow_slice(w.x.x, 0, T, g.n_embd),
                 brow_slice(w.inj, 0, T, c.hc),
-                c.quant  ? brow_slice(xrot ? pq : c.codes_i8 ? w.x.q8 : w.x.q, 0, T,
-                                      g.n_embd) : RAD_NONE,
-                c.quant  ? brow_slice(xrot ? ps : c.codes_i8 ? w.x.s8 : w.x.s, 0, T,
-                                      scale_groups(g.n_embd)) : RAD_NONE,
+                (c.quant && !xrot) ? brow_slice(c.codes_i8 ? w.x.q8 : w.x.q, 0, T,
+                                                g.n_embd) : RAD_NONE,
+                (c.quant && !xrot) ? brow_slice(c.codes_i8 ? w.x.s8 : w.x.s, 0, T,
+                                                scale_groups(g.n_embd)) : RAD_NONE,
                 (c.rotate || xrot) ? brow_slice(xrot ? w.x.q8 : w.rq, 0, T, g.n_embd)
                                    : RAD_NONE,
                 (c.rotate || xrot) ? brow_slice(xrot ? w.x.s8 : w.rs, 0, T,
@@ -475,10 +474,10 @@ inline void HyperConn::read(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) con
                 c.inject ? RAD_W(w_inj) : RAD_NONE,
                 brow_slice(w.x.x, r0, rows, g.n_embd),
                 c.inject ? brow_slice(w.inj, r0, rows, c.hc) : RAD_NONE,
-                c.quant  ? brow_slice(xrot ? pq : c.codes_i8 ? w.x.q8 : w.x.q, r0, rows,
-                                      g.n_embd) : RAD_NONE,
-                c.quant  ? brow_slice(xrot ? ps : c.codes_i8 ? w.x.s8 : w.x.s, r0, rows,
-                                      scale_groups(g.n_embd)) : RAD_NONE,
+                (c.quant && !xrot) ? brow_slice(c.codes_i8 ? w.x.q8 : w.x.q, r0, rows,
+                                                g.n_embd) : RAD_NONE,
+                (c.quant && !xrot) ? brow_slice(c.codes_i8 ? w.x.s8 : w.x.s, r0, rows,
+                                                scale_groups(g.n_embd)) : RAD_NONE,
                 (c.rotate || xrot) ? brow_slice(xrot ? w.x.q8 : w.rq, r0, rows, g.n_embd)
                                    : RAD_NONE,
                 (c.rotate || xrot) ? brow_slice(xrot ? w.x.s8 : w.rs, r0, rows,
@@ -560,7 +559,7 @@ struct HcCastRoute {
     }
 
     void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
-        if (!op || !batch || !batch->control_vector) return;
+        if (!op || !batch || !(batch->control_vector & 5)) return;
         RAD_ISSUE_N(c_, op, rows,
                     brow_slice(h, r0, rows, hc * n),
                     praw(rtbl, RAD_F32, rtbl_elems),
@@ -634,7 +633,7 @@ struct HcCastAdd {
     }
 
     void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
-        if (!op || !batch || !batch->control_vector) return;
+        if (!op || !batch || !(batch->control_vector & 3)) return;
         RAD_ISSUE_N(c_, op, rows,
                     brow_slice(h, r0, rows, hc * n),
                     praw(dir, RAD_F32, n_experts * hc * n),
@@ -727,7 +726,7 @@ struct HcTokenGateEval {
     }
 
     void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
-        if (!op || !batch || !batch->control_vector) return;
+        if (!op || !batch || !(batch->control_vector & 3)) return;
         RAD_ISSUE_N(c_, op, rows,
                     brow_slice(h, r0, rows, hc * n),
                     praw(gtbl, RAD_F32, gtbl_elems),
@@ -783,7 +782,7 @@ struct HcTokenGatePid {
     }
 
     void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
-        if (!op || !batch || !batch->control_vector) return;
+        if (!op || !batch || !(batch->control_vector & 3)) return;
         RAD_ISSUE_N(c_, op, rows,
                     brow_slice(row_gates, r0, rows, n_gates),
                     praw(pid_cfg, RAD_F32, n_gates * 5),
@@ -865,7 +864,7 @@ struct HcTokenGateAdd {
     }
 
     void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
-        if (!op || !batch || !batch->control_vector) return;
+        if (!op || !batch || !(batch->control_vector & 3)) return;
         RAD_ISSUE_N(c_, op, rows,
                     brow_slice(h, r0, rows, hc * n),
                     praw(dir, RAD_F32, n_gates * hc * n),
@@ -943,7 +942,7 @@ struct HcCastTgateAdd {
     }
 
     void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
-        if (!op || !batch || !batch->control_vector) return;
+        if (!op || !batch || !(batch->control_vector & 3)) return;
         RAD_ISSUE_N(c_, op, rows,
                     brow_slice(h, r0, rows, hc * n),
                     praw(dir, RAD_F32, n_experts * hc * n),
@@ -1001,8 +1000,8 @@ struct HcProject {
         RadBufDecl d{};
         d.dtype    = RAD_I32;
         d.rank     = 2;
-        d.shape[0] = 2;
-        d.shape[1] = g.max_tok;
+        d.shape[0] = g.max_tok;
+        d.shape[1] = 2;
         d.kind     = RAD_BUF_DERIVED;
         d.domain   = RAD_DOMAIN_DEVICE;
         d.derive   = "projection_on_rows";

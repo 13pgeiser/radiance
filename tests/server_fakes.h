@@ -115,6 +115,7 @@ struct FakeTokenizer : ITokenizer {
 
 struct FakeChatTemplate : IChatTemplate {
     bool tools_ok = true;
+    mutable std::mutex spy_mu;
     /* What the last render was asked for, so a test can assert a request's options reached the
      * template. */
     mutable ChatRenderOptions last_opt;
@@ -125,8 +126,11 @@ struct FakeChatTemplate : IChatTemplate {
 
     int apply(const json& messages, const json& tools, const ChatRenderOptions& opt,
               ChatRender* out, std::string* why) const override {
-        last_opt = opt;
-        last_n_tools = (int)tools.size();
+        {
+            std::lock_guard<std::mutex> lk(spy_mu);
+            last_opt = opt;
+            last_n_tools = (int)tools.size();
+        }
         /* A template that raises on one variable, as Qwen3.8's does on an effort it does not
          * know. */
         if (!refuse_kwarg.empty() && opt.template_kwargs.count(refuse_kwarg)) {
@@ -172,8 +176,11 @@ struct FakeChatTemplate : IChatTemplate {
         if (opt.add_generation_prompt && reports_generation_prompt)
             out->generation_prompt = "<assistant>";
         out->prompt = s;
-        last_prompt = s;
-        last_tool_msgs = tool_msgs;
+        {
+            std::lock_guard<std::mutex> lk(spy_mu);
+            last_prompt = s;
+            last_tool_msgs = tool_msgs;
+        }
         /* A tool-calling template's grammar is lazy, and the laziness must survive the trip: a
          * non-lazy one would constrain the whole reply to be a call. */
         if (!tools.empty()) {

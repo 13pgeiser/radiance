@@ -2710,7 +2710,7 @@ TEST(op_vocabulary) {
          * issues them has no other host path. */
         "qsa_score", "qsa_select", "qsa_tail_store", "qsa_work", "kv_resolve", "dflash_conv",
         "router_topk", "moe_scatter", "router_topk_scatter", "router_gemm_topk_scatter",
-        "moe_gemm", "moe_gemm_q", "moe_gemm_q_mod4", "moe_gather",
+        "moe_gemm", "moe_gemm_q", "moe_gemm_q_mod4", "moe_gemm_q_sparse6", "moe_gather",
         "row_topk",
         "row_topk_merge", "pair_argmax", "logit_rerank",
         "gdn_conv_prep", "gdn_conv_update", "gdn_kkt_solve", "gdn_chunk_scan",
@@ -2734,6 +2734,8 @@ TEST(op_vocabulary) {
          * shuffles, DAT's depthwise conv, window and channel attention and gated mix. */
         "add_scaled", "pixel_unshuffle", "pixel_shuffle", "conv2d_dw", "attn_swin", "attn_xca_map",
         "attn_xca_apply", "gate_mix",
+        /* SeedVR2's colour fix (arch/seedvr2). */
+        "wavelet_blur",
         /* The music generator's (arch/minimaxmusic3): the codec's convolutions and activation, the
          * guided frame sampler and the frame embeddings, the window states of the latent
          * denoiser, and the index helpers that feed them. */
@@ -2779,6 +2781,8 @@ TEST(op_vocabulary) {
         /* LTX-2.5's diffusion decoder: its rotary's voxel coordinates and its neighborhood
          * attention. */
         "vol_index", "attn_na3d",
+        /* FlashVSR's block-sparse attention: the selection and the attention it masks. */
+        "attn_block_select", "attn_block_sparse",
         /* Unlimited-OCR's SAM tower: windowed attention with decomposed relative position. */
         "sam_attn",
         /* A pipelined prefill's first-piece KV length, a device length less a device offset. */
@@ -9757,7 +9761,6 @@ TEST(reference_attention_validates_all_outer_bounds_and_biases_before_writing) {
     }
 }
 
-RAD_TEST_MAIN()
 
 /* scatter_rows: the three rules that distinguish it from the gather it mirrors, each because the
  * destination is live memory (a KV pool other sequences use) rather than a fresh buffer. */
@@ -11553,6 +11556,18 @@ TEST(tconv_dw_convolves_each_position_across_frames) {
     }
 }
 
+/* wavelet_blur at dilation 2 over two one-row frames: the taps past an edge read the edge
+ * (torch's replicate padding), and neither frame reads the other. Frame 0, [0 4 8 12], becomes
+ * [1 2 1] / 4 over (0, 0, 8), (0, 4, 12), (0, 8, 12) and (4, 12, 12). */
+TEST(wavelet_blur_replicates_edges_frame_by_frame) {
+    T x(RAD_F32, {8, 1}); x.f({0, 4, 8, 12, 16, 16, 16, 16});
+    T geom(RAD_I32, {4}); geom.n({2, 1, 4, 2});
+    T y(RAD_F32, {8, 1});
+    CHECK_OK(run("wavelet_blur", A().t(x).t(geom).t(y).i("M", 8).i("n", 1).s("dtype", "f32")));
+    const float want[8] = { 2, 5, 7, 10, 16, 16, 16, 16 };
+    for (int r = 0; r < 8; ++r) CHECK_EQ(y.at(r), want[r]);
+}
+
 /* resize_bilinear as torch's align_corners=False at a size: 2 x 2 to 4 x 4 gives the familiar
  * [[1, 1.25, 1.75, 2], [1.5, 1.75, 2.25, 2.5], [2.5, 2.75, 3.25, 3.5], [3, 3.25, 3.75, 4]]. The
  * first row's source clamps to 0; the last's is 1.25, whose neighbour is clamped to row 1, so it
@@ -12049,6 +12064,137 @@ TEST(vsa_ops_refuse_a_wrong_grid_a_bad_selection_and_half_a_pair) {
     vsa_params(b, 4, 2, 1, 1, 2, 1, 0.5);
     CHECK_EQ(run("vsa_select", b), RAD_E_SHAPE);
     CHECK(sel.mem == before);
+}
+
+/* The top-CDF form over five one-row video tiles (a 1 x 1 x 5 grid), q 1, so tile j scores k[j]
+ * and p is its softmax. Equal scores make p 0.2 each and the running sums 0.2, 0.4, 0.6, 0.8, 1
+ * in ascending tile order: cdf 0.7 (cut 0.3) drops tile 0 and cdf 0.5 tiles 0 and 1, the lower
+ * tiles first. Scores [3, 0, 0, 0, 0] put 0.834 on tile 0 and 0.0415 on each other, whose sums
+ * stay under the 0.2 cut of cdf 0.8: tile 0 alone, then a 1 x 1 x 3 window adds the query tile's
+ * neighbours along w (tile 4: 3 and 4). Rows end in -1 to k_cap. */
+TEST(vsa_select_top_cdf_keeps_the_mass_ascending_and_the_window) {
+    struct Case { float k[5]; double cdf; int64_t sta; int64_t row; int64_t want[6]; };
+    static const Case kCases[] = {
+        { { 1, 1, 1, 1, 1 }, 0.7, 0, 0, { 1, 2, 3, 4, -1, -1 } },
+        { { 1, 1, 1, 1, 1 }, 0.5, 0, 2, { 2, 3, 4, -1, -1, -1 } },
+        { { 3, 0, 0, 0, 0 }, 0.8, 0, 4, { 0, -1, -1, -1, -1, -1 } },
+        { { 3, 0, 0, 0, 0 }, 0.8, 3, 4, { 0, 3, 4, -1, -1, -1 } },
+        { { 3, 0, 0, 0, 0 }, 0.8, 3, 2, { 0, 1, 2, 3, -1, -1 } } };
+    for (const Case& c : kCases) {
+        T q(RAD_F32, {5, 1}); q.f({1, 1, 1, 1, 1});
+        T k(RAD_F32, {5, 1}); k.f({c.k[0], c.k[1], c.k[2], c.k[3], c.k[4]});
+        T segs(RAD_I32, {2}); segs.n({0, 5});
+        T geom(RAD_I32, {RAD_VGEOM_N}); vsa_geom(geom, 1, 1, 5);
+        T sel(RAD_I32, {1, 5, 6}); sel.n(std::vector<int64_t>(30, -7));
+        A a; a.t(q).t(k).tnull().t(segs).t(geom).t(sel).tnull();
+        a.i("M", 5).i("head_dim", 1).i("tile_t", 1).i("tile_h", 1).i("tile_w", 1).i("patch", 1)
+         .d("cdf", c.cdf).d("scale", 1.0);
+        if (c.sta) a.i("sta_t", 1).i("sta_h", 1).i("sta_w", c.sta);
+        CHECK_OK(run("vsa_select", a));
+        for (int64_t s = 0; s < 6; ++s) CHECK_EQ(sel.iat(c.row * 6 + s), c.want[s]);
+    }
+}
+
+/* The top-CDF form rounds as NABLA's bf16 reference does: ten tiles of equal score in bf16 have
+ * p = bf16(0.1) = 0.10009765625, and the second running sum 0.2001953125 reaches the cut
+ * bf16(1 - 0.8), which is the same value, so only tile 0 is dropped. The window is in tiles: a
+ * 2 x 4 x 8 grid of 1 x 2 x 2 boxes (2 x 2 x 4 tiles) with a window of 1 x 1 x 3 around tile
+ * (1, 1, 3) adds tile (1, 1, 2), 14, and nothing in frame 0. */
+TEST(vsa_select_top_cdf_rounds_to_bf16_and_windows_in_tiles) {
+    {
+        T q(RAD_BF16, {10, 1}); q.f(std::vector<float>(10, 0.0f));
+        T k(RAD_BF16, {10, 1}); k.f(std::vector<float>(10, 0.0f));
+        T segs(RAD_I32, {2}); segs.n({0, 10});
+        T geom(RAD_I32, {RAD_VGEOM_N}); vsa_geom(geom, 1, 1, 10);
+        T sel(RAD_I32, {1, 10, 10});
+        A a; a.t(q).t(k).tnull().t(segs).t(geom).t(sel).tnull();
+        a.i("M", 10).i("head_dim", 1).i("tile_t", 1).i("tile_h", 1).i("tile_w", 1).i("patch", 1)
+         .d("cdf", 0.8);
+        CHECK_OK(run("vsa_select", a));
+        for (int64_t s = 0; s < 10; ++s) CHECK_EQ(sel.iat(9 * 10 + s), s < 9 ? s + 1 : -1);
+    }
+    /* q 0: every tile has p 1/16; cdf 0.01 keeps only the last tile in ascending order, 15. */
+    T q(RAD_F32, {64, 1}); q.f(std::vector<float>(64, 0.0f));
+    T k(RAD_F32, {64, 1}); k.f(std::vector<float>(64, 0.0f));
+    T segs(RAD_I32, {2}); segs.n({0, 64});
+    T geom(RAD_I32, {RAD_VGEOM_N}); vsa_geom(geom, 2, 4, 8);
+    T sel(RAD_I32, {1, 16, 16});
+    A a; a.t(q).t(k).tnull().t(segs).t(geom).t(sel).tnull();
+    a.i("M", 64).i("head_dim", 1).i("tile_t", 1).i("tile_h", 2).i("tile_w", 2).i("patch", 1)
+     .d("cdf", 0.01).i("sta_t", 1).i("sta_h", 1).i("sta_w", 3);
+    CHECK_OK(run("vsa_select", a));
+    const int64_t want[16] = { 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+    for (int64_t s = 0; s < 16; ++s) CHECK_EQ(sel.iat(15 * 16 + s), want[s]);
+}
+
+/* attn_vsa without `sparsity` reads rows of any length ended by -1. Over the small geometry with
+ * q 0 a row's output is the mean of v = row index over what it sees: tile 2 selecting [9, 4]
+ * sees the prefix (sum 351), tile 4's 16 rows (sum 1744) and tile 9's 6 (sum 1305): 3400 / 49;
+ * tile 9 selecting nothing sees the prefix alone, 13. A tile after a -1, a descending row, a
+ * prefix tile or -2 are refused; with `sparsity` a -1 is refused too. */
+TEST(attn_vsa_reads_padded_rows) {
+    const int64_t R = kVsaRows;
+    std::vector<float> rows((size_t)R);
+    for (int64_t r = 0; r < R; ++r) rows[(size_t)r] = (float)r;
+    T q(RAD_F32, {R, 1}); q.f(std::vector<float>((size_t)R, 0.0f));
+    T k(RAD_F32, {R, 1}); k.f(std::vector<float>((size_t)R, 0.0f));
+    T v(RAD_F32, {R, 1}); v.f(rows);
+    T segs(RAD_I32, {4}); segs.n({0, 13, 27, R});
+    T geom(RAD_I32, {RAD_VGEOM_N}); vsa_geom(geom, 6, 10, 14);
+    std::vector<int64_t> pad(30, -1);
+    for (int64_t i = 2; i < 9; ++i) pad[(size_t)(i * 3)] = 2;
+    pad[6] = 4; pad[7] = 9;
+    auto attn = [&](const std::vector<int64_t>& row, T& o, bool sparsity) {
+        T sel(RAD_I32, {1, 10, 3}); sel.n(row);
+        A a; a.t(q).t(k).t(v).t(segs).t(geom).t(sel).tnull().tnull().t(o);
+        a.i("M", R).i("head_dim", 1).i("tile_t", 4).i("tile_h", 4).i("tile_w", 4).i("patch", 2);
+        if (sparsity) a.d("sparsity", 0.9);
+        return run("attn_vsa", a);
+    };
+    T o(RAD_F32, {R, 1});
+    CHECK_OK(attn(pad, o, false));
+    CHECK_NEAR(o.at(27), 3400.0f / 49.0f, 1e-4);
+    CHECK_NEAR(o.at(236), 13.0f, 1e-4);
+    CHECK_NEAR(o.at(0), 118.0f, 1e-4);
+    for (auto [slot, value] : { std::pair<int, int64_t>{ 11, 5 }, { 8, 5 }, { 7, 3 }, { 7, 1 }, { 8, -2 } }) {
+        std::vector<int64_t> bad = pad;
+        bad[(size_t)slot] = value;
+        T o2(RAD_F32, {R, 1});
+        CHECK_EQ(attn(bad, o2, false), RAD_E_INVAL);
+    }
+    T o3(RAD_F32, {R, 1});
+    CHECK_EQ(attn(pad, o3, true), RAD_E_INVAL);
+}
+
+/* What the top-CDF form refuses: both or neither of `sparsity` and `cdf`, a cdf outside (0, 1],
+ * the coarse branch, a window without `cdf` or with a missing extent (RAD_E_INVAL); and a k_cap
+ * short of V (RAD_E_SHAPE). */
+TEST(vsa_select_top_cdf_refuses_a_mixed_mode) {
+    T q(RAD_F32, {4, 1}); q.f({1, 1, 1, 1});
+    T v(RAD_F32, {4, 1}); v.f({1, 1, 1, 1});
+    T segs(RAD_I32, {2}); segs.n({0, 4});
+    T geom(RAD_I32, {RAD_VGEOM_N}); vsa_geom(geom, 1, 1, 4);
+    auto select = [&](int64_t kc, bool coarse, auto&& with) {
+        T sel(RAD_I32, {1, 4, kc});
+        T co(RAD_F32, {1, 4, 1});
+        A a; a.t(q).t(q);
+        if (coarse) a.t(v); else a.tnull();
+        a.t(segs).t(geom).t(sel);
+        if (coarse) a.t(co); else a.tnull();
+        a.i("M", 4).i("head_dim", 1).i("tile_t", 1).i("tile_h", 1).i("tile_w", 1).i("patch", 1);
+        with(a);
+        return run("vsa_select", a);
+    };
+    CHECK_OK(select(4, false, [](A& a) { a.d("cdf", 0.9).i("sta_t", 1).i("sta_h", 1).i("sta_w", 1); }));
+    CHECK_EQ(select(4, false, [](A& a) { a.d("cdf", 0.9).d("sparsity", 0.5); }), RAD_E_INVAL);
+    CHECK_EQ(select(4, false, [](A&) {}), RAD_E_INVAL);
+    CHECK_EQ(select(4, false, [](A& a) { a.d("cdf", 0.0); }), RAD_E_INVAL);
+    CHECK_EQ(select(4, false, [](A& a) { a.d("cdf", 1.5); }), RAD_E_INVAL);
+    CHECK_EQ(select(4, true, [](A& a) { a.d("cdf", 0.9); }), RAD_E_INVAL);
+    CHECK_EQ(select(4, false, [](A& a) { a.d("sparsity", 0.5).i("sta_t", 1).i("sta_h", 1).i("sta_w", 1); }),
+             RAD_E_INVAL);
+    CHECK_EQ(select(4, false, [](A& a) { a.d("cdf", 0.9).i("sta_t", 1).i("sta_w", 1); }), RAD_E_INVAL);
+    CHECK_EQ(select(3, false, [](A& a) { a.d("cdf", 0.9); }), RAD_E_SHAPE);
 }
 
 /* ================================================================== the audio vocoder
@@ -13187,6 +13333,85 @@ TEST(attn_na3d_attends_the_inward_shifted_window) {
     }
 }
 
+/* attn_block_select: windows on a 2 x 2 grid, radius 0, so query block i's candidates are key
+ * blocks i % 4 (keys 0) and i % 4 + 4 (keys 1) with probabilities 1 - sigmoid(c_i) and sigmoid(c_i).
+ * With topk 7 the threshold is the eighth largest of the sixteen, row 0's larger: rows 1-7 keep
+ * their second candidate and row 0, left empty, its first. */
+TEST(attn_block_select_keeps_one_threshold_a_head) {
+    T q(RAD_F32, {8, 1});
+    q.f({0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f});
+    T k(RAD_F32, {8, 1});
+    k.f({0, 0, 0, 0, 1, 1, 1, 1});
+    for (const int topk : {7, 16}) {
+        T p(RAD_F32, {8, 8}), m(RAD_U8, {8, 8});
+        A a; a.t(q).t(k).t(p).t(m).i("M", 8).i("heads", 1).i("head_dim", 1).i("grid_h", 2)
+            .i("grid_w", 2).i("radius", 0).i("topk", topk);
+        CHECK_OK(run("attn_block_select", a));
+        for (int i = 0; i < 8; ++i) {
+            const double hi = 1.0 / (1.0 + std::exp(-0.25 * (i + 1)));
+            for (int j = 0; j < 8; ++j) {
+                const bool first = j == i % 4, second = j == i % 4 + 4;
+                CHECK_NEAR(p.at(i * 8 + j), first ? 1.0 - hi : second ? hi : -1.0, 1e-6);
+                const bool kept = topk == 16 ? first || second : i ? second : first;
+                CHECK_EQ(m.iat(i * 8 + j), kept ? 1 : 0);
+            }
+        }
+    }
+    /* Runtime geom override {grid_h, grid_w, topk} supersedes static params (FlashVSR smaller clips). */
+    {
+        T p(RAD_F32, {8, 8}), m(RAD_U8, {8, 8}), geom(RAD_I32, {3});
+        geom.n({2, 2, 7});
+        A a; a.t(q).t(k).t(p).t(m).t(geom).i("M", 8).i("heads", 1).i("head_dim", 1)
+            .i("grid_h", 8).i("grid_w", 8).i("radius", 0).i("topk", 999);
+        CHECK_OK(run("attn_block_select", a));
+        for (int i = 0; i < 8; ++i) {
+            const double hi = 1.0 / (1.0 + std::exp(-0.25 * (i + 1)));
+            for (int j = 0; j < 8; ++j) {
+                const bool first = j == i % 4, second = j == i % 4 + 4;
+                CHECK_NEAR(p.at(i * 8 + j), first ? 1.0 - hi : second ? hi : -1.0, 1e-6);
+                CHECK_EQ(m.iat(i * 8 + j), (i ? second : first) ? 1 : 0);
+            }
+        }
+    }
+}
+
+/* attn_block_sparse: blocks of two rows; query block 0 sees key block 1 only, block 1 both. Without
+ * a mask every row sees every key. */
+TEST(attn_block_sparse_attends_the_kept_blocks) {
+    const int64_t M = 4, hd = 2;
+    auto val = [](int64_t i) { return (float)((i * 29) % 23 - 11) / 8.0f; };
+    std::vector<float> qv(M * hd), kv(M * hd), vv(M * hd);
+    for (int64_t i = 0; i < M * hd; ++i) { qv[i] = val(i); kv[i] = val(i + 7); vv[i] = val(i + 13); }
+    T q(RAD_F32, {M, hd}); q.f(qv);
+    T k(RAD_F32, {M, hd}); k.f(kv);
+    T v(RAD_F32, {M, hd}); v.f(vv);
+    T mask(RAD_U8, {2, 2}); mask.n({0, 1, 1, 1});
+    for (const bool masked : {true, false}) {
+        T o(RAD_F32, {M, hd});
+        A a; a.t(q).t(k).t(v);
+        if (masked) a.t(mask); else a.tnull();
+        a.t(o).i("M", M).i("heads", 1).i("head_dim", hd).i("block", 2).s("dtype", "f32");
+        CHECK_OK(run("attn_block_sparse", a));
+        for (int64_t r = 0; r < M; ++r) {
+            const int64_t first = masked && r < 2 ? 2 : 0;
+            std::vector<double> sc;
+            double mx = -1e30, sum = 0;
+            for (int64_t j = first; j < M; ++j) {
+                double d = 0;
+                for (int64_t e = 0; e < hd; ++e) d += (double)qv[r * hd + e] * kv[j * hd + e];
+                sc.push_back(d / std::sqrt(2.0));
+                mx = std::max(mx, sc.back());
+            }
+            for (double& x : sc) { x = std::exp(x - mx); sum += x; }
+            for (int64_t e = 0; e < hd; ++e) {
+                double want = 0;
+                for (int64_t j = first; j < M; ++j) want += sc[j - first] / sum * vv[j * hd + e];
+                CHECK_NEAR(o.at(r * hd + e), want, 1e-5);
+            }
+        }
+    }
+}
+
 /* vol_index: a 2 x 2 x 3 volume's coordinates, component-major; voxel 7 is (1, 0, 1). */
 TEST(vol_index_writes_each_voxels_coordinates) {
     T g(RAD_I32, {3}); g.n({2, 2, 3});
@@ -13746,6 +13971,39 @@ TEST(collective_rendezvous_recovers_after_a_timeout) {
     set_timeout(0);
 }
 
+/* A multi-model fleet process can keep models of different TP sizes (e.g. TP4 and TP2) resident
+ * simultaneously; each world size gets its own host collective group. */
+TEST(collective_different_world_sizes_coexist_in_same_process) {
+    const RadKernelInfo* k = nullptr;
+    const int nk = api().kernel_count();
+    for (int i = 0; i < nk; ++i) {
+        const RadKernelInfo* ki = api().kernel_at(i);
+        if (ki && std::strcmp(ki->name, "ref_all_reduce") == 0) { k = ki; break; }
+    }
+    REQUIRE(k != nullptr && k->init != nullptr && k->fini != nullptr);
+    RadParam p4 = RAD_INT("world_size", 4);
+    RadParam p2 = RAD_INT("world_size", 2);
+    void* inst4[4] = {};
+    void* inst2[2] = {};
+    for (int r = 0; r < 4; ++r) CHECK_OK(k->init(&p4, 1, r, 4, &inst4[r]));
+    /* Opening a 2-rank group while the 4-rank group is live must succeed. */
+    for (int r = 0; r < 2; ++r) CHECK_OK(k->init(&p2, 1, r, 2, &inst2[r]));
+    T x0(RAD_F32, {2}); x0.f({3, 4});
+    T x1(RAD_F32, {2}); x1.f({7, 8});
+    int st[2] = { 1, 1 };
+    auto body2 = [&](int r, T& x) {
+        A a; a.t(x).tnull().i("world_size", 2).i("numel", 2).s("dtype", "f32").i("exact", 1);
+        st[r] = run("all_reduce", a, r, 2);
+    };
+    std::thread t1(body2, 1, std::ref(x1));
+    body2(0, x0);
+    t1.join();
+    CHECK_OK(st[0]); CHECK_OK(st[1]);
+    CHECK_EQ(x0.at(0), 10.0f); CHECK_EQ(x1.at(1), 12.0f);
+    for (int r = 0; r < 2; ++r) k->fini(inst2[r]);
+    for (int r = 0; r < 4; ++r) k->fini(inst4[r]);
+}
+
 /* ================================================================== the GEMM summation order
  * Each output of libref's GEMMs is one chain (ref_common.h): acc from zero, acc + a[k] * b[k] over
  * ascending k with two roundings a step, then the bias; quantised, a sub-chain per scale group
@@ -14202,6 +14460,12 @@ std::vector<Geo> geometries() {
         G("moe_gemm_q_mod4", "M", 3, a.i("M", R).i("N", 16).i("K", 128).i("n_expert", 5)
                                      .i("top_k", 2).i("group", 128).s("a_order", "sorted")
                                      .s("dtype", "fp8a8")),
+        G("moe_gemm_q_sparse6", "M", 3, a.i("M", R).i("N", 16).i("K", 128).i("n_expert", 13)
+                                     .i("top_k", 2).i("group", 128).i("skip_mod6", 0)
+                                     .s("a_order", "token").s("dtype", "fp8a8")),
+        G("moe_gemm_q_sparse6", "M", 3, a.i("M", R).i("N", 16).i("K", 128).i("n_expert", 13)
+                                     .i("top_k", 2).i("group", 128).i("skip_mod6", 5)
+                                     .s("a_order", "sorted").s("dtype", "w4a8")),
         G("moe_gather", "M", 3, a.i("M", R).i("n", 8).i("top_k", 2).s("dtype", "f32")),
         G("row_topk", "M", 3, a.i("M", R).i("N", 20).i("R", 4).s("dtype", "f32")),
         G("row_topk_merge", "M", 3, a.i("M", R).i("R", 4).i("world_size", 2).s("dtype", "f32")),
@@ -14292,6 +14556,7 @@ std::vector<Geo> geometries() {
         G("pixel_shuffle", "M", 16, a.i("M", R).i("C", 3).i("r", 2).s("dtype", "bf16")),
         G("conv2d_dw", "M", 16, a.i("M", R).i("n", 5).i("width", 4).i("k", 3).s("act", "gelu")
                                 .s("dtype", "bf16")),
+        G("wavelet_blur", "M", 7, a.i("M", R).i("n", 3).s("dtype", "f32")),
         G("attn_swin", "M", 16, a.i("M", R).i("head_dim", 4).i("n_head", 2).i("width", 4)
                                 .i("win_h", 2).i("win_w", 2).i("shift_h", 1).i("shift_w", 1)
                                 .d("scale", 0.5).s("dtype", "bf16")),
@@ -14456,6 +14721,10 @@ std::vector<Geo> geometries() {
         G("vol_index", "M", 7, a.i("M", R)),
         G("attn_na3d", "M", 7, a.i("M", R).i("head_dim", 8).i("kt", 3).i("kh", 3).i("kw", 3)
                                .s("dtype", "f32")),
+        G("attn_block_select", "M", 8, a.i("M", R).i("heads", 2).i("head_dim", 8).i("grid_h", 2)
+                                       .i("grid_w", 2).i("radius", 1).i("topk", 5)),
+        G("attn_block_sparse", "M", 8, a.i("M", R).i("heads", 2).i("head_dim", 8).i("block", 4)
+                                       .s("dtype", "f32")),
         G("tile_crop", "M", 7, a.i("M", R).i("C", 3).s("dtype", "f32")),
         G("tile_stitch", "M", 100, a.i("M", R).i("tile", 4).i("stride", 3).i("scale", 2).i("p", 2)
                                    .i("C", 3).s("dtype", "f32")),
@@ -15544,3 +15813,39 @@ TEST(hc_cast_add_geodesic_scale_invariant_and_safe) {
     CHECK_NEAR(h.at(4), -1.0, 1e-6);
     CHECK_NEAR(h.at(5), 0.0, 1e-6);
 }
+
+TEST(op_moe_gemm_q_sparse6_keeps_global_routes) {
+    const int64_t ne = 13, N = 2, K = 3, top_k = 2, M = 7, Trows = M * top_k;
+    for (int skip = 0; skip < 6; ++skip) for (bool sorted_a : {false, true}) {
+        const int64_t count = ne - (ne + 5 - skip) / 6;
+        T act(RAD_F32, {sorted_a ? Trows : M, K});
+        std::vector<float> av((size_t)(sorted_a ? Trows : M) * K);
+        for (size_t i = 0; i < av.size(); ++i) av[i] = (float)(i % 7 + 1);
+        act.f(av);
+        T as(RAD_F32, {sorted_a ? Trows : M, 1});
+        as.f(std::vector<float>((size_t)(sorted_a ? Trows : M), 1.0f));
+        T w(RAD_F32, {count, N, K}), ws(RAD_F32, {count, 1, 1});
+        std::vector<float> weights;
+        for (int64_t e = 0; e < ne; ++e) if (e % 6 != skip)
+            for (int64_t n = 0; n < N; ++n) for (int64_t k = 0; k < K; ++k)
+                weights.push_back((float)(10 * e + 3 * n + k));
+        w.f(weights); ws.f(std::vector<float>((size_t)count, 1.0f));
+        T sorted(RAD_I32, {Trows}), off(RAD_I32, {ne + 1}), y(RAD_F32, {Trows, N});
+        std::vector<int64_t> ids, offsets;
+        for (int64_t i = 0; i < Trows; ++i) ids.push_back(i < ne ? i : -1);
+        for (int64_t i = 0; i <= ne; ++i) offsets.push_back(i);
+        sorted.n(ids); off.n(offsets); y.f(std::vector<float>((size_t)Trows * N, -999));
+        A a;
+        a.t(act).t(as).t(w).t(ws).t(sorted).t(off).t(y)
+         .i("M", M).i("N", N).i("K", K).i("n_expert", ne).i("top_k", top_k)
+         .i("skip_mod6", skip).s("a_order", sorted_a ? "sorted" : "token").s("dtype", "f32");
+        REQUIRE_EQ(run("moe_gemm_q_sparse6", a), RAD_OK);
+        for (int64_t e = 0; e < Trows; ++e) for (int64_t n = 0; n < N; ++n) {
+            float want = 0;
+            if (e < ne && e % 6 != skip) for (int64_t k = 0; k < K; ++k)
+                want += act.at((sorted_a ? e : e / top_k) * K + k) * (float)(10 * e + 3 * n + k);
+            CHECK_EQ(y.at(e * N + n), want);
+        }
+    }
+}
+RAD_TEST_MAIN()

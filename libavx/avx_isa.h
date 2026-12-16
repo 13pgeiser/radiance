@@ -143,7 +143,7 @@ int         avx_par_force(int threads);
     /* ---- mixture of experts */                                                                 \
     X(router_topk)          X(moe_scatter)          X(moe_gemm)             X(moe_gemm_q)         \
     X(moe_gather)           X(row_topk)             X(row_topk_merge)       X(logit_rerank)     \
-    X(moe_gemm_q_mod4)      X(pair_argmax)          \
+    X(moe_gemm_q_mod4)      X(moe_gemm_q_sparse6)   X(pair_argmax)          \
     X(router_topk_scatter)  X(router_gemm_topk_scatter)                                          \
     /* ---- gated delta net */                                                                    \
     X(gdn_conv_prep)        X(gdn_conv_update)      X(gdn_kkt_solve)        X(gdn_chunk_scan)     \
@@ -163,12 +163,14 @@ int         avx_par_force(int threads);
     /* ---- the upscalers */                                                                      \
     X(add_scaled)           X(pixel_unshuffle)      X(pixel_shuffle)        X(conv2d_dw)          \
     X(attn_swin)            X(attn_xca_map)         X(attn_xca_apply)       X(gate_mix)           \
+    X(wavelet_blur)                                                                               \
     /* ---- video generation */                                                                   \
     X(rms_mod)              X(rms_mod_had_quant_i8g) X(flow_x0_step)        X(patch_unfold)       \
     X(vtile_gather)         X(vtile_stitch)         X(grid_pos3)            X(vsa_select)         \
     X(attn_vsa)             X(conv3d_ndhwc)         X(group_norm)           X(tconv_dw)           \
     X(resize_bilinear)      X(patch_fold)           X(flow_renoise)         X(flow_res_multistep) \
     X(cond_aug)             X(vtile_plan)           X(vtile_crop)           X(vtile_join)         \
+    X(attn_block_select)    X(attn_block_sparse)                                                  \
     /* ---- Wan 2.2 TI2V */                                                                       \
     X(flow_unipc_step)      X(timestep_embed_f64)   X(wan_vae_frame_cu)     X(wan_vae_history)    \
     X(wan_vae_expand)       X(wan_unpatch)          X(wan_mod_norm)         X(wan_gated_add)      \

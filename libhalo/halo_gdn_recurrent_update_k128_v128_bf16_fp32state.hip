@@ -919,7 +919,7 @@ static int ru_update_launch(
   // Anchor bounds: six columns are addressed (three anchor, three factor), and the factor block
   // (indices_width tokens of RU_FSTR) must fit in one head's slice of a slot. Keep these before
   // the staged path, which returns early and is the shipped anchor path.
-  if (anc && indices_width < 6) return -4;
+  if (anc && (indices_width < 6 || indices_width > RU_TMAX)) return -4;
   if (anc && (long)indices_width * RU_FSTR > state_head_stride) return -3;
   if (ab_is_bf16 && !nm0 && vs == 1 && indices_width <= RU_TMAX) {
 #define RU_PICKSTG2(ANCC, SDTC)                                                               \

@@ -1,9 +1,0 @@
-{
- "model": "Inkling-2-Mini",
- "mode": "project",
- "layer_range": [
-  6,
-  23
- ],
- "scale": 0.6
-}

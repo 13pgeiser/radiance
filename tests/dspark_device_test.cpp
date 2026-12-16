@@ -218,10 +218,18 @@ int main(int argc,char** argv) {
     check(argc==2 || (argc==4 && !std::strcmp(argv[2],"--head-weights")),"usage: dspark_device_test libr4d.so [--head-weights file]");
     int n_devices = 0;
     if (hipGetDeviceCount(&n_devices) != hipSuccess || n_devices == 0) return 77;
-    KernelPlugin plug;
+    KernelPlugin plug, gen_plug;
     if (!plug.open_raw(argv[1])) { std::fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
-    Fn fn=symbol(plug,"r4d_rad_dflash_markov_greedy");
-    Fn fn_f32=symbol(plug,"r4d_rad_dflash_markov_greedy_f32");
+    Fn fn = plug.sym<Fn>("r4d_rad_dflash_markov_greedy");
+    Fn fn_f32 = plug.sym<Fn>("r4d_rad_dflash_markov_greedy_f32");
+    if (!fn || !fn_f32) {
+        std::string p(argv[1]);
+        const size_t sl = p.find_last_of('/');
+        const std::string gen_path = (sl == std::string::npos ? "" : p.substr(0, sl + 1)) + "libgeneric.so";
+        check(gen_plug.open_raw(gen_path.c_str()), "dlopen libgeneric.so");
+        if (!fn) fn = symbol(gen_plug, "gen_rad_dflash_markov_greedy");
+        if (!fn_f32) fn_f32 = symbol(gen_plug, "gen_rad_dflash_markov_greedy_f32");
+    }
     if(argc==4) { checkpoint_head(symbol(plug,"r4d_rad_logits_gemm"),fn_f32,argv[3]); return 0; }
     for(int r:{32,64,128,512}) { markov(fn,r,false); markov(fn_f32,r,true); }
     near_tie(fn,fn_f32);

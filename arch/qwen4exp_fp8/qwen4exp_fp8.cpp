@@ -82,6 +82,7 @@
  * The vision tower is declared through arch/common/rad_block_vit.h, only when the container
  * carries one and the deployment asked for media; rad-convert writes only declared weights.
  */
+#include <atomic>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -273,9 +274,9 @@ struct Model {
      * spanned step sorts its slots once and each expert's run is the step's. A sizing declare
      * takes it from the real one, as span_on. */
     bool      pass_step = false;
-    /* {0, pass, T} for a step wider than a pass (pipe_bounds): the windows of the indexer's score
-     * plane and the delta net's pieces. A transient (declare), uploaded by every step that reads
-     * it -- the first two from the pinned host copy `pipe_cu_h`, made once. */
+    /* {0, pass, T, 0, tail_wn} for a step wider than a pass (pipe_bounds): the windows of the
+     * indexer's score plane and the delta net's pieces. A transient (declare), uploaded from a
+     * small pinned host table `pipe_cu_h` by every step that reads it. */
     rad_buf   b_pipe_cu = 0;
     int32_t*  pipe_cu_h = nullptr;
     bool      pipe_cu_tried = false;
@@ -402,6 +403,83 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     return RAD_OK;
 }
 
+/* Whether the container names a DFlash2 drafter at all (`draft.architectures`), by its
+ * declared metadata and never by the model's name. */
+static bool dflash2_named(const RadModelMeta* meta) {
+    const char* da = rad_meta_gets(meta, "draft.architectures", "");
+    return da && std::strstr(da, "DFlash2");
+}
+
+/* Why the container's DFlash2 drafter cannot be served, written to `why`; false when it can. The
+ * checks are the metadata a declare would otherwise refuse by name (declare_dflash2_from_meta,
+ * drafter_geom): the taps, the drafter's geometry, its selector, its vocabulary and the scalings
+ * this block does not apply. The probe uses it so a malformed drafter turns speculation off
+ * (`num-speculative-tokens auto` resolves to 0) rather than failing the load, and declare uses it
+ * so no tap and no drafter are declared for one. What depends on the deployment (a head count
+ * that does not divide the ranks, a missing tensor) is still refused where it is found. */
+static bool dflash2_meta_problem(const RadModelMeta* meta, char* why, size_t n) {
+    const int64_t n_layer = meta->n_layers;
+    const char* ids = rad_meta_gets(meta, "draft.dflash_config.target_layer_ids", nullptr);
+    /* Every id named must be a layer of this model (parse_layer_ids drops the others: a drafter
+     * naming a layer this model lacks belongs to another target). Counted past MAX_TAPS, which
+     * declare caps at as before. */
+    int taps[64];
+    int named = 0;
+    for_each_token(ids, [&](const char*, size_t) { return ++named < 64; });
+    const int kept = parse_layer_ids(ids, n_layer, taps, 64);
+    if (kept <= 0 || kept != named) {
+        std::snprintf(why, n, "draft.dflash_config.target_layer_ids '%s' does not name %s of this "
+                      "model's %lld layers", ids ? ids : "", kept <= 0 ? "any" : "only",
+                      (long long)n_layer);
+        return true;
+    }
+    const char* pre = drafter_layer_prefix(meta);
+    char key[160];
+    auto geti = [&](const char* k) {
+        std::snprintf(key, sizeof key, "%s%s", pre, k);
+        return rad_meta_geti(meta, key, 0);
+    };
+    auto getf = [&](const char* k) {
+        std::snprintf(key, sizeof key, "%s%s", pre, k);
+        return rad_meta_getf(meta, key, 0.0);
+    };
+    const long long layers = geti("num_hidden_layers"), hd = geti("head_dim");
+    const long long heads = geti("num_attention_heads"), kvh = geti("num_key_value_heads");
+    const long long ff = geti("intermediate_size");
+    const double eps = getf("rms_norm_eps");
+    const double theta = rad_meta_getf(meta, (std::string(pre) + "rope_parameters.rope_theta").c_str(),
+                                       getf("rope_theta"));
+    if (layers <= 0 || hd <= 0 || heads <= 0 || kvh <= 0 || ff <= 0 || !(eps > 0.0) ||
+        !(theta > 0.0)) {
+        std::snprintf(why, n, "its `draft.` config does not describe a drafter (layers %lld, heads "
+                      "%lld / kv %lld, head_dim %lld, ffn %lld, rms_eps %g, rope_theta %g)",
+                      layers, heads, kvh, hd, ff, eps, theta);
+        return true;
+    }
+    const long long vocab = geti("vocab_size");
+    if (vocab > 0 && vocab != meta->n_vocab) {
+        std::snprintf(why, n, "its vocabulary is %lld tokens and the model's %lld", vocab,
+                      (long long)meta->n_vocab);
+        return true;
+    }
+    const long long rank = rad_meta_geti(meta, "draft.dflash_config.selector_rank", 0);
+    const long long topk = rad_meta_geti(meta, "draft.dflash_config.selector_top_k", 0);
+    if (rank <= 0 || topk <= 0) {
+        std::snprintf(why, n, "it states no selector geometry (rank %lld, top_k %lld)", rank, topk);
+        return true;
+    }
+    const double escale = rad_meta_getf(meta, "draft.dflash_config.input_embedding_scale", 1.0);
+    const double omul   = rad_meta_getf(meta, "draft.dflash_config.output_multiplier", 1.0);
+    const double scap   = rad_meta_getf(meta, "draft.dflash_config.final_logit_softcapping", 0.0);
+    if (escale != 1.0 || omul != 1.0 || scap != 0.0) {
+        std::snprintf(why, n, "it scales its input embedding by %g and its logits by %g and "
+                      "soft-caps them at %g, which this model's drafter block does not apply",
+                      escale, omul, scap);
+        return true;
+    }
+    return false;
+}
+
 /* Whether --calib-layers LO:HI (HI exclusive; 0:0 every layer) records layer `l`. */
 static bool calib_ctx_layer(const RadBuildCtx* ctx, int64_t l) {
     return !ctx->calib_layer_hi || (l >= ctx->calib_layer_lo && l < ctx->calib_layer_hi);
@@ -491,6 +569,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(check_layer_schedule("qwen4exp", meta_text_gets(meta, "layer_types", nullptr),
                                       g.n_layer, interval,
                                       {"full_attention", "qwen_sparse_attention"}));
+    /* The trunk's full layers bind the streamed group (an MTP layer may add one more, which only
+     * makes this an undercount: Geom::kv_stream_layers). */
+    g.kv_stream_layers = 0;
+    for (int64_t l = 0; l < g.n_layer; ++l)
+        if (is_full_attention(l, interval)) ++g.kv_stream_layers;
 
     /* ---- the delta net. */
     {
@@ -630,7 +713,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * decides whether that split is used, and the expert is declared on this rank either way
          * (whole, or a slice under the parity split), so the block skips exactly the map the probe
          * made. */
-        mc.probed_expert = (g.world > 1 && mc.n_expert % g.world == 0)
+        /* Whole experts per rank when the world outnumbers an expert's blocks (the last branch
+         * below): pairs of experts, the first pairs % world ranks taking one pair more. Worked
+         * out here, before the probe, so that the probe reads an expert this rank owns. */
+        const int64_t nb_all = g.n_ff_all % RAD_SCALE_GROUP ? 0 : g.n_ff_all / RAD_SCALE_GROUP;
+        const bool    whole_ep = g.world > 1 && nb_all > 0 && nb_all % g.world != 0 &&
+                                 g.world > nb_all && mc.n_expert % 2 == 0 &&
+                                 mc.n_expert / 2 >= g.world;
+        int64_t ep_first = 0, ep_pairs = 0;
+        if (whole_ep) {
+            const int64_t pairs = mc.n_expert / 2, base_p = pairs / g.world,
+                          extra = pairs % g.world;
+            ep_pairs = base_p + (g.rank < extra ? 1 : 0);
+            ep_first = 2 * ((int64_t)g.rank * base_p + std::min<int64_t>(g.rank, extra));
+        }
+        mc.probed_expert = whole_ep ? ep_first
+                         : (g.world > 1 && mc.n_expert % g.world == 0)
                                ? (int64_t)g.rank * (mc.n_expert / g.world) : 0;
         {
             MoeQ::Src ps{};
@@ -714,8 +812,37 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 return RAD_E_INVAL;
             }
             const int64_t nb = g.n_ff_all / RAD_SCALE_GROUP;
+            auto cyclic6_supported = [&]() -> bool {
+                if (g.world != 6 || nb != 5 || !mc.expert_rot || mc.expert_bf16 || mc.expert_mx ||
+                    mc.expert_ggml || mc.expert_w5 || mc.expert_w6)
+                    return false;
+                const char* dt = nullptr;
+                if (mc.expert_iqr && mc.n_expert_all <= 512)
+                    dt = "i8a8h";
+                else if (mc.expert_w4)
+                    dt = mc.expert_nl ? (mc.expert_g64 == 32 ? "w4nl32a8i8h" : "w4nl64a8i8h")
+                                      : "w4a8i8h";
+                if (!dt || !rad_op_declared(b, "moe_gemm_q_sparse6")) return false;
+                /* Gate cyclic6 on an actual device kernel (RAD_OP_OPT rejects host-only libref
+                 * on GPU backends) so non-RDNA4 GPUs fall back cleanly to whole_ep. */
+                const rad_op probe = RAD_OP_OPT(
+                    b, "moe_gemm_q_sparse6",
+                    RAD_PARAMS(RAD_INT("M", 1), RAD_INT("N", 2 * RAD_SCALE_GROUP),
+                               RAD_INT("K", g.n_embd), RAD_INT("n_expert", mc.n_expert_all),
+                               RAD_INT("top_k", mc.top_k), RAD_INT("group", RAD_SCALE_GROUP),
+                               RAD_STR("a_order", "token"), RAD_STR("dtype", dt),
+                               RAD_INT("parts", 2), RAD_INT("a_group", RAD_SCALE_GROUP),
+                               RAD_INT("skip_mod6", 0)),
+                    nullptr, 0);
+                return rad_op_resolved(b, probe) != 0;
+            };
             if (nb % g.world == 0) {
                 mc.n_ff_exp = g.n_ff_all / g.world;
+            } else if (cyclic6_supported()) {
+                mc.cyclic6 = true;
+                mc.n_ff_exp = RAD_SCALE_GROUP;
+                rad_note(b, "TP6 cyclic experts: five 128-column blocks rotate over six ranks; "
+                            "rank %d omits one expert class per layer", g.rank);
             } else if (g.world <= nb) {
                 /* The uneven split is two slices per rank: each parity's blocks are cut
                  * contiguously across the ranks and the rank taking the odd block alternates with
@@ -763,12 +890,33 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                              (long long)g.world);
                 }
             } else {
-                fprintf(stderr, "radiance: qwen4exp: an expert is %lld blocks of %d, which %d ranks "
-                                "cannot each take a whole block of in both parities. Lower the rank "
-                                "count, or serve whole experts (a bf16 container or a calibration "
-                                "run does).\n",
-                        (long long)nb, RAD_SCALE_GROUP, g.world);
-                return RAD_E_INVAL;
+                /* More ranks than an expert has blocks (five or six ranks over a 512-wide
+                 * expert): no rank can take a whole block of each parity, so each rank owns whole
+                 * experts instead. The grouped GEMM takes a rank's experts as two equal parity
+                 * tables, so every rank's count is even: the model's experts in pairs, the first
+                 * pairs % world ranks taking one pair more (256 over five ranks: 52, 52, 52, 50,
+                 * 50; over six: 44, 44, 42, 42, 42, 42). The router stays replicated and scatters
+                 * only this rank's range (expert_base, n_local), and the block's all-reduce sums
+                 * whole experts' outputs as it sums slices. Routing is random, so a step waits on
+                 * the rank that drew the most experts (the cost the parity split avoids, see
+                 * above), which is what serving at this many ranks costs. */
+                if (!whole_ep) {
+                    fprintf(stderr, "radiance: qwen4exp: an expert is %lld blocks of %d, which %d "
+                                    "ranks cannot each take a whole block of in both parities, and "
+                                    "%lld experts do not give each rank an even count of whole "
+                                    "ones. Lower the rank count.\n",
+                            (long long)nb, RAD_SCALE_GROUP, g.world,
+                            (long long)mc.n_expert_all);
+                    return RAD_E_INVAL;
+                }
+                mc.n_ff_exp    = g.n_ff_all;
+                mc.n_expert    = 2 * ep_pairs;
+                mc.expert_base = ep_first;
+                rad_note(b, "routed experts: %lld blocks of %d do not reach %d ranks, so rank %d "
+                            "owns experts [%lld, %lld) of %lld whole",
+                         (long long)nb, RAD_SCALE_GROUP, g.world, g.rank,
+                         (long long)mc.expert_base, (long long)(mc.expert_base + mc.n_expert),
+                         (long long)mc.n_expert_all);
             }
         }
     }
@@ -850,6 +998,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* The MTP head's layer shares this group. */
         m.kv_full = rad_decl_kv_group(b, nm.f("kv_attn"), &fd);
         g.kv_dtype = rad_dtype_name(fd.dtype);
+        /* Which of the model's KV heads this rank holds, so a parcel can be sliced between
+         * layouts (engine_kv.cpp, resolve_head_span): with fewer KV heads than attention ranks a
+         * head is replicated over attn_world / n_head_kv_all ranks (Geom::kv_off), else the
+         * heads split evenly. Without it the layout lays the ranks' heads end to end, so a
+         * replicated head counts once per rank. */
+        if (m.kv_full && g.n_head_kv_all > 0) {
+            const int64_t aw = g.attn_world, ar = g.attn_rank;
+            const int64_t head_off = aw > g.n_head_kv_all ? ar / (aw / g.n_head_kv_all)
+                                                          : ar * g.n_head_kv;
+            RAD_ARCH_TRY(rad_kv_group_head_span(b, m.kv_full, head_off, g.n_head_kv_all));
+        }
 
         RadKVGroupDecl sd{};
         sd.kind         = RAD_KV_LINEAR;
@@ -887,6 +1046,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             td.state_dim[1] = m.qsacfg.head_dim;
             m.qsacfg.kv_tail = rad_decl_kv_group(b, nm.f("kv_qsa_tail"), &td);
             if (!m.qsacfg.kv_tail) return RAD_E_INVAL;
+            /* Whole on every rank, as the block keys are. */
+            RAD_ARCH_TRY(rad_kv_group_head_span(b, m.qsacfg.kv_tail, 0, 1));
         }
     }
 
@@ -981,7 +1142,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * activation by 256 bytes, which on Flash-Next at four ranks slows the MoE gather by 73 % and
      * a prefill by 3 %. Every step that reads it rewrites it (pipe_bounds). */
     if (m.span_on)
-        m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {4});
+        m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {8});
     /* Under a span every connection reads a step wider than a pass a pass at a time
      * (HyperConn::read_pieces, and the pipelined step's own reads), so the reads are declared no
      * wider than a pass and their scratch is sized for that band. */
@@ -1017,6 +1178,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     m.b_inj = decl_b(b, nm.f("hc_inj"), g.act_dtype, {T, m.hccfg.hc});
     m.b_inj2 = decl_b(b, nm.f("hc_inj2"), g.act_dtype, {T, m.hccfg.hc});
+    /* Each connection declares hc_write before its sub-block (attn/gdn or moe) so on the last
+     * layer -- or whenever RADIANCE_HC_WRITE_READ=0 omits the next layer's hc_write_read -- the
+     * planner sees b_inj / b_inj2 end before the sub-block that runs between read and write. */
+    RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_inj));
+    RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_inj2));
 
     m.b_qg     = decl_b(b, nm.f("attn_qg"),  g.act_dtype, {T, g.n_head, 2 * g.head_dim});
     m.b_k      = decl_b(b, nm.f("attn_k"),   g.act_dtype, {T, kv_dim});
@@ -1168,12 +1334,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_hout   = decl_b(b, nm.f("hout"),   g.act_dtype, {g.max_logit_rows, g.n_embd});
 
     /* The DFlash2 taps (Model::op_tap), only when the container carries the drafter and the
-     * deployment speculates. Declared here, ahead of every layer's ops, as qwen35_fp8 does:
-     * declaration order is the planner's liveness, and `dflash_src` must outlive the whole trunk
-     * step up to the drafter's context pass, which reads it. */
-    if (ctx->max_spec > 0) {
+     * deployment drafts with it: speculating, and not by prompt lookup alone (--spec-ngram sets
+     * RadBuildCtx::draft_head_off, and its window K + 1 is no power of two in general, which
+     * declare_dflash2 would refuse as a query block). The MTP head below is gated the same way.
+     * Declared here, ahead of every layer's ops, as qwen35_fp8 does: declaration order is the
+     * planner's liveness, and `dflash_src` must outlive the whole trunk step up to the drafter's
+     * context pass, which reads it. */
+    if (rad_ctx_draft_head(ctx)) {
         const char* da = rad_meta_gets(meta, "draft.architectures", "");
-        if (da && std::strstr(da, "DFlash")) {
+        char why[320];
+        /* A malformed drafter declares nothing: the probe already reported it and resolved
+         * `auto` to no speculation (or to the MTP head, when the checkpoint carries one). */
+        if (da && std::strstr(da, "DFlash") && !dflash2_meta_problem(meta, why, sizeof why)) {
             m.n_taps = parse_layer_ids(
                 rad_meta_gets(meta, "draft.dflash_config.target_layer_ids", nullptr),
                 g.n_layer, m.tap_layer, Model::MAX_TAPS);
@@ -1731,8 +1903,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             /* This rank's rows, not the model's: the 2-bit head is vocab-parallel and the merge
              * reassembles it (rad_arch.h). */
             m.b_mtp_dlog = decl_b(b, nm.f("mtp_dlog"), g.act_dtype,
-                                  {g.max_logit_rows, vocab_head_rows(g)});
-            if (vocab_head_sharded(g)) {
+                                  {g.max_logit_rows, MtpHcBlock::head_rows(g)});
+            if (MtpHcBlock::head_sharded(g)) {
                 m.b_mtp_dpair = decl_b(b, nm.f("mtp_dpair"), RAD_F32,
                                        {g.max_logit_rows, kDraftTopR, 2});
                 m.b_mtp_dgath = decl_b(b, nm.f("mtp_dgath"), RAD_F32,
@@ -1983,12 +2155,18 @@ static void mix_ar_piece(void* u, int64_t r0, int64_t n) {
  * wider than a pass (no b_pipe_cu) or the pinned copy could not be allocated. */
 static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
     if (!m.b_pipe_cu) return nullptr;
+    const size_t pr = (size_t)(m.piece_rows > 0 ? m.piece_rows : 2048);
     if (!m.pipe_cu_tried) {
         m.pipe_cu_tried = true;
-        m.pipe_cu_h = (int32_t*)rad_dev_alloc(2 * sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        m.pipe_cu_h = (int32_t*)rad_dev_alloc((2 + 2 * pr) * sizeof(int32_t),
+                                              RAD_MEM_HOST_PINNED);
         if (m.pipe_cu_h) {
             m.pipe_cu_h[0] = 0;
             m.pipe_cu_h[1] = (int32_t)m.piece_rows;
+            for (size_t r = 0; r < pr; ++r) {
+                m.pipe_cu_h[2 + 2 * r + 0] = 0;
+                m.pipe_cu_h[2 + 2 * r + 1] = (int32_t)(r > 0 ? r : pr);
+            }
         } else if (m.g.rank == 0) {
             fprintf(stderr, "radiance: qwen4exp: no pinned host memory for the window bounds; a "
                             "step wider than a pass cannot run\n");
@@ -1999,8 +2177,12 @@ static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
     if (!d) return nullptr;
     if (batch->n_tok > m.piece_rows && batch->n_seq == 1) {
         const RadStream s = rad_stream(c);
+        const size_t rem = (size_t)(batch->n_tok % m.piece_rows);
         if (rad_memcpy_async(d, m.pipe_cu_h, 2 * sizeof(int32_t), s) != RAD_OK ||
             rad_memcpy_async(d + 2, batch->cu_seqlens + 1, sizeof(int32_t), s) != RAD_OK)
+            return nullptr;
+        if (rem > 0 &&
+            rad_memcpy_async(d + 3, m.pipe_cu_h + 2 + 2 * rem, 2 * sizeof(int32_t), s) != RAD_OK)
             return nullptr;
     }
     return d;
@@ -2014,6 +2196,14 @@ static void issue_taps(RadCtx* c, const Model& m, int64_t li, int64_t T) {
         RAD_ISSUE_N(c, m.op_tap, T, brows(m.a_x.x, T),
                     bcol(m.b_dfsrc, (int64_t)t * m.g.n_embd, m.g.n_embd, T));
     }
+}
+
+/* Intermediate prefill chunks with n_out == 0 only need the final attention layer's persistent KV
+ * and QSA state when no downstream consumer reads the final residual. */
+static bool kv_only_last_chunk(const Model& m, const RadBatch* batch) {
+    return batch->phase == RAD_PHASE_PREFILL && batch->n_tok_decode == 0 && batch->n_out <= 0 &&
+           !m.has_tail_tap && m.cs_head < 0 && !m.calib.on && !m.moecfg.calib &&
+           !dbg_resid_on() && !batch->control_vector && !m.have_mtp;
 }
 
 static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
@@ -2065,6 +2255,11 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     bool qsa_first = true;
     for (int64_t li = 0; li < n; ++li) {
         const Layer& l = m.layers[(size_t)li];
+        if (li + 1 == n && l.full && kv_only_last_chunk(m, batch)) {
+            l.qsa.store(c, l.attn.w.h, batch);
+            l.attn.store_kv(c, batch);
+            return;
+        }
         /* The mixer finishes its output a piece at a time where its last stages are per row and
          * hands the first pieces' reductions to the second lane as it goes (ArPieces), so the
          * first piece's all-reduce runs beside the next piece's attention or out projection. */
@@ -2178,6 +2373,11 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         /* A checkpoint inside the step (RadBatch::ckpt_cut) cuts the reads' pieces there. */
         rd(l.hc_mix);
         if (li > 0) issue_taps(c, m, li - 1, T);
+        if (li + 1 == (int64_t)m.layers.size() && l.full && kv_only_last_chunk(m, batch)) {
+            l.qsa.store(c, l.attn.w.h, batch);
+            l.attn.store_kv(c, batch);
+            return;
+        }
         /* The calibration taps read the codes the mixer's GEMMs read: its input before it runs,
          * its output projection's input before the feed-forward's connection reuses the pair. */
         if (l.cs_in >= 0) m.calib.tap(c, (size_t)l.cs_in, T);
@@ -2271,8 +2471,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
     const int32_t* pcu = pipe_bounds(c, batch, m);
     const bool pid_serial =
-        m.cvec_has_pid &&
-        (batch->phase != RAD_PHASE_PREFILL || batch->n_tok_decode > 0 || batch->control_vector != 0);
+        m.cvec_has_pid && (batch->phase != RAD_PHASE_PREFILL || batch->n_tok_decode > 0 ||
+                           (batch->control_vector & 3) != 0);
     if (pipelined(m, T) && !pid_serial) step_pipelined(c, batch, m, pcu);
     else                                step_serial(c, batch, m, pcu);
 
@@ -2403,14 +2603,28 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * (rad_block_attn_gated_q.h). */
     out->kv_stream_ok = 1;
     out->draft_depth = 0;
-    /* A DFlash2 drafter in the container: its trained block, as in qwen35_fp8. declare() also
-     * serves the other powers of two (block 4 = three drafts, the verify width of MTP 3). */
-    const char* da = rad_meta_gets(meta, "draft.architectures", "");
-    if (da && std::strstr(da, "DFlash2")) {
-        const long long bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 8);
-        out->draft_depth = bs > 1 ? (int)(bs - 1) : 7;
-        out->draft_depth_fixed = 1;
-    } else if (meta_int2(meta, "qwen4exp.mtp_num_hidden_layers", "mtp_num_hidden_layers", 0) > 0)
+    /* A DFlash2 drafter in the container, found by its declared `draft.architectures`: its
+     * trained block size, as in qwen35_fp8. declare() also serves other power-of-two blocks.
+     *
+     * A drafter whose metadata this block cannot serve is reported once and left out
+     * (dflash2_meta_problem): `auto` then falls through to the MTP head when the checkpoint has
+     * one, else to no speculation, and the model loads as it would without a drafter. */
+    if (dflash2_named(meta)) {
+        char why[320];
+        if (!dflash2_meta_problem(meta, why, sizeof why)) {
+            const long long bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 8);
+            out->draft_depth = bs > 1 ? (int)(bs - 1) : 7;
+            out->draft_depth_fixed = 1;
+        } else {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true))
+                fprintf(stderr, "radiance: WARNING: qwen4exp: the container carries a DFlash2 "
+                                "drafter this engine cannot serve: %s. It is not loaded and "
+                                "speculative decoding stays off for it.\n", why);
+        }
+    }
+    if (out->draft_depth == 0 &&
+        meta_int2(meta, "qwen4exp.mtp_num_hidden_layers", "mtp_num_hidden_layers", 0) > 0)
         out->draft_depth = 3;
     /* The vision tower's merged block, so a pass size the core picks itself is whole output rows. */
     if (VisionTower::present(meta)) {

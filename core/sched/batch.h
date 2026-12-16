@@ -133,6 +133,11 @@ public:
     /* Bytes init() allocates on each rank's card (the step slab and, with an encoder, the media
      * regions), computed without allocating, for the VRAM budget. -1 if init() would refuse. */
     static int64_t device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg);
+    /* Pinned host bytes init() reserves (the staging ring and the media regions' host mirrors),
+     * computed the same way, for the host memory still to be allocated when bring-up sizes what
+     * it pins (checkpoint slots, tables). On unified memory these are the card's own pages.
+     * -1 if init() would refuse. */
+    static int64_t host_bytes(Program& prog, const Config& cfg, const KVGeom& kvg);
 
     /* Cause of a null return from build(): status == RAD_OK means the plan was empty (nothing to
      * do); status < 0 means staging failed. When seq != 0 the failure belongs to that single
@@ -169,6 +174,8 @@ public:
      * order; null for another batch (an encoder pass). What a streamed group's prefill stage
      * copies is read from their tables (kvstream/stage.h, "Volume"). */
     const std::vector<uint64_t>* step_seqs(const RadBatch* b) const;
+    /* Pre-step context lengths (tokens already in KV cache before this step) matching step_seqs. */
+    const std::vector<int32_t>*  step_seq_ctx(const RadBatch* b) const;
 
     /* Longest sequence a batch can describe, in tokens, as sized into the block-table rows at
      * init. A position at or past it cannot be addressed. */
@@ -305,8 +312,9 @@ private:
         std::vector<std::vector<RadKVStream>>     stream;
         std::vector<RadBatch>                     batch;
         std::vector<int32_t>                      kv_used_max_h;
-        /* The build's sequences in row order (step_seqs); none for an encoder pass. */
+        /* The build's sequences and pre-step ctx_len in row order; none for an encoder pass. */
         std::vector<uint64_t>                     seqs;
+        std::vector<int32_t>                      seq_ctx;
         bool                                      has_seqs = false;
     };
 
@@ -428,6 +436,7 @@ private:
     /* Fill the set's groups and sizes (dev_bytes, host_bytes) without reserving anything. */
     void size_set(Set& s, const std::vector<KVGroupInfo>& groups);
     int  alloc_set(Set& s, const std::vector<KVGroupInfo>& groups);
+    int64_t ring_bytes(const Set& s) const;
     void free_set(Set& s);
     /* Point every h_* at host staging based at `base`, and every d_* at rank 0's slab. */
     void carve(Set& s, char* base);
@@ -435,7 +444,7 @@ private:
     int  reserve(int64_t need, int64_t* off);
     int  run_derivations(const StepPlan& plan, Set& s, int32_t step, int64_t n_out,
                          int32_t ckpt_cut);
-    int  build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o,
+    int  build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o, int step,
                       uint64_t* bad_seq = nullptr);
 };
 

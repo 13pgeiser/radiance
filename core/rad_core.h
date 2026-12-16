@@ -664,13 +664,23 @@ enum class ReqState { Waiting, Running, Preempted, Finished, Failed, Cancelled }
  * (`starts_open`), or opened by `open` as the first token; the first `close` ends it. A reply that
  * starts any other way has no block. */
 struct ReasoningSpan {
+    static constexpr int kMaxSeq = 8;
     int32_t open = -1;            /* the token a reply opens its own block with; -1 for none */
     int32_t close = -1;           /* the token that ends the block; -1: no countable block */
     bool    starts_open = false;  /* the generation prompt left the reply inside the block */
     /* A message header the reply writes before `open` (Inkling 2's <|message_model|>): passed
      * over, not counted, while the reply has not yet opened its block; -1 for none. */
     int32_t frame = -1;
-    bool known() const { return close >= 0; }
+    /* Optional multi-token BPE sequences (for tokenizers where <think>/</think> are multiple BPE
+     * tokens). When n_close > 1, open_seq/close_seq govern matching and sequential force-close;
+     * open_alt_last / close_alt_last match the newline-merged final token (e.g. ">\n"). */
+    int32_t open_seq[kMaxSeq]  = {};
+    int32_t close_seq[kMaxSeq] = {};
+    uint8_t n_open  = 0;
+    uint8_t n_close = 0;
+    int32_t open_alt_last  = -1;
+    int32_t close_alt_last = -1;
+    bool known() const { return close >= 0 || n_close > 0; }
 };
 
 /* Bounds on a reasoning block's body. A negative maximum is unbounded. */
@@ -686,23 +696,79 @@ struct ReasoningCount {
     State   st = Lead;
     int64_t tokens = 0;           /* reasoning tokens: the markers the reply wrote, and the body */
     int64_t body = 0;             /* the tokens between the markers, which a budget limits */
+    uint8_t open_pos = 0;
+    uint8_t close_pos = 0;
 
     void start(const ReasoningSpan& s) {
         st = !s.known() ? Done : s.starts_open ? Think : Lead;
         tokens = body = 0;
+        open_pos = close_pos = 0;
     }
     void push(const ReasoningSpan& s, int32_t tok) {
         if (st == Lead) {
-            if (s.open >= 0 && tok == s.open) { st = Think; ++tokens; }
-            else if (s.frame >= 0 && tok == s.frame) {}   /* the header before the opener */
-            else st = Done;
+            if (s.n_open > 1) {
+                if (open_pos == 0 && s.frame >= 0 && tok == s.frame) return;
+                const bool last = (open_pos + 1 == s.n_open);
+                const bool match = (tok == s.open_seq[open_pos]) ||
+                                   (last && s.open_alt_last >= 0 && tok == s.open_alt_last);
+                if (match) {
+                    ++open_pos;
+                    if (open_pos == s.n_open) {
+                        tokens += s.n_open;
+                        st = Think;
+                    }
+                } else {
+                    open_pos = 0;
+                    st = Done;
+                }
+            } else {
+                if (s.open >= 0 && tok == s.open) { st = Think; ++tokens; }
+                else if (s.frame >= 0 && tok == s.frame) {}   /* the header before the opener */
+                else st = Done;
+            }
         } else if (st == Think) {
             ++tokens;
-            if (tok == s.close) st = Done;
-            else ++body;
+            if (s.n_close > 1) {
+                const bool last = (close_pos + 1 == s.n_close);
+                const bool match = (tok == s.close_seq[close_pos]) ||
+                                   (last && s.close_alt_last >= 0 && tok == s.close_alt_last);
+                if (match) {
+                    ++close_pos;
+                    if (close_pos == s.n_close) {
+                        st = Done;
+                    }
+                } else {
+                    uint8_t next_pos = 0;
+                    for (uint8_t len = close_pos; len >= 1; --len) {
+                        if (s.close_seq[len - 1] != tok) continue;
+                        bool prefix_ok = true;
+                        for (uint8_t j = 0; j + 1 < len; ++j) {
+                            if (s.close_seq[j] != s.close_seq[close_pos - len + 1 + j]) {
+                                prefix_ok = false;
+                                break;
+                            }
+                        }
+                        if (prefix_ok) { next_pos = len; break; }
+                    }
+                    body += (int64_t)(close_pos + 1) - (int64_t)next_pos;
+                    close_pos = next_pos;
+                }
+            } else {
+                if (tok == s.close) st = Done;
+                else ++body;
+            }
         }
     }
+    int32_t next_close(const ReasoningSpan& s) const {
+        if (s.n_close > 1) {
+            const uint8_t k = close_pos < s.n_close ? close_pos : 0;
+            if (k + 1 == s.n_close && s.close_alt_last >= 0) return s.close_alt_last;
+            return s.close_seq[k];
+        }
+        return s.close;
+    }
     bool inside() const { return st == Think; }
+    bool opening() const { return st == Lead && open_pos > 0; }
 };
 
 /* Most alternatives one token's logprobs may carry: OpenAI's top_logprobs bound; larger requests
@@ -1216,17 +1282,6 @@ struct Config {
      * trades host RAM for retained checkpoints. -1 is `auto`, resolved by the engine when the
      * store is opened (checkpoint_slots_auto in core/mem/prefix.h). */
     int64_t checkpoint_slots = -1;
-    /* --checkpoint-dir DIR: back checkpoint slots with a named sparse file radiance-ckpt-PID-N.bin
-     * in DIR instead of holding every slot in pinned host RAM. Only a 2-slot pinned staging ring
-     * counts against host RAM; empty (default) keeps all slots in pinned host RAM. */
-    std::string checkpoint_dir;
-    /* --checkpoint-io direct|buffered: I/O mode for --checkpoint-dir. direct (default) uses
-     * O_DIRECT to bypass the page cache; buffered intentionally uses the Linux page cache. */
-    std::string checkpoint_io = "direct";
-    /* --checkpoint-staging-slots N: pinned staging ring depth for --checkpoint-dir (default 2,
-     * range 2..32). Larger rings avoid dropped disk checkpoints under fast prefill or concurrent
-     * requests when the background writer is busy. */
-    int64_t checkpoint_staging_slots = 2;
     /* --checkpoint-dtype f32|bf16|f16: the precision a snapshot stores an f32 recurrent state in.
      * f32 (the default) stores it as it is; bf16 and f16 halve a slot's bytes for that state, so
      * the same pinned memory holds about twice the snapshots, at one rounding of the state per
@@ -1574,6 +1629,10 @@ struct Config {
      * key -> JSON text (a string arrives still quoted, as the template context wants it). A key
      * the request's own chat_template_kwargs names is the request's. */
     std::map<std::string, std::string> chat_template_kwargs;
+    /* --keep-token, repeatable: control tokens a chat reply keeps as text instead of dropping
+     * them (HuggingFace's skip_special_tokens=False for just these). For a model whose output
+     * format is built from control tokens, e.g. Unlimited-OCR's <td>/<tr> table cells. */
+    std::vector<std::string> keep_tokens;
     /* --reasoning-format auto|none: `auto` returns a reasoning block as reasoning_content, `none`
      * leaves it inline in content for a client that reads it there. */
     std::string reasoning_format = "auto";
@@ -1624,6 +1683,10 @@ struct Config {
      * `prompt_text` file of `<name>|<transcript>` lines. A request's `voice` naming one clips the
      * voice from it (server/audio_gen.cpp). Empty: none. */
     std::string voice_dir;
+    /* --aligner: the fleet model that aligns this speech model's audio with its input
+     * (RadAudioFormat::align_prompt), asked through the Front when a request sets
+     * `timestamp_granularities` (server/audio_gen.cpp). Empty: such a request is refused. */
+    std::string aligner;
 
     bool    debug_graph = false;
     bool    debug_selection = false;
@@ -1693,6 +1756,7 @@ struct ConfigFlag {
     const char* name;
     const char* arg;
     const char* help;
+    const char* alias = nullptr;
 };
 /* The table in order; *n is its length. */
 const ConfigFlag* config_flags(size_t* n);

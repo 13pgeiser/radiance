@@ -63,7 +63,7 @@ const Replaced kReplaced[] = {
 };
 
 /* Flags given more than once on a command line; a YAML sequence repeats them. */
-const char* const kRepeatable[] = { "lora", "allow-host", "trusted-proxy" };
+const char* const kRepeatable[] = { "lora", "allow-host", "trusted-proxy", "keep-token" };
 
 /* The fleet's own keys on a model. `defaults:` may carry every one but aliases, capabilities,
  * pool, balance, cards, metadata and plugin-options (read_model_keys). */
@@ -146,6 +146,11 @@ public:
             const char* name = f[i].name;
             while (*name == '-') ++name;
             flags_[name] = &f[i];
+            if (f[i].alias) {
+                const char* al = f[i].alias;
+                while (*al == '-') ++al;
+                flags_[al] = &f[i];
+            }
         }
     }
 
@@ -331,8 +336,9 @@ private:
             return key + " belongs under server:";
         if (level != "memory" && level != "model" && in(kMemoryFlagKeys, key))
             return key + " belongs under memory: or a model";
-        if (level != "memory" && (key == "host-mib" || key == "disk-tier" || key == "card-headroom-mib" ||
-                                  key == "pinned-numa-node"))
+        if (level != "memory" && (key == "host-mib" || key == "host-floor-mib" || key == "disk-tier" ||
+                                  key == "card-headroom-mib" || key == "pinned-numa-node" ||
+                                  key == "keep-sweep-buffers"))
             return key + " belongs under memory:";
         if (level != "model" && flags_.count(key))
             return key + " is a per-model key; put it under the model or defaults:";
@@ -412,6 +418,13 @@ int Reader::read_memory(const Item& sec, FleetConfig* out) {
             if (int s = integer(it, 1, kMaxMib, &out->host_mib); s < 0) return s;
             continue;
         }
+        /* The bounds are config.h's (kMinHostFloorMib, kMaxHostFloorMib); the fleet warns below
+         * the default. */
+        if (k == "host-floor-mib") {
+            if (int s = integer(it, kMinHostFloorMib, kMaxHostFloorMib, &out->host_floor_mib); s < 0)
+                return s;
+            continue;
+        }
         if (k == "disk-tier") {
             if (int s = scalar_text(it, &out->disk_tier); s < 0) return s;
             continue;
@@ -428,6 +441,12 @@ int Reader::read_memory(const Item& sec, FleetConfig* out) {
          * (fleet.cpp kMaxQueuesAhead); a card holds no more whatever this says. */
         if (k == "queue-reserve") {
             if (int s = integer(it, 1, 24, &out->queue_reserve); s < 0) return s;
+            continue;
+        }
+        if (k == "keep-sweep-buffers") {
+            bool b = false;
+            if (int s = boolean(it, &b); s < 0) return s;
+            out->keep_sweep_buffers = b;
             continue;
         }
         if (k == "card-headroom-mib") {
@@ -449,10 +468,12 @@ int Reader::read_memory(const Item& sec, FleetConfig* out) {
         if (!in(kMemoryFlagKeys, k)) {
             std::vector<std::string> valid = as_vector(kMemoryFlagKeys);
             valid.push_back("host-mib");
+            valid.push_back("host-floor-mib");
             valid.push_back("disk-tier");
             valid.push_back("card-headroom-mib");
             valid.push_back("pinned-numa-node");
             valid.push_back("queue-reserve");
+            valid.push_back("keep-sweep-buffers");
             return refuse_key(it, "memory", "memory", valid);
         }
         if (int s = flag_args(it, &memory_args_); s < 0) return s;
@@ -989,6 +1010,22 @@ int Reader::run(FleetConfig* out) {
                 return fail(doc, "models." + v.name + ".pool names '" + m +
                                  "', which is not a model id");
 
+    /* A speech model's aligner names another model or virtual pool of this fleet. */
+    for (const ModelEntry& e : out->models) {
+        if (e.cfg.aligner.empty()) continue;
+        const ModelEntry* ae = out->find(e.cfg.aligner);
+        bool pool = false;
+        for (const VirtualEntry& v : out->virtuals) {
+            pool = pool || v.name == e.cfg.aligner;
+            for (const std::string& a : v.aliases) pool = pool || a == e.cfg.aligner;
+        }
+        if (!ae && !pool)
+            return fail(doc, "models." + e.name + ".aligner names '" + e.cfg.aligner +
+                             "', which is neither a model id nor a virtual pool");
+        if (ae == &e)
+            return fail(doc, "models." + e.name + ".aligner cannot name itself");
+    }
+
     /* Disaggregated prefill: prefill-model may name another real model or a virtual pool of
      * data-parallel prefill replicas in the same fleet. */
     for (const ModelEntry& e : out->models) {
@@ -1195,13 +1232,21 @@ void print_reference(FILE* to) {
         "\ncards: all | [N, ...]                  the cards models may use\n"
         "\nmemory:\n"
         "  host-mib: N                          pinned host RAM the process may hold\n"
+        "  host-floor-mib: N                    host RAM loads and parks leave free beside what is\n"
+        "                                       pinned, with more than one model; 2048 or more\n"
+        "                                       (8192). Pinned memory cannot be reclaimed: too little\n"
+        "                                       free while models swap can leave the host unable to\n"
+        "                                       respond\n"
         "  queue-reserve: N                     hardware queues each card keeps ready for its next\n"
         "                                       stream, 1 to 24 (8). Each costs about 41 MiB of the\n"
         "                                       card; lower it to give a model claiming a whole card\n"
         "                                       the room, and do not lower it on a fleet that parks\n"
         "  disk-tier: DIR                       the prefix-cache disk tier and park files\n"
         "  pinned-numa-node: N                  prefer this NUMA node for pinned host memory\n"
-        "                                       (default: the node nearest each card)\n");
+        "                                       (default: the node nearest each card)\n"
+        "  keep-sweep-buffers: true|false       retain the ~1.5 GiB pinned loader staging pool between\n"
+        "                                       model loads for faster hot-swaps (default: true when\n"
+        "                                       more than one model is declared, false for one model)\n");
     print_keys(to, memory, "  ");
     fprintf(to,
         "\nscheduler:\n"

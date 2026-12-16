@@ -1,10 +1,11 @@
 // R4D video sparse attention (docs/OPS.md, "Video generation"): `vsa_select`, the per-head tile
 // selection of a distilled video transformer, and `attn_vsa`, the block-sparse attention that reads
-// it, both at head_dim 128 over 4 x 4 x 4 tiles.
+// it: MiniMax-H3's top k at head_dim 128 over 4 x 4 x 4 tiles, and Kandinsky's NABLA (the top-CDF
+// form with its sliding-tile window, rows padded with -1) at head_dim 64 over 1 x 8 x 8 tiles.
 //
 // The packed sequence is dense segments (text, a soundtrack's channels) and one video grid of
 // F x Hp x Wp rows. Each dense segment is cut on its own into chunks of 64 rows, the prefix tiles;
-// the grid into 4 x 4 x 4 boxes, the video tiles. A tile's rows are found from its number in
+// the grid into boxes of 64 rows, the video tiles. A tile's rows are found from its number in
 // closed form (vsa_tile, vsa_row), so neither op permutes rows. The geometry is a device operand,
 // read by every workgroup: a video grid that does not fit the operand's rows has no tiles, and the
 // tile count is cut to the selection's capacity, so no value of `segs` or `geom` reaches outside
@@ -45,8 +46,8 @@
 
 namespace {
 
-constexpr int kHd   = 128;   // head_dim
-constexpr int kTile = 64;    // rows a tile at most: 4 x 4 x 4, and a prefix chunk
+constexpr int kHd   = 128;   // the top-k selection's head_dim
+constexpr int kTile = 64;    // rows a tile at most: a box (4 x 4 x 4 or 1 x 8 x 8) and a prefix chunk
 
 __device__ __forceinline__ int vsa_clamp(int x, int lo, int hi) {
     return x < lo ? lo : (x > hi ? hi : x);
@@ -60,12 +61,15 @@ struct VsaGeom {
     int nb, nc;    // boxes along h and w
     unsigned mb, mc; // ceil(2^32 / nb), ceil(2^32 / nc): x / n = mulhi(x, m) for x < 2^16
     int vbase;     // the grid's first row
-    int k;         // video tiles a video query tile selects
+    int k;         // video tiles a video query tile selects; V for padded rows (sparsity < 0)
 };
 
+// A box of BT x BH x BW rows: 64 of them, with each extent at most 8 (vsa_row's divisions).
+template <int BT, int BH, int BW>
 __device__ __forceinline__ VsaGeom vsa_geom(const int* __restrict__ segs, int n_seg,
                                             const int* __restrict__ geom, int patch, int R,
                                             int tiles_cap, double sparsity) {
+    static_assert(BT * BH * BW == kTile && BT <= 8 && BH <= 8 && BW <= 8, "a 64-row box");
     VsaGeom g;
     g.nd = n_seg - 1;
     int P = 0;
@@ -84,16 +88,16 @@ __device__ __forceinline__ VsaGeom vsa_geom(const int* __restrict__ segs, int n_
     }
     if (!fits) F = Hp = Wp = 0;
     g.F = F; g.Hp = Hp; g.Wp = Wp;
-    g.nb = (Hp + 3) >> 2;
-    g.nc = (Wp + 3) >> 2;
+    g.nb = (Hp + BH - 1) / BH;
+    g.nc = (Wp + BW - 1) / BW;
     g.mb = g.nb > 1 ? 0xffffffffu / (unsigned)g.nb + 1u : 0u;
     g.mc = g.nc > 1 ? 0xffffffffu / (unsigned)g.nc + 1u : 0u;
-    int V = ((F + 3) >> 2) * g.nb * g.nc;
+    int V = (F + BT - 1) / BT * g.nb * g.nc;
     P = min(P, tiles_cap);
     V = min(V, tiles_cap - P);
     g.P = P; g.V = V; g.N = P + V;
-    g.k = 0;
-    if (V > 0) {
+    g.k = sparsity < 0.0 ? V : 0;
+    if (V > 0 && sparsity >= 0.0) {
         const double keep = (1.0 - sparsity) * (double)V;
         g.k = max(1, min((int)ceil(keep), V));
     }
@@ -101,7 +105,7 @@ __device__ __forceinline__ VsaGeom vsa_geom(const int* __restrict__ segs, int n_
 }
 
 // A tile's rows: local index kk (its raster, w fastest) is row base + dt sT + dh sH + dw, with
-// (dt, dh, dw) from kk by two divisions by extents of at most 4, done as (x * m) >> 8 with
+// (dt, dh, dw) from kk by two divisions by extents of at most 8, done as (x * m) >> 8 with
 // m = ceil(256 / n), exact for x < 64. A prefix tile is one run (nw 64, so dt = dh = 0).
 struct VsaTile {
     int base, sT, sH, nw, nh, mw, mh, size;
@@ -109,6 +113,7 @@ struct VsaTile {
 
 __device__ __forceinline__ int vsa_magic(int n) { return (256 + n - 1) / n; }
 
+template <int BT, int BH, int BW>
 __device__ __forceinline__ VsaTile vsa_tile(const VsaGeom& g, const int* __restrict__ segs,
                                             int R, int j) {
     VsaTile d;
@@ -133,8 +138,8 @@ __device__ __forceinline__ VsaTile vsa_tile(const VsaGeom& g, const int* __restr
     const int v = j - g.P;
     const int ab = g.nc > 1 ? (int)__umulhi((unsigned)v, g.mc) : v, c = v - ab * g.nc;
     const int a = g.nb > 1 ? (int)__umulhi((unsigned)ab, g.mb) : ab, b = ab - a * g.nb;
-    const int t0 = 4 * a, h0 = 4 * b, w0 = 4 * c;
-    const int nt = min(4, g.F - t0), nh = min(4, g.Hp - h0), nw = min(4, g.Wp - w0);
+    const int t0 = BT * a, h0 = BH * b, w0 = BW * c;
+    const int nt = min(BT, g.F - t0), nh = min(BH, g.Hp - h0), nw = min(BW, g.Wp - w0);
     d.base = g.vbase + (t0 * g.Hp + h0) * g.Wp + w0;
     d.sT = g.Hp * g.Wp;
     d.sH = g.Wp;
@@ -215,11 +220,11 @@ __global__ __launch_bounds__(128) void vsa_pool_kernel(
     const int* __restrict__ segs, int n_seg, const int* __restrict__ geom, int patch, int R,
     int tiles_cap, int h0, int G, float4* __restrict__ kpT, float4* __restrict__ qp,
     float4* __restrict__ vp) {
-    const VsaGeom g = vsa_geom(segs, n_seg, geom, patch, R, tiles_cap, 0.0);
+    const VsaGeom g = vsa_geom<4, 4, 4>(segs, n_seg, geom, patch, R, tiles_cap, 0.0);
     const int j = blockIdx.x;
     const int gh = blockIdx.y * 4 + (threadIdx.x >> 5), d4 = threadIdx.x & 31;
     if (j >= g.N || gh >= G) return;
-    const VsaTile d = vsa_tile(g, segs, R, j);
+    const VsaTile d = vsa_tile<4, 4, 4>(g, segs, R, j);
     const long col = (long)(h0 + gh) * kHd + 4 * d4;
     const float n = (float)d.size;
     float4 sq, sk, sv;
@@ -255,7 +260,7 @@ __global__ __launch_bounds__(256) void vsa_select_kernel(
     __shared__ uint32_t sS[QT * NMAX];
     __shared__ float4 sQ[QT * 32];
 
-    const VsaGeom g = vsa_geom(segs, n_seg, geom, patch, R, tiles_cap, sparsity);
+    const VsaGeom g = vsa_geom<4, 4, 4>(segs, n_seg, geom, patch, R, tiles_cap, sparsity);
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int i0 = blockIdx.x * QT, gh = blockIdx.y, hq = h0 + gh;
     if (i0 >= g.N) return;
@@ -400,7 +405,7 @@ __global__ __launch_bounds__(256) void vsa_select_kernel(
 // Each query tile's visible key tiles are ascending (the prefix tiles, then its selection, which
 // vsa_select writes ascending; every tile for a prefix query tile), so the workgroup walks their
 // merge: a key tile is staged once for every query tile of the group that sees it, and the waves
-// of the others skip its arithmetic.
+// of the others skip its arithmetic. A selection entry below 0 ends the row (padded rows).
 //
 // The kernel is bound by the stream of staged K/V tiles, which a random selection draws from the
 // whole head (19 MB at 1344 x 768, past the 8 MB L2): two query tiles a workgroup stage 17%
@@ -445,7 +450,7 @@ __device__ __forceinline__ int vsa_sw(int r, int c) { return c ^ (r & 7); }
 // The int8 + fp8 form is held to 192 VGPRs (eight waves a SIMD, four workgroups a WGP): it lands
 // a few over without the target, which costs a workgroup a WGP. The bf16 + fp8 form spills
 // under it and stays without.
-template <int NQT, bool I8, bool PV8>
+template <int HD, int BT, int BH, int BW, int NQT, bool I8, bool PV8>
 __global__ __launch_bounds__(NQT * 128) __attribute__((amdgpu_waves_per_eu(I8 && PV8 ? 8 : 1)))
 void vsa_attn_kernel(
     const uint16_t* __restrict__ gq, const uint16_t* __restrict__ gk,
@@ -460,7 +465,7 @@ void vsa_attn_kernel(
     typedef D::frag frag16;
     typedef typename std::conditional<I8, v2i_vsa, frag16>::type qfrag;
 
-    constexpr int HD     = kHd;
+    static_assert(HD == kHd || !(I8 || PV8), "the int8 and fp8 forms are head_dim 128's");
     constexpr int TILE   = kTile;
     constexpr int NTHR   = NQT * 128;
     constexpr int NKS    = HD / 16;
@@ -484,7 +489,7 @@ void vsa_attn_kernel(
     __shared__ __align__(16) uint16_t sV[PV8 ? 8 : HD * TILE];
     __shared__ __align__(16) uint8_t  sV8[PV8 ? HD * VSTR8 : 16];
 
-    const VsaGeom g = vsa_geom(segs, n_seg, geom, patch, R, tiles_cap, sparsity);
+    const VsaGeom g = vsa_geom<BT, BH, BW>(segs, n_seg, geom, patch, R, tiles_cap, sparsity);
     const int i0 = blockIdx.x * NQT, hq = blockIdx.y;
     if (i0 >= g.N) return;
 
@@ -493,7 +498,7 @@ void vsa_attn_kernel(
     const int qt = warp >> 2, wq = warp & 3;
     const int i = i0 + qt;
     const bool tval = i < g.N;
-    const VsaTile qd = vsa_tile(g, segs, R, tval ? i : i0);
+    const VsaTile qd = vsa_tile<BT, BH, BW>(g, segs, R, tval ? i : i0);
     const int qpos = wq * 16 + c;
     const bool live = tval && qpos < qd.size;
     const bool wlive = tval && wq * 16 < qd.size;
@@ -554,7 +559,8 @@ void vsa_attn_kernel(
     auto entry = [&](int q, int e) -> int {
         if (e >= len[q]) return kNone;
         if (e < g.P || i0 + q < g.P) return e;
-        return vsa_clamp(srow[q][e - g.P], 0, g.N - 1);
+        const int j = srow[q][e - g.P];
+        return j < 0 ? kNone : min(j, g.N - 1);
     };
     #pragma unroll
     for (int q = 0; q < NQT; ++q) cur[q] = entry(q, 0);
@@ -574,7 +580,8 @@ void vsa_attn_kernel(
     // the row of key KW w + l % KW once. Its V units read that key: eight-lane group g of the
     // wave takes key group g % (KW / 8) and dim groups g / (KW / 8) + (32 / KW) r, the eight
     // lanes of a group the group's eight keys, as the transposing load wants. Its K units take
-    // keys KW w + l / 16 + 2 p at dims 8 (l % 16), the row from lane l / 16 + 2 p by a permute.
+    // keys KW w + l / LR + (32 / LR) p at dims 8 (l % LR), LR = HD / 8 lanes a row, the row from
+    // lane l / LR + (32 / LR) p by a permute.
     // So a wave reads whole rows, and a row is decoded once a tile (decoding it per unit cost a
     // tenth of the kernel). An int8 K row is eight 16-byte units: keys KW w + l / 8 + 4 p, the
     // row from lane l / 8 + 4 p, and lane l < KW reads its key's scale. An E4M3 V unit is the same
@@ -583,10 +590,12 @@ void vsa_attn_kernel(
     constexpr int NW = NTHR / 32;
     constexpr int KW = TILE / NW;
     constexpr int K8P = KW / 4;
-    static_assert(KW == 2 * KP && VP == KW / 2 && (KW == 8 || KW == 16), "a wave's keys");
+    constexpr int LR = HD / 8;
+    static_assert(KP * (32 / LR) == KW && VP * (32 / KW) == HD / 8 && (KW == 8 || KW == 16),
+                  "a wave's keys");
     const int kw0 = KW * warp, lg = lane >> 3, vj = lane & 7;
     const int vkg = kw0 / 8 + lg % (KW / 8), vdg = lg / (KW / 8);
-    const uint16_t* kbase = gk + (long)hq * HD + (lane & 15) * 8;
+    const uint16_t* kbase = gk + (long)hq * HD + (lane % LR) * 8;
     const int8_t* k8base = I8 ? gk8 + (long)hq * HD + (lane & 7) * 16 : nullptr;
     const uint16_t* vbase = gv + (long)hq * HD;
     const uint8_t* vbase8 = (const uint8_t*)gv + (long)hq * HD;
@@ -619,7 +628,7 @@ void vsa_attn_kernel(
         } else {
             #pragma unroll
             for (int p = 0; p < KP; ++p) {
-                const int krow = __shfl(row, (lane >> 4) + 2 * p);
+                const int krow = __shfl(row, lane / LR + (32 / LR) * p);
                 kr[p] = *(const r4d_u32x4*)(kbase + (long)krow * k_ld);
             }
         }
@@ -655,8 +664,8 @@ void vsa_attn_kernel(
         } else {
             #pragma unroll
             for (int p = 0; p < KP; ++p) {
-                const int key = kw0 + (lane >> 4) + 2 * p;
-                *(r4d_u32x4*)&sK[key * HD + vsa_sw(key, lane & 15) * 8] = kr[p];
+                const int key = kw0 + lane / LR + (32 / LR) * p;
+                *(r4d_u32x4*)&sK[key * HD + vsa_sw(key, lane % LR) * 8] = kr[p];
             }
         }
     };
@@ -908,7 +917,7 @@ void vsa_attn_kernel(
     advance(jc, mc);
     VsaTile kdc = qd;
     if (jc != kNone) {
-        kdc = vsa_tile(g, segs, R, jc);
+        kdc = vsa_tile<BT, BH, BW>(g, segs, R, jc);
         load(kdc);
     }
     while (jc != kNone) {
@@ -919,7 +928,7 @@ void vsa_attn_kernel(
         lds_barrier();
         VsaTile kdn = kdc;
         if (jn != kNone) {
-            kdn = vsa_tile(g, segs, R, jn);
+            kdn = vsa_tile<BT, BH, BW>(g, segs, R, jn);
             load(kdn);
         }
         if (wlive && ((mc >> qt) & 1)) {
@@ -977,31 +986,195 @@ void vsa_attn_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------- vsa_select: top-CDF
+// NABLA's form (docs/OPS.md): each step is libref's sequence of f32 operations, so the selection
+// is libref's bit for bit. rd is a bf16 rounding (q's dtype).
+//
+//   pool    a thread a dim of one head and one video tile: the q and k sums over the tile's
+//           raster, divided by its size and rounded; q as [G][tiles_cap][HD], k transposed as
+//           [G][HD][tiles_cap] so the score loop's lanes (consecutive tiles) read contiguously.
+//   select  a workgroup one video query tile of one head. A thread a key tile at a time: its
+//           score rd(rd(dot) scale), the dot over ascending d. The max over the workgroup, then
+//           e = exp(s - max) in f64 rounded to f32 (rad_host::exp), the sum one thread in
+//           ascending tile order, p = rd(e / sum). The keys (bits of p, tile) are sorted by a
+//           bitonic network in LDS; one thread walks them with the f32 running sum to the first
+//           whose rounded sum reaches the cut, and every key from it on is kept. The window adds
+//           the tiles within its half extents; the row is compacted by ballots, then -1.
+__device__ __forceinline__ float vsa_rd(float x) {
+    const uint32_t u = __builtin_bit_cast(uint32_t, x);
+    // A NaN stays one (rad_f32_to_bf16's quieting), not rounded towards infinity.
+    if ((u & 0x7fffffffu) > 0x7f800000u) return __builtin_bit_cast(float, (u | 0x00400000u) & 0xffff0000u);
+    return bf16_to_f32(f32_to_bf16(x));
+}
+
+template <int HD, int BT, int BH, int BW>
+__global__ __launch_bounds__(256) void vsa_cdf_pool_kernel(
+    const uint16_t* __restrict__ gq, const uint16_t* __restrict__ gk, int q_ld, int k_ld,
+    const int* __restrict__ segs, int n_seg, const int* __restrict__ geom, int patch, int R,
+    int tiles_cap, int h0, int G, float* __restrict__ qm, float* __restrict__ kmT) {
+    constexpr int HPB = 256 / HD;   // heads a workgroup
+    const VsaGeom g = vsa_geom<BT, BH, BW>(segs, n_seg, geom, patch, R, tiles_cap, -1.0);
+    const int j = g.P + blockIdx.x;
+    const int gh = blockIdx.y * HPB + (int)threadIdx.x / HD, d = (int)threadIdx.x % HD;
+    if (j >= g.N || gh >= G) return;
+    const VsaTile t = vsa_tile<BT, BH, BW>(g, segs, R, j);
+    const long col = (long)(h0 + gh) * HD + d;
+    float sq = 0.0f, sk = 0.0f;
+    for (int kk = 0; kk < t.size; ++kk) {
+        const long row = vsa_row(t, kk);
+        sq = sq + bf16_to_f32(gq[row * q_ld + col]);
+        sk = sk + bf16_to_f32(gk[row * k_ld + col]);
+    }
+    const float n = (float)t.size;
+    qm[((long)gh * tiles_cap + j) * HD + d] = vsa_rd(sq / n);
+    kmT[((long)gh * HD + d) * tiles_cap + j] = vsa_rd(sk / n);
+}
+
+template <int HD, int BT, int BH, int BW, int NMAX>
+__global__ __launch_bounds__(256) void vsa_cdf_select_kernel(
+    const int* __restrict__ segs, int n_seg, const int* __restrict__ geom, int patch, int R,
+    int tiles_cap, float scale, float cut, int ht, int hh, int hw, int h0,
+    const float* __restrict__ qm, const float* __restrict__ kmT, int* __restrict__ sel,
+    long long sel_hs, long long sel_ts, int k_cap) {
+    __shared__ float sP[NMAX];        // scores, then e, then p
+    __shared__ uint32_t sKey[NMAX];   // (bf16 bits of p) << 16 | video tile, sorted
+    __shared__ float sQ[HD];
+    __shared__ float sRed[8];
+    __shared__ int sCount[8];
+    __shared__ uint32_t sFirst;
+    const VsaGeom g = vsa_geom<BT, BH, BW>(segs, n_seg, geom, patch, R, tiles_cap, -1.0);
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int i = g.P + blockIdx.x, gh = blockIdx.y, hq = h0 + gh, V = g.V;
+    if (i >= g.N || V > NMAX) return;
+
+    for (int d = tid; d < HD; d += 256) sQ[d] = qm[((long)gh * tiles_cap + i) * HD + d];
+    __syncthreads();
+    const float* kb = kmT + (long)gh * HD * tiles_cap + g.P;
+    float mx = -INFINITY;
+    for (int v = tid; v < V; v += 256) {
+        float dot = 0.0f;
+        for (int d = 0; d < HD; ++d) dot = dot + sQ[d] * kb[(long)d * tiles_cap + v];
+        const float sc = vsa_rd(vsa_rd(dot) * scale);
+        sP[v] = sc;
+        mx = fmaxf(mx, sc);
+    }
+    mx = r4d_wave_max(mx);
+    if (lane == 0) sRed[wave] = mx;
+    __syncthreads();
+    mx = sRed[0];
+    for (int w = 1; w < 8; ++w) mx = fmaxf(mx, sRed[w]);
+    for (int v = tid; v < V; v += 256) sP[v] = (float)exp((double)(sP[v] - mx));
+    __syncthreads();
+    if (tid == 0) {
+        float sum = 0.0f;
+        for (int v = 0; v < V; ++v) sum = sum + sP[v];
+        sRed[0] = sum;
+    }
+    __syncthreads();
+    const float sum = sRed[0];
+    int np = 1;
+    while (np < V) np <<= 1;
+    for (int v = tid; v < np; v += 256) {
+        if (v < V) {
+            const float p = vsa_rd(sP[v] / sum);
+            sP[v] = p;
+            sKey[v] = (__builtin_bit_cast(uint32_t, p) & 0xffff0000u) | (uint32_t)v;
+        } else {
+            sKey[v] = 0xffffffffu;
+        }
+    }
+    __syncthreads();
+    for (int size = 2; size <= np; size <<= 1)
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int t = tid; t < np / 2; t += 256) {
+                const int lo = 2 * t - (t & (stride - 1)), hi = lo + stride;
+                const uint32_t a = sKey[lo], b = sKey[hi];
+                if ((a > b) == ((lo & size) == 0)) { sKey[lo] = b; sKey[hi] = a; }
+            }
+            __syncthreads();
+        }
+    if (tid == 0) {
+        uint32_t first = 0xffffffffu;
+        float c = 0.0f;
+        for (int m = 0; m < V; ++m) {
+            const uint32_t key = sKey[m];
+            c = c + __builtin_bit_cast(float, key & 0xffff0000u);
+            if (vsa_rd(c) >= cut) { first = key; break; }
+        }
+        sFirst = first;
+    }
+    __syncthreads();
+    const uint32_t first = sFirst;
+
+    const int bi = i - g.P, nbc = g.nb * g.nc;
+    const int ti = bi / nbc, hi = bi / g.nc % g.nb, wi = bi % g.nc;
+    int* out = sel + (long long)hq * sel_hs + (long long)i * sel_ts;
+    const uint32_t below = (1u << lane) - 1u;
+    int written = 0;
+    for (int v0 = 0; v0 < V; v0 += 256) {
+        const int v = v0 + tid;
+        bool keep = false;
+        if (v < V) {
+            const uint32_t pb = __builtin_bit_cast(uint32_t, sP[v]);
+            const uint32_t key = (pb & 0xffff0000u) | (uint32_t)v;
+            // A rounded running sum that reached the cut stays there, unless a NaN ends it.
+            keep = key >= first && (pb & 0x7fffffffu) <= 0x7f800000u;
+            if (ht >= 0) {
+                const int tj = v / nbc, hj = v / g.nc % g.nb, wj = v % g.nc;
+                keep = keep || (abs(tj - ti) <= ht && abs(hj - hi) <= hh && abs(wj - wi) <= hw);
+            }
+        }
+        const uint32_t m = (uint32_t)__builtin_amdgcn_ballot_w32(keep);
+        if (lane == 0) sCount[wave] = (int)__popc(m);
+        __syncthreads();
+        int base = written, total = 0;
+        for (int w = 0; w < 8; ++w) {
+            if (w < wave) base += sCount[w];
+            total += sCount[w];
+        }
+        const int pos = base + (int)__popc(m & below);
+        if (keep && pos < k_cap) out[pos] = g.P + v;
+        written += total;
+        __syncthreads();
+    }
+    for (int s = written + tid; s < k_cap; s += 256) out[s] = -1;
+}
+
 // ---------------------------------------------------------------------------- shared checks
 inline bool is_bf16(const RadTensor* t) { return t && t->dtype == RAD_BF16; }
 inline bool is_i32(const RadTensor* t) { return t && t->dtype == RAD_I32; }
 inline int st_of(hipError_t e) { return e == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE); }
 
+// The two shapes these kernels take: H3's head_dim 128 over 4 x 4 x 4 boxes and Kandinsky's
+// head_dim 64 over 1 x 8 x 8.
+enum VsaForm { VSA_H128 = 0, VSA_H64 };
+
 // What both ops read alike: the geometry parameters and the device geometry operands.
 struct VsaCommon {
+    VsaForm form;
+    int hd;
     long long R, nh, q_ld, k_ld;
     int n_seg, patch;
-    double sparsity;
+    double sparsity;   // < 0 without one: padded rows
     float scale;
 };
 
 int vsa_common(const RadArgs* a, const RadTensor* q, const RadTensor* k, const RadTensor* segs,
                const RadTensor* geom, VsaCommon* c) {
     if (!is_bf16(q) || !is_bf16(k) || !is_i32(segs) || !is_i32(geom)) return R4D_NO(RAD_E_DTYPE);
-    if (r4d_geti_or(a, "head_dim", 0) != kHd || r4d_geti_or(a, "tile_t", 0) != 4 ||
-        r4d_geti_or(a, "tile_h", 0) != 4 || r4d_geti_or(a, "tile_w", 0) != 4)
-        return R4D_NO(RAD_E_SHAPE);
+    const long long hd = r4d_geti_or(a, "head_dim", 0), tt = r4d_geti_or(a, "tile_t", 0);
+    const long long th = r4d_geti_or(a, "tile_h", 0), tw = r4d_geti_or(a, "tile_w", 0);
+    if (hd == kHd && tt == 4 && th == 4 && tw == 4)     c->form = VSA_H128;
+    else if (hd == 64 && tt == 1 && th == 8 && tw == 8) c->form = VSA_H64;
+    else return R4D_NO(RAD_E_SHAPE);
+    c->hd = (int)hd;
     const long long patch = r4d_geti_or(a, "patch", 0);
+    const bool has_sp = rad_param_find(a->p, a->n_p, "sparsity") != nullptr;
     const double sp = r4d_getf(a, "sparsity", -1.0);
-    if (patch < 1 || !(sp >= 0.0 && sp < 1.0)) return R4D_NO(RAD_E_INVAL);
+    if (patch < 1 || (has_sp && !(sp >= 0.0 && sp < 1.0))) return R4D_NO(RAD_E_INVAL);
     long long tk = 0, hk = 0;
-    if (!r4d_head_rows(q, kHd, &c->R, &c->nh, &c->q_ld) ||
-        !r4d_head_rows(k, kHd, &tk, &hk, &c->k_ld) ||
+    if (!r4d_head_rows(q, c->hd, &c->R, &c->nh, &c->q_ld) ||
+        !r4d_head_rows(k, c->hd, &tk, &hk, &c->k_ld) ||
         ((c->q_ld | c->k_ld) & 7) || ((uintptr_t)q->data & 15) || ((uintptr_t)k->data & 15))
         return R4D_NO(RAD_E_STRIDE);
     if (hk != c->nh || tk < c->R || c->R <= 0 || c->R > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);
@@ -1011,14 +1184,14 @@ int vsa_common(const RadArgs* a, const RadTensor* q, const RadTensor* k, const R
     c->n_seg = (int)ns;
     c->patch = (int)patch;
     c->sparsity = sp;
-    c->scale = (float)r4d_getf(a, "scale", 1.0 / std::sqrt((double)kHd));
+    c->scale = (float)r4d_getf(a, "scale", 1.0 / std::sqrt((double)c->hd));
     return RAD_OK;
 }
 
 // An operand of R rows of nh heads at its own pitch, 16-byte aligned.
-bool vsa_rows(const RadTensor* t, long long R, long long nh, long long* ld) {
+bool vsa_rows(const RadTensor* t, int hd, long long R, long long nh, long long* ld) {
     long long rows = 0, heads = 0;
-    return is_bf16(t) && r4d_head_rows(t, kHd, &rows, &heads, ld) && !(*ld & 7) &&
+    return is_bf16(t) && r4d_head_rows(t, hd, &rows, &heads, ld) && !(*ld & 7) &&
            !((uintptr_t)t->data & 15) && heads == nh && rows >= R;
 }
 
@@ -1049,14 +1222,68 @@ int vsa_sel(const RadTensor* sel, const RadTensor* coarse, long long nh, long lo
 enum { VS_Q = 0, VS_K, VS_V, VS_SEGS, VS_GEOM, VS_SEL, VS_COARSE };
 
 /* The scratch holds the q, k and v means of a group of heads, 1.5 KiB a (tile, head) at the
- * layouts the select kernel reads. The hook sees neither the head count nor the selection's tile
- * capacity, so it sizes for M / 4 (tile, head) slots; the entry point takes as many heads a group
- * as fit (tiles_cap slots each) and refuses only when one does not. At 1344 x 768 (M 37.7K,
- * tiles_cap up to ~1500) that is six heads a group. */
+ * layouts the select kernel reads (the top-CDF form's q and k means 0.5 KiB at head_dim 64). The
+ * hook sees neither the head count nor the selection's tile capacity, so it sizes for M / 4
+ * (tile, head) slots; the entry point takes as many heads a group as fit (tiles_cap slots each)
+ * and refuses only when one does not. At 1344 x 768 (M 37.7K, tiles_cap up to ~1500) that is six
+ * heads a group. */
 extern "C" int64_t r4d_rad_vsa_select_scratch(const RadArgs* a) {
     const long long M = r4d_geti_or(a, "M", 0);
     if (M <= 0) return R4D_NO(RAD_E_SHAPE);
     return M * 384;
+}
+
+/* The top-CDF form at head_dim 64 over 1 x 8 x 8 tiles; `sel` must hold every video tile. */
+static int vsa_select_cdf(const RadArgs* a, const RadTensor* q, const RadTensor* k,
+                          const RadTensor* segs, const RadTensor* geom, const RadTensor* sel,
+                          const VsaCommon& c, RadStream s) {
+    const double cdf = r4d_getf(a, "cdf", -1.0);
+    if (c.sparsity >= 0.0 || !(cdf > 0.0 && cdf <= 1.0)) return R4D_NO(RAD_E_INVAL);
+    const long long wt = r4d_geti_or(a, "sta_t", 0), wh = r4d_geti_or(a, "sta_h", 0);
+    const long long ww = r4d_geti_or(a, "sta_w", 0);
+    const bool sta = wt || wh || ww;
+    if (sta && (wt <= 0 || wh <= 0 || ww <= 0)) return R4D_NO(RAD_E_INVAL);
+    long long tiles_cap = 0, k_cap = 0;
+    int rc = vsa_sel(sel, nullptr, c.nh, &tiles_cap, &k_cap);
+    if (rc != RAD_OK) return rc;
+    /* The sort's LDS: 1024 or 4096 keys. A k_cap short of V truncates the row on the device,
+     * which cannot see V; libref refuses it. */
+    if (tiles_cap > 4096) return R4D_NO(RAD_E_SHAPE);
+    constexpr int HD = 64;
+    const long long per = tiles_cap * HD * 8;
+    long long G = a->scratch && !((uintptr_t)a->scratch & 15)
+                      ? std::min<long long>(c.nh, a->scratch_bytes / per) : 0;
+    if (G < 1) return R4D_NO(RAD_E_SCRATCH);
+    const long long rounds = (c.nh + G - 1) / G;
+    G = (c.nh + rounds - 1) / rounds;
+    float* qm = (float*)a->scratch;
+    float* kmT = qm + G * tiles_cap * HD;
+    /* libref's scale and cut: 1 / sqrtf(head_dim) by default, rd(f32(1 - cdf)). */
+    const float scale = (float)r4d_getf(a, "scale", (double)(1.0f / std::sqrt((float)HD)));
+    const float cut = rad_bf16_to_f32(rad_f32_to_bf16((float)(1.0 - cdf)));
+    const hipStream_t st = (hipStream_t)s;
+    for (long long h0 = 0; h0 < c.nh; h0 += G) {
+        const int g = (int)std::min<long long>(G, c.nh - h0);
+        hipLaunchKernelGGL((vsa_cdf_pool_kernel<HD, 1, 8, 8>),
+                           dim3((unsigned)tiles_cap, (unsigned)((g + 3) / 4)), dim3(256), 0, st,
+                           (const uint16_t*)q->data, (const uint16_t*)k->data, (int)c.q_ld,
+                           (int)c.k_ld, (const int*)segs->data, c.n_seg, (const int*)geom->data,
+                           c.patch, (int)c.R, (int)tiles_cap, (int)h0, g, qm, kmT);
+#define R4D_VCDF(NMAX)                                                                            \
+        hipLaunchKernelGGL((vsa_cdf_select_kernel<HD, 1, 8, 8, NMAX>),                            \
+                           dim3((unsigned)tiles_cap, (unsigned)g), dim3(256), 0, st,              \
+                           (const int*)segs->data, c.n_seg, (const int*)geom->data, c.patch,     \
+                           (int)c.R, (int)tiles_cap, scale, cut, sta ? (int)(wt / 2) : -1,       \
+                           (int)(wh / 2), (int)(ww / 2), (int)h0, (const float*)qm,              \
+                           (const float*)kmT, (int*)sel->data, (long long)sel->stride[0],        \
+                           (long long)sel->stride[1], (int)k_cap)
+        if (tiles_cap <= 1024) R4D_VCDF(1024);
+        else                   R4D_VCDF(4096);
+#undef R4D_VCDF
+        const hipError_t e = hipGetLastError();
+        if (e != hipSuccess) return st_of(e);
+    }
+    return RAD_OK;
 }
 
 extern "C" int r4d_rad_vsa_select(const RadArgs* a, RadStream s) {
@@ -1069,8 +1296,12 @@ extern "C" int r4d_rad_vsa_select(const RadArgs* a, RadStream s) {
     VsaCommon c;
     int rc = vsa_common(a, q, k, segs, geom, &c);
     if (rc != RAD_OK) return rc;
+    /* Head_dim 64 is the top-CDF form's alone, 128 the top-k form's. */
+    if (c.form == VSA_H64) return coarse ? R4D_NO(RAD_E_INVAL)
+                                         : vsa_select_cdf(a, q, k, segs, geom, sel, c, s);
+    if (c.sparsity < 0.0 || rad_param_find(a->p, a->n_p, "cdf")) return R4D_NO(RAD_E_INVAL);
     long long v_ld = 0, tiles_cap = 0, k_cap = 0;
-    if (v && !vsa_rows(v, c.R, c.nh, &v_ld)) return R4D_NO(RAD_E_STRIDE);
+    if (v && !vsa_rows(v, kHd, c.R, c.nh, &v_ld)) return R4D_NO(RAD_E_STRIDE);
     rc = vsa_sel(sel, coarse, c.nh, &tiles_cap, &k_cap);
     if (rc != RAD_OK) return rc;
     /* Two LDS budgets: eight query tiles a workgroup up to 1536 tiles, four up to 3072. */
@@ -1139,14 +1370,15 @@ extern "C" int r4d_rad_attn_vsa(const RadArgs* a, RadStream s) {
     if (pv8) {
         long long tv = 0, hv = 0;
         if (v->dtype != RAD_F8E4M3 || vs->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
+        if (c.form != VSA_H128) return R4D_NO(RAD_E_INVAL);
         if (!r4d_head_rows(v, kHd, &tv, &hv, &v_ld) || (v_ld & 15) || ((uintptr_t)v->data & 15) ||
             !r4d_contig(vs) || ((uintptr_t)vs->data & 15))
             return R4D_NO(RAD_E_STRIDE);
         if (hv != c.nh || tv < c.R || r4d_numel(vs) < c.nh * kHd) return R4D_NO(RAD_E_SHAPE);
-    } else if (!vsa_rows(v, c.R, c.nh, &v_ld)) {
+    } else if (!vsa_rows(v, c.hd, c.R, c.nh, &v_ld)) {
         return R4D_NO(RAD_E_STRIDE);
     }
-    if (!vsa_rows(o, c.R, c.nh, &o_ld) || (gate && !vsa_rows(gate, c.R, c.nh, &g_ld)))
+    if (!vsa_rows(o, c.hd, c.R, c.nh, &o_ld) || (gate && !vsa_rows(gate, c.hd, c.R, c.nh, &g_ld)))
         return R4D_NO(RAD_E_STRIDE);
     rc = vsa_sel(sel, coarse, c.nh, &tiles_cap, &k_cap);
     if (rc != RAD_OK) return rc;
@@ -1158,6 +1390,8 @@ extern "C" int r4d_rad_attn_vsa(const RadArgs* a, RadStream s) {
     if (qk && !i8 && std::strcmp(qk, "bf16")) return R4D_NO(RAD_E_INVAL);
     if (i8 != (k8 != nullptr) || i8 != (ks != nullptr)) return R4D_NO(RAD_E_INVAL);
     long long k8_ld = 0, ks_ld = 0;
+    /* The int8 and fp8 forms and the coarse term are head_dim 128's. */
+    if (c.form != VSA_H128 && (i8 || coarse)) return R4D_NO(RAD_E_INVAL);
     if (i8) {
         if (k8->dtype != RAD_I8 || ks->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
         long long t8 = 0, h8 = 0, ts = 0;
@@ -1169,8 +1403,8 @@ extern "C" int r4d_rad_attn_vsa(const RadArgs* a, RadStream s) {
     }
     /* Two query tiles a workgroup (see vsa_attn_kernel). */
     constexpr int NQT = 2;
-#define R4D_VATT(I8, PV8)                                                                         \
-    hipLaunchKernelGGL((vsa_attn_kernel<NQT, I8, PV8>),                                           \
+#define R4D_VATT(HD, BT, BH, BW, I8, PV8)                                                         \
+    hipLaunchKernelGGL((vsa_attn_kernel<HD, BT, BH, BW, NQT, I8, PV8>),                           \
                        dim3((unsigned)((tiles_cap + NQT - 1) / NQT), (unsigned)c.nh),             \
                        dim3(NQT * 128), 0, (hipStream_t)s, (const uint16_t*)q->data,              \
                        (const uint16_t*)k->data, (const uint16_t*)v->data, (uint16_t*)o->data,    \
@@ -1185,12 +1419,14 @@ extern "C" int r4d_rad_attn_vsa(const RadArgs* a, RadStream s) {
                        i8 ? (const int8_t*)k8->data : nullptr,                                    \
                        i8 ? (const float*)ks->data : nullptr, (int)k8_ld, (int)ks_ld,             \
                        pv8 ? (const float*)vs->data : nullptr)
-    if (i8) {
-        if (pv8) R4D_VATT(true, true);
-        else     R4D_VATT(true, false);
+    if (c.form == VSA_H64) {
+        R4D_VATT(64, 1, 8, 8, false, false);
+    } else if (i8) {
+        if (pv8) R4D_VATT(kHd, 4, 4, 4, true, true);
+        else     R4D_VATT(kHd, 4, 4, 4, true, false);
     } else {
-        if (pv8) R4D_VATT(false, true);
-        else     R4D_VATT(false, false);
+        if (pv8) R4D_VATT(kHd, 4, 4, 4, false, true);
+        else     R4D_VATT(kHd, 4, 4, 4, false, false);
     }
 #undef R4D_VATT
     return st_of(hipGetLastError());

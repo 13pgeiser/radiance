@@ -80,12 +80,14 @@ endif()
 if(RAD_HIP_FOUND)
   target_compile_definitions(rad_core PUBLIC RAD_HAVE_HIP=1)
   target_link_libraries(rad_core PUBLIC ${RAD_HIP_RUNTIME} ${RAD_HSA_RUNTIME})
-  # Run the ROCm the tree was built against. The HIP driver reports the runtime's directory as an
-  # implicit link directory, so CMake writes no RPATH for it and the loader cache would pick the
-  # system's libamdhip64.so.7. A linker flag instead of CMake's RPATH, because install rewrites the
-  # latter and, next to ROCm 10 clang's entry, leaves an empty element (the current directory).
-  get_filename_component(RAD_HIP_LIBDIR "${RAD_HIP_RUNTIME}" DIRECTORY)
-  target_link_options(rad_core INTERFACE "LINKER:-rpath,${RAD_HIP_LIBDIR}")
+  if(RAD_HIP_RPATH)
+    # Run the ROCm the tree was built against. The HIP driver reports the runtime's directory as an
+    # implicit link directory, so CMake writes no RPATH for it and the loader cache would pick the
+    # system's libamdhip64.so.7. A linker flag instead of CMake's RPATH, because install rewrites the
+    # latter and, next to ROCm 10 clang's entry, leaves an empty element (the current directory).
+    get_filename_component(RAD_HIP_LIBDIR "${RAD_HIP_RUNTIME}" DIRECTORY)
+    target_link_options(rad_core INTERFACE "LINKER:-rpath,${RAD_HIP_LIBDIR}")
+  endif()
   # AQL backend kernels: the copies and fills behind rad_memcpy_async and rad_memset_async.
   target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/device/aql_blit.hip)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/device/aql_blit.hip PROPERTIES LANGUAGE HIP)
@@ -107,9 +109,11 @@ if(RAD_HIP_FOUND)
   # (core/device/aql_code.cpp).
   set(RAD_CORE_GPU_TARGETS ${RAD_GPU_TARGETS}
       gfx9-generic gfx9-4-generic gfx10-1-generic gfx10-3-generic gfx11-generic gfx12-generic)
+  list(FILTER RAD_CORE_GPU_TARGETS EXCLUDE REGEX "^gfx115[0-9]$")
   list(REMOVE_DUPLICATES RAD_CORE_GPU_TARGETS)
   set_target_properties(rad_core PROPERTIES HIP_ARCHITECTURES "${RAD_CORE_GPU_TARGETS}")
   rad_hip_repeatable(rad_core)
+  rad_hip_uncompressed(rad_core)
   # Executables linking the core export the HIP entry points the backend defines, so a dlopen'ed
   # kernel plugin binds to them instead of real HIP (which does not own the queues). aql.cpp checks
   # this at startup and refuses to run without it.

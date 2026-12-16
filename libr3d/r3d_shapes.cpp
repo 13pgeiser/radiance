@@ -155,6 +155,7 @@ int r3d_shape_qsa_score(const RadParam* p, int n_p, int operand, RadOpdDesc* out
         opd_idx(s + 1, 1, M + 1, -1, RAD_OPD_F_IDX_CU),
         opd_idx(s, 1, nb + 1),         /* complete blocks per sequence, at most nb */
         opd((uint32_t)RAD_F32, M, nb),
+        opd_none(),                    /* optional causal positions */
     };
     R3D_PICK(list);
 }

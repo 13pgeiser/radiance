@@ -63,5 +63,8 @@ bool row_gather_case(const Lib& lib, const std::string& dir, int64_t calls, uint
 bool row_ahead_case(const Lib& lib, const std::string& dir, bool verbose);
 /* embed_lookup_q's init with io_uring refused, and in this process (avx_check_rows.cpp). */
 bool ngram_init_case(const Lib& lib);
+/* Repeated init -> mmap -> gather -> fini -> munmap cycles with two distinct files: verifies zero
+ * leaked O_DIRECT file descriptors and no stale-VA aliasing across munmap/mmap. */
+bool row_lifecycle_case(const Lib& lib, const std::string& dir, bool verbose);
 
 #endif /* RAD_AVX_CHECK_H */

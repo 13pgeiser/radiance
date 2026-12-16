@@ -431,7 +431,8 @@ json Server::capabilities() const {
     /* Laya and the readout models run on the embedding path, but answer /v1/systemone, not
      * /v1/embeddings. */
     caps["embedding"] = deps_.embed != nullptr && !rerank && opt_.decision_type != "laya" &&
-                        opt_.decision_type != "readout";
+                        opt_.decision_type != "readout" && opt_.decision_type != "d1set" &&
+                        !(deps_.speech && deps_.speech->aligns());
     if (rerank) caps["rerank"] = true;
     if (is_classifier(deps_.embed)) caps["classify"] = true;
     caps["image"]     = deps_.mm && deps_.mm->accepts(MediaKind::Image);
@@ -440,6 +441,11 @@ json Server::capabilities() const {
     caps["logprobs"]  = opt_.supports_logprobs;
     /* An image or video request may name adapters in `loras`, and GET /v1/loras lists them. */
     caps["loras"]     = opt_.gen_lora_acquire != nullptr;
+    /* How many adapter combinations it holds at once and the rank each is sized for. */
+    if (opt_.gen_lora_acquire) {
+        caps["max_loras"]     = opt_.gen_max_loras;
+        caps["max_lora_rank"] = opt_.gen_max_lora_rank;
+    }
     caps["image_generation"] = deps_.images != nullptr;
     caps["image_edit"]       = deps_.images != nullptr && deps_.images->info().max_refs > 0;
     caps["image_edit_mask"]  = deps_.images != nullptr && deps_.images->info().max_refs > 0 &&
@@ -467,6 +473,10 @@ json Server::capabilities() const {
     caps["video_generation"] = deps_.videos != nullptr;
     caps["shape_generation"] = deps_.shapes != nullptr;
     caps["image_upscale"]    = deps_.filter != nullptr;
+    /* A restoration model that declares clips upscales them on /v1/videos, which a build that
+     * cannot decode and encode H.264 refuses. */
+    const bool clips = deps_.restoration && mm::h264_roundtrip_available();
+    caps["video_upscale"]    = clips;
     /* The decision protocol /v1/systemone serves (ServerOptions::decision_type), so a proxy can
      * route to a decision model without trying a generation; null when it serves none. */
     caps["decision"] = opt_.decision_type.empty() ? json(nullptr) : json(opt_.decision_type);
@@ -483,16 +493,13 @@ json Server::capabilities() const {
         caps["upscale_levels"] = fi.levels;
         if (fi.levels) caps["upscale_default_level"] = fi.default_level;
     }
-    if (deps_.restoration) {
-        /* A restoration model that upscales clips on /v1/videos: up to upscale_max_frames
-         * frames, upscaled to at most upscale_max_clip_side a side and a multiple of
-         * upscale_clip_size_multiple. */
+    if (clips) {
+        /* What a clip may be: up to upscale_max_frames frames, upscaled to at most
+         * upscale_max_clip_side a side and a multiple of upscale_clip_size_multiple. */
         const RadRestorationDecl& info = deps_.restoration->info();
-        if (mm::h264_roundtrip_available()) {
-            caps["upscale_max_frames"] = gen::restoration_max_frames(info);
-            caps["upscale_max_clip_side"] = info.tile_side;
-            caps["upscale_clip_size_multiple"] = info.latent_scale;
-        }
+        caps["upscale_max_frames"] = gen::restoration_max_frames(info);
+        caps["upscale_max_clip_side"] = info.tile_side;
+        caps["upscale_clip_size_multiple"] = info.latent_scale;
     }
     /* The efforts a chat request may send, probed from the template at startup; null when it
      * takes any word. "none" and "minimal" are always served: as enable_thinking = false, or as

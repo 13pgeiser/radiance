@@ -310,7 +310,8 @@ std::string control_vector_sidecar_path(const std::string& model_path);
  * control_vector_load's answer. */
 int control_vector_discover(const std::string& model_path, const std::string& arch,
                             const std::string& radiance_home, std::string* found,
-                            std::string* tried, int64_t n_embd, int64_t n_layers);
+                            std::string* tried, int64_t n_embd, int64_t n_layers,
+                            const std::string& extra_dir = std::string());
 
 /* Build the ABI view for one rank. `dir_device` is that rank's [n_layers, n_embd] f32 copy. */
 RadControlVector control_vector_view(const ControlVector& cv, const float* dir_device);

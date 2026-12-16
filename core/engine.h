@@ -49,6 +49,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -336,6 +337,7 @@ private:
     /* Per KV group, the ranges a staged pass of the next step copies (kvstream_step_runs), refilled
      * in place each step. */
     std::vector<std::vector<KVStageRun>> stage_runs_;
+    std::vector<std::vector<KVStageRun>> stage_copy_runs_;
     /* The tiers' work in flight: the host-memory copies the transfer streams are running. */
     std::unique_ptr<TierPump> pump_;
     /* ---- disaggregated prefill (docs/DISAGG.md).
@@ -547,6 +549,10 @@ private:
     int gen_lora_start();
     int gen_lora_request(const std::vector<LoraUse>& uses, int32_t* slot, std::shared_ptr<void>* hold,
                          std::string* note, std::string* err, bool validate_only);
+    /* The slot path of gen_lora_request; gen_lora_request itself first routes --lora-merge
+     * (engine_lora_merge.cpp). */
+    int gen_lora_slot(const std::vector<LoraUse>& uses, int32_t* slot, std::shared_ptr<void>* hold,
+                      std::string* note, std::string* err, bool validate_only);
     struct LoraReplacement {
         rad_buf buffer;
         std::vector<uint16_t> values;
@@ -589,6 +595,40 @@ private:
     std::set<std::string> unloaded_gen_adapters_;
     std::set<std::string> gen_bias_modules_; // Bias operands supported on every tensor-parallel rank.
     uint64_t next_adapter_version_ = 1;
+    /* --lora-merge (core/engine_lora_merge.cpp): the combination added into the base weights,
+     * the requests running on it, and per rank the pristine bytes of every weight a merge has
+     * touched (pinned host, taken before the first write) and which of them differ now. */
+    struct MergePlan;
+    struct MergeRank {
+        std::map<rad_weight, void*> backup;
+        std::set<rad_weight>        dirty;
+        void*   scratch = nullptr;          /* device: a^T, t, slot and scale of one launch */
+        int64_t scratch_bytes = 0;
+    };
+    struct MergeState {
+        std::mutex              mu;
+        std::string             key;        /* the combination the weights hold; "" = the base */
+        int                     holds = 0;  /* requests admitted on `key` and not yet done */
+        std::map<std::string, bool> heavy;  /* auto: combination key -> merged (true) or slot */
+        std::list<std::pair<std::string, std::shared_ptr<const MergePlan>>> cache;
+        std::vector<MergeRank>  ranks;
+    };
+    std::unique_ptr<MergeState> merge_;
+    /* A hold on the weights holding `key`: at once when they do, after `swap` when no request
+     * holds them, else RAD_E_FULL (the caller retries in its turn). */
+    int merge_gate(const std::string& key, const std::function<int(std::string*)>& swap,
+                   std::shared_ptr<void>* hold, std::string* err);
+    /* Put the pristine bytes back into every weight a merge changed. Under merge_->mu. */
+    int merge_restore(std::string* err);
+    /* Compose `ss` exactly and add it into the weights (restored first), from the plan cache
+     * when `key` was merged recently. Under merge_->mu. */
+    int merge_plan(const std::vector<lora::Strength>& ss, MergePlan* plan, std::string* err);
+    int merge_apply(const std::string& key, const std::vector<lora::Strength>& ss,
+                    std::string* note, std::string* err);
+    /* Restore pristine base weights and drop pinned host backups before Engine::park() pages or
+     * discards weight memory (container-backed refills assume unmodified base bytes). */
+    int merge_before_park(std::string* err);
+    void merge_release();
 private:
     std::atomic<uint64_t>      lora_epoch_{0};   /* step-loop iterations, for slot reuse */
     lora::SlotTable            lora_table_;      /* reads lora_epoch_, so declared after it */
@@ -1162,7 +1202,6 @@ private:
     bool ckpt_save_skip_ = false;
     /* Rate-limit state for the skip warnings (per engine, not per process). */
     int  ckpt_win_missing_ = 0;
-    int  ckpt_disk_busy_ = 0;
     bool ckpt_stale_warned_ = false;
     int  save_checkpoints();
     /* Checkpoints through the stage (KVManager::ckpt_stage).
@@ -1261,13 +1300,17 @@ private:
      * checked against both. */
     int64_t  late_step_bytes_ = 0;
     int64_t  late_lazy_bytes_ = 0;
-    /* Linear-state snapshot store: pinned host memory (or NVMe sparse file with a 2-slot pinned
-     * staging ring when --checkpoint-dir is set), --checkpoint-slots slots, each holding every
+    /* Host memory the step batch pins when serve() starts it (BatchBuilder::host_bytes): its
+     * staging ring and media mirrors. Counted as still to be allocated wherever bring-up sizes a
+     * pin (the tables, the checkpoint slots) so they do not take the room it needs; on unified
+     * memory that room is the card's. */
+    int64_t  late_step_host_bytes_ = 0;
+    /* Linear-state snapshot store: pinned host memory, --checkpoint-slots slots, each holding every
      * rank's shard of one snapshot (KVManager::set_checkpoint_store). Off the card because no
      * kernel reads a snapshot; it is only copied back into a sequence's state. */
     CheckpointStore ck_store_;
     std::atomic<bool> ck_released_{ false };   /* release_host_spare closed it; unpark opens it */
-    int64_t           ck_slot_ = 0, ck_cap_ = 0, ck_slots_ = 0, ck_pinned_ = 0;
+    int64_t           ck_slot_ = 0, ck_cap_ = 0, ck_pinned_ = 0;
     int  repin_host_spare(std::string* why);
     int  run_server();
     /* KL mode (core/kld.h), replacing run_server: submits the corpus documents as scoring
@@ -1361,6 +1404,10 @@ private:
     std::vector<DevId> dev_ids_;
     std::string        runtime_version_;
     void identify_devices(const std::vector<std::string>& names);
+    /* Under an uneven --expert-split, moves the ranks' cards so the ranks with the most experts
+     * take the widest links (rank_cards.h); `devs` and, when given, cfg_.devices are reordered in
+     * place, before anything names a rank's card. */
+    void pair_ranks_with_links(std::vector<int>* devs);
     /* The machine settings startup refuses (diag::incompatible) for the cards the ranks take, asked
      * before anything loads: RAD_E_UNSUPPORTED with each one and its fix on an E line, or under
      * --proceed-with-incompatible-configuration each on a W line and the start goes on. */

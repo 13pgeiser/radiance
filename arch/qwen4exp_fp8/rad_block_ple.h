@@ -292,6 +292,11 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
         kv_conv = rad_decl_kv_group(b, nm.f("kv_ple_conv"), &cd);
     }
     if (!kv_tok || !kv_conv) return RAD_E_INVAL;
+    /* Both windows are whole on every rank (token ids, and hc * n_embd of the replicated residual
+     * stream): say so, so a parcel copies them to each rank instead of laying the ranks' copies
+     * end to end as if they were shards. */
+    RAD_ARCH_TRY(rad_kv_group_head_span(b, kv_tok, 0, 1));
+    RAD_ARCH_TRY(rad_kv_group_head_span(b, kv_conv, 0, 1));
     RAD_ARCH_TRY(rad_bind_layer_kv(b, layer, kv_tok));
     RAD_ARCH_TRY(rad_bind_layer_kv(b, layer, kv_conv));
 

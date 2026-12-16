@@ -159,10 +159,20 @@ int32_t cvec_cast_phase(const Request* r, int64_t pos, const CvecCastState& st) 
     return ((body + extra) < st.think_after) ? 2 : 3;
 }
 
+int32_t cvec_cast_entry_mask(const StepEntry& e, const CvecCastState& st) {
+    if (!st.enabled || !e.req || !e.req->sp.use_control_vector || e.n_tokens <= 0) return 0;
+    const int64_t prompt_len = (int64_t) e.req->prompt.size();
+    const int64_t start_pos  = (int64_t) e.ctx_len;
+    const int64_t end_pos    = start_pos + (int64_t) e.n_tokens - 1;
+    int32_t mask = 0;
+    if (!e.is_prefill || end_pos >= prompt_len) mask |= 1;
+    if (st.has_router && prompt_len > 0 && start_pos <= prompt_len - 1 && end_pos >= prompt_len - 1)
+        mask |= 4;
+    return mask;
+}
+
 bool cvec_cast_entry_active(const StepEntry& e, const CvecCastState& st) {
-    if (!st.enabled || !e.req || !e.req->sp.use_control_vector || e.n_tokens <= 0) return false;
-    const int64_t end_pos = (int64_t) e.ctx_len + (int64_t) e.n_tokens - 1;
-    return cvec_cast_token_active(e.req, end_pos, st);
+    return cvec_cast_entry_mask(e, st) != 0;
 }
 
 void cvec_fill_init(const StepEntry& e, const CvecCastState& st, AdvCvecInit* out) {
@@ -176,9 +186,9 @@ void cvec_fill_init(const StepEntry& e, const CvecCastState& st, AdvCvecInit* ou
     out->slot        = e.card >= 0 ? e.card : (e.slot >= 0 ? e.slot : 0);
     out->prompt_len  = (int32_t)r->prompt.size();
     out->think_after = (int32_t)st.think_after;
-    out->open        = r->sp.reasoning.open;
-    out->close       = r->sp.reasoning.close;
-    out->known       = r->sp.reasoning.known() ? 1 : 0;
+    out->open        = r->sp.reasoning.n_open > 1 ? -1 : r->sp.reasoning.open;
+    out->close       = r->sp.reasoning.n_close > 1 ? -1 : r->sp.reasoning.close;
+    out->known       = (r->sp.reasoning.known() && r->sp.reasoning.n_close <= 1) ? 1 : 0;
     ReasoningCount rc;
     rc.start(r->sp.reasoning);
     const int64_t end_pos = e.is_prefill ? ((int64_t)e.ctx_len + (int64_t)e.n_tokens)

@@ -885,6 +885,14 @@ std::vector<Case> build_cases() {
                                  HI("K_2", 256), HI("K_3", 128), HI("n_expert", 10),
                                  HI("top_k", 2), HI("group", 128), HS("a_order", "sorted"),
                                  HS("dtype", "fp8a8") });
+        add("moe_gemm_q_sparse6", { HI("M", 9), HI("N", 256), HI("K", 128), HI("parts", 2),
+                                    HI("n_expert", 12), HI("top_k", 2), HI("group", 128),
+                                    HI("skip_mod6", 2), HS("a_order", "token"),
+                                    HS("dtype", "fp8a8") });
+        add("moe_gemm_q_sparse6", { HI("M", 9), HI("N", 64), HI("K", 128), HI("parts", 1),
+                                    HI("n_expert", 12), HI("top_k", 2), HI("group", 128),
+                                    HI("skip_mod6", 0), HS("a_order", "sorted"),
+                                    HS("dtype", "fp8a8") });
     }
     add("moe_scatter", { HI("M", 9), HI("n_expert", 8), HI("top_k", 2), HI("expert_base", 0) });
     /* The draft head's rerank: f32 and bf16 activations over an f32 head, the whole vocabulary on
@@ -1062,6 +1070,7 @@ std::vector<Case> build_cases() {
         for (const char* act : { "none", "gelu" })
             add("conv2d_dw", { HI("M", 96), HI("n", 37), HI("width", 12), HI("k", 3), HS("act", act),
                                HS("dtype", dt) });
+        add("wavelet_blur", { HI("M", 125), HI("n", 3), HS("dtype", dt) });
         for (int shift : { 0, 1 })
             add("attn_swin", { HI("M", 128), HI("head_dim", 6), HI("n_head", 3), HI("width", 16),
                                HI("win_h", 2), HI("win_w", 4), HI("shift_h", shift),
@@ -1320,6 +1329,19 @@ std::vector<Case> build_cases() {
         add("attn_vsa", { HI("M", 500), HI("head_dim", 128), HI("tile_t", 4), HI("tile_h", 4),
                           HI("tile_w", 4), HI("patch", 2), HF("sparsity", 0.95), HI("n_head", 2),
                           HS("dtype", dt) });
+    }
+
+    /* FlashVSR's block-sparse attention: the selection over 36 pooled blocks on a 3 x 4 grid of
+     * windows, with a threshold and with every candidate kept, then the attention it masks over
+     * blocks of 64 rows and of 16 at a head the vector width does not divide. */
+    for (int topk : { 60, 1000 })
+        add("attn_block_select", { HI("M", 36), HI("heads", 2), HI("head_dim", 64), HI("grid_h", 3),
+                                   HI("grid_w", 4), HI("radius", 1), HI("topk", topk) });
+    for (const char* dt : { "f32", "bf16" }) {
+        add("attn_block_sparse", { HI("M", 256), HI("heads", 2), HI("head_dim", 128),
+                                   HI("block", 64), HS("dtype", dt) });
+        add("attn_block_sparse", { HI("M", 80), HI("heads", 3), HI("head_dim", 40),
+                                   HI("block", 16), HS("dtype", dt) });
     }
 
     /* ================================================================== audio generation

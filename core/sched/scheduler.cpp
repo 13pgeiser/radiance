@@ -470,6 +470,10 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                          "proposed whole, and each sequence verifies the first min(D, its stop) "
                          "of it", dd.depth);
         }
+        if (dp.adapt)
+            RAD_WARN("--draft-window adaptive: adaptive drafting is nondeterministic (varying "
+                     "verify width across steps changes floating-point rounding even at "
+                     "temperature 0); use --draft-window fixed for deterministic output");
     }
     /* Depth 0, its probes and the hybrid (draft.h; hybrid_ in scheduler.h): --draft-depth0,
      * --draft-probe, --draft-probe-backoff, --draft-hybrid and --draft-hybrid-match, each off
@@ -673,7 +677,9 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
      * decision request far under it and refuses only the pathological. A step whose union still
      * outgrows the pinned pool survives: Engine::stage_scored_rows cancels the scored requests
      * rather than the engine. */
-    static const size_t kMaxScoredCandidates = 4096;
+    /* 65536: Decider-4B's pointer head reads its projections off the logits row, one 256-wide row
+     * an option and one for the decide token (abi/rad_decider.h, RAD_DECIDER_MAX_COLS). */
+    static const size_t kMaxScoredCandidates = 1u << 16;
     if (r->token_scores) {
         if (r->embed || r->token_scores->tokens.empty()) return RAD_E_INVAL;
         if (r->token_scores->tokens.size() > kMaxScoredCandidates) {
@@ -4697,9 +4703,11 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
     block_.clear();
     block_len_ = 0;
     block_depth_ = 0;
+    block_win_ = 0;
     if (block < 2 || depth <= 0 || depth > block || !out || max <= 0) return 0;
     block_len_   = (int32_t)block;
     block_depth_ = (int32_t)depth;
+    block_win_   = window > 0 ? (int32_t)window : 0;
     block_mask_.assign((size_t)(block - 1), mask);
 
     /* Not the drafter's declared `depth`: whether the draft policy wants any tokens this step
@@ -4865,7 +4873,27 @@ const RadBatch* Scheduler::block_context(int step) {
     std::lock_guard<std::mutex> lk(mu_);
     if (block_.empty()) return nullptr;
 
-    init_draft_plan(block_plan_, /*draft_pass=*/-1, /*tok_shift=*/0, /*n_spec=*/0, block_.size());
+    /* On long multi-chunk prefills without --checkpoint-draft-window, any mid-prompt chunk whose
+     * end lies more than (window + 64) tokens before the prompt's end will have 100% of its
+     * drafter KV pages recycled by trim_window before the sequence ever drafts. */
+    if (!cfg_.checkpoint_draft_window && block_win_ > 0) {
+        bool all_evicted = true;
+        for (const BlockSeq& d : block_) {
+            if (d.mirror) continue;
+            const Request* rq = block_req(d);
+            if (!rq || d.can_draft) { all_evicted = false; break; }
+            const int64_t end_pos = (int64_t)d.ctx_len + d.n_tokens;
+            const int64_t rem = (int64_t)rq->prompt.size() - end_pos;
+            if (rem < (int64_t)block_win_ + 64) { all_evicted = false; break; }
+        }
+        if (all_evicted) return nullptr;
+    }
+
+    /* Carry the verify's n_spec so kv_pass_view keeps streamed KV groups on the ring view
+     * rather than staging and wiping residency maps on every verify step. */
+    int32_t max_spec = 0;
+    for (const BlockSeq& d : block_) max_spec = std::max(max_spec, d.n_spec);
+    init_draft_plan(block_plan_, /*draft_pass=*/-1, /*tok_shift=*/0, /*n_spec=*/max_spec, block_.size());
 
     for (const BlockSeq& d : block_) {
         const Request* rq = block_req(d);
@@ -4896,7 +4924,7 @@ const RadBatch* Scheduler::block_query(int step) {
     if (block_.empty() || block_len_ < 2 || block_depth_ <= 0) return nullptr;
     const int32_t block = block_len_, steps = block - 1, depth = block_depth_;
 
-    init_draft_plan(block_plan_, /*draft_pass=*/1, /*tok_shift=*/0, /*n_spec=*/0, block_.size());
+    init_draft_plan(block_plan_, /*draft_pass=*/1, /*tok_shift=*/0, /*n_spec=*/steps, block_.size());
 
     int32_t row = 0;
     for (const BlockSeq& d : block_) {

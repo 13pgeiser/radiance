@@ -2431,6 +2431,48 @@ TEST(reasoning_count_follows_the_parser_s_reading_of_the_block) {
     CHECK_EQ(c.tokens, (int64_t)0);
 }
 
+TEST(a_multitoken_reasoning_span_opens_closes_and_forces_close_sequence) {
+    ReasoningSpan s;
+    s.open = 10;
+    s.open_seq[0] = 10; s.open_seq[1] = 11; s.n_open = 2; s.open_alt_last = 12;
+    s.close = 20;
+    s.close_seq[0] = 20; s.close_seq[1] = 21; s.n_close = 2; s.close_alt_last = 22;
+
+    ReasoningCount c;
+    c.start(s);
+    c.push(s, 10);
+    CHECK(!c.inside());
+    c.push(s, 12);                         /* newline-merged final opener token */
+    CHECK(c.inside());
+    CHECK_EQ(c.next_close(s), 20);
+    c.push(s, 1);
+    c.push(s, 20);                         /* partial close prefix */
+    CHECK(c.inside());
+    CHECK_EQ(c.next_close(s), 22);         /* prefers newline-merged close_alt_last when set */
+    c.push(s, 22);
+    CHECK(!c.inside());
+    CHECK_EQ(c.tokens, (int64_t)5);        /* 2 open + 1 body + 2 close */
+    CHECK_EQ(c.body, (int64_t)1);          /* close tokens do not count as body */
+
+    /* Partial close followed by a non-matching token resets close_pos (or restarts at 1). */
+    c.start(s);
+    for (int32_t t : { 10, 11, 20, 20, 21 }) c.push(s, t);
+    CHECK(!c.inside());
+    CHECK_EQ(c.tokens, (int64_t)5);
+    CHECK_EQ(c.body, (int64_t)1);          /* false-start close prefix counted as body */
+
+    /* Repeated-prefix close sequence [30, 30, 31] on input 30, 30, 30, 31 keeps prefix len 2. */
+    ReasoningSpan r;
+    r.starts_open = true;
+    r.close = 30;
+    r.close_seq[0] = 30; r.close_seq[1] = 30; r.close_seq[2] = 31; r.n_close = 3;
+    c.start(r);
+    for (int32_t t : { 30, 30, 30, 31 }) c.push(r, t);
+    CHECK(!c.inside());
+    CHECK_EQ(c.tokens, (int64_t)4);
+    CHECK_EQ(c.body, (int64_t)1);
+}
+
 /* ================================================================== the mask's width and owner */
 
 /* The mask is one bit a token, and its width is the one number the grammar backend, the

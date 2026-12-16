@@ -210,18 +210,6 @@ Expect oracle(const std::vector<float>& lg, int32_t k, int32_t n_cand, int32_t v
         for (int32_t r = 0; r < n_cand; ++r) (*pp)[2 * r + 1] = (int32_t)0xff800000u;
     }
 
-    if (lg[0] != lg[0]) {                       /* the seed quirk: k copies of (column 0, NaN) */
-        for (int32_t r = 0; r < k; ++r) {
-            e.ci[r] = 0;
-            e.cv[r] = lg[0];
-            if (pp) {
-                (*pp)[2 * r] = vocab_off;
-                std::memcpy(&(*pp)[2 * r + 1], &lg[0], 4);
-            }
-        }
-        return e;
-    }
-
     std::vector<Pair> all;
     all.reserve(lg.size());
     for (size_t i = 0; i < lg.size(); ++i)

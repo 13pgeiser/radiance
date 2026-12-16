@@ -1787,7 +1787,9 @@ TEST(a_model_whose_architecture_declares_no_streamed_ops_ignores_the_flag) {
     KVStreamSetup ok;
     CHECK_OK(kvstream_configure(f.cfg, 65536, groups, stream_program(groups[G_FULL], 8), &ok));
     CHECK_EQ(ok.group, (int32_t)G_FULL);
-    CHECK_EQ(ok.ring_blocks, (int64_t)2048);   /* raised to the 32 768-token floor */
+    /* Raised to the 32 768-token floor, then to the free ring: the one-layer stage is 8192 blocks,
+     * so a 2-layer ring of 4096 costs no VRAM the stage has not taken (kvstream_ring). */
+    CHECK_EQ(ok.ring_blocks, (int64_t)4096);
     CHECK_EQ(ok.stage_blocks, ok.ctx_blocks);
 }
 
@@ -8252,6 +8254,35 @@ TEST(vram_budget_kv_nonzero_ceiling_still_refuses_zero_kv) {
     CHECK(has(b.report, "The KV cache gets nothing"));
 }
 
+TEST(vram_budget_fleet_capped_claim_preserves_expert_floor) {
+    constexpr int64_t MiB = 1 << 20;
+    constexpr int64_t GiB = 1024 * MiB;
+    Config c = derive_config();
+    VramFacts f = hand_facts(false);
+    f.capacity     = 32 * GiB;
+    f.free         = 31 * GiB;
+    f.arena        = 640 * MiB;
+    f.staging      = 64 * MiB;
+    f.n_queues     = 3;
+    f.queue_bytes  = 0;
+    f.queue_scratch = 160 * MiB;
+    f.statics      = 3 * GiB;
+    f.experts      = 28 * GiB;
+    f.expert_floor = 26 * GiB;
+    f.kv_ceiling   = 4 * GiB;
+    f.kv_fixed     = 256 * MiB;
+    f.kv_one       = 1152 * MiB;
+    f.lends        = true;
+    /* Fleet capped the claim ~80 MiB shy of expert_floor + kv_one; experts keep their floor and
+     * KV shrinks to the remaining room above kv_fixed instead of starving experts. */
+    c.vram_claim = 30 * GiB + 950 * MiB;
+    VramBudget b;
+    CHECK_OK(vram_budget_resolve(c, { f }, &b));
+    CHECK(b.experts >= f.expert_floor);
+    CHECK(b.kv >= f.kv_fixed + MiB);
+    CHECK(b.kv < f.kv_one);
+}
+
 /* ================================================================== the scheduler's fake KV manager
  *
  * sched_test drives the scheduler against FakeKV, a small block manager, so every scheduler test
@@ -9628,7 +9659,8 @@ TEST(a_host_token_budget_is_refused_below_one_conversation_and_ignored_where_not
     CHECK_EQ(s.stage_blocks, (int64_t)(67584 / 16));
     CHECK_EQ(s.host_tokens, (int64_t)67584);
     CHECK_EQ(s.context_tokens, (int64_t)(4 * 65536));
-    CHECK_EQ(s.ring_blocks, (int64_t)(32768 / 16));
+    /* The 48K floor (49152 / 16 = 3072) exceeds the 2-layer free stage (4224 / 2 = 2112). */
+    CHECK_EQ(s.ring_blocks, (int64_t)(49152 / 16));
     {
         KVManager probe;
         CHECK_OK(probe.plan_groups(groups, c));
@@ -11185,4 +11217,69 @@ TEST(prefix_cache_hardening_room_no_copy_coming_abort_ckpt_adopt_and_multi_resta
         }
         std::remove(path.c_str());
     }
+}
+
+/* Under flex KV, a pool's virtual address space (`kv_reserve`) can be many times larger than the
+ * fleet-granted backed floor (`flex_backed`). Only lendable (RAD_KV_FULL) groups keep their top
+ * unbacked and grow later; non-lendable paged groups (RAD_KV_WINDOW) are committed in full at
+ * startup and must be capped to what `flex_backed` covers so they never commit past the floor. */
+TEST(flex_kv_caps_non_lendable_window_groups_to_flex_floor) {
+    Fixture f;
+    f.cfg.max_seqs = 64;
+    f.cfg.max_ctx = 4096;
+    f.cfg.vram_kv_mib = 32;                      /* large reserved VA pool */
+    std::vector<KVGroupInfo> g = { null_group() };
+    g.push_back(paged_group("full", RAD_KV_FULL, 2, 16, { 0, 1 }));
+    g.push_back(paged_group("swa", RAD_KV_WINDOW, 4, 16, { 2, 3, 4, 5 }, 1024));
+    REQUIRE_EQ(configure_pools(f.pools, f.cfg), RAD_OK);
+    const int64_t floor_bytes = 256ll << 10;     /* small fleet-granted floor (256 KiB) */
+    REQUIRE_EQ(f.kv.plan_groups(g, f.cfg), RAD_OK);
+    f.kv.set_flex(floor_bytes);
+    REQUIRE_EQ(f.kv.carve(f.pools.kv()), RAD_OK);
+    const KVGroupPlan* full = f.kv.plan(1);
+    const KVGroupPlan* swa = f.kv.plan(2);
+    REQUIRE(full && swa);
+    CHECK(full->n_blocks > f.kv.live_blocks(1)); /* lendable group keeps flex headroom above floor */
+    CHECK(swa->pool_bytes <= floor_bytes);       /* non-lendable window group fits inside floor */
+    const int64_t live_full_bytes = f.kv.live_blocks(1) * full->bytes_per_block;
+    CHECK(swa->pool_bytes + live_full_bytes <= floor_bytes);
+}
+
+/* Two KV heads over four tensor-parallel ranks: each head is replicated on two ranks (Geom::kv_off),
+ * which the decode layout knows only through the plugin's head span. With it a TP=1 producer's
+ * whole heads slice into TP=4; without it the ranks' heads lie end to end as four heads and the
+ * parcel is refused, with the differing group named before base_sig. */
+TEST(parcel_slices_into_replicated_kv_heads_by_head_span) {
+    const int64_t ph = 1024;   /* one head's bytes in a layer block */
+    auto paged = [&](int32_t tp, std::vector<int64_t> off, std::vector<int64_t> bytes,
+                     int64_t total, uint64_t bsig) {
+        ParcelLayout L;
+        L.tp = tp;
+        L.slot_bytes = 4096;
+        L.block_tokens = 16;
+        L.base_sig = bsig;
+        L.sig = 0x100 + (uint64_t)tp;
+        L.rank_ck_off.assign((size_t)tp, 0);
+        L.rank_ck_bytes.assign((size_t)tp, 0);
+        ParcelLayout::PagedGroup g;
+        g.n_layers = 4;
+        g.block_size = 16;
+        g.per_head_bytes = ph;
+        g.total_layer_bytes = total;
+        g.rank_layer_off = std::move(off);
+        g.rank_layer_bytes = std::move(bytes);
+        g.rank_group_off.assign((size_t)tp, 0);
+        g.rank_host_off.assign((size_t)tp, 0);
+        L.paged_groups.push_back(g);
+        return L;
+    };
+    const ParcelLayout pre = paged(1, { 0 }, { 2 * ph }, 2 * ph, 0x77);
+    const ParcelLayout span = paged(4, { 0, 0, ph, ph }, { ph, ph, ph, ph }, 2 * ph, 0x77);
+    std::string why;
+    CHECK(pre.can_slice_to(span, &why));
+
+    /* Even with a different base_sig, the group width mismatch is reported first. */
+    const ParcelLayout end_to_end = paged(4, { 0, ph, 2 * ph, 3 * ph }, { ph, ph, ph, ph }, 4 * ph, 0x88);
+    CHECK(!pre.can_slice_to(end_to_end, &why));
+    CHECK(why.find("whole-layer bytes differ") != std::string::npos);
 }

@@ -15,7 +15,9 @@
  * A tile's rows are taken in its (t, h, w) raster order, which fixes the order of every f32 sum
  * over a tile. Video query tiles keep the k = max(1, min(ceil((1 - sparsity) V), V)) video tiles
  * of largest pooled score, k computed in f64 as the trained schedule computes it, and see the
- * prefix tiles besides; prefix query tiles see every tile.
+ * prefix tiles besides; prefix query tiles see every tile. With `cdf` in place of `sparsity`
+ * (Kandinsky's NABLA) a video query tile keeps a variable number of video tiles, its top-CDF ones
+ * and optionally a sliding window around it, and `sel` rows end in -1.
  */
 #include "ref_common.h"
 #include "ref_gemm.h"   /* row_stride */
@@ -48,12 +50,13 @@ struct Tiles {
     int64_t F = 0, Hp = 0, Wp = 0;     /* the grid */
     int64_t nb = 0, nc = 0;            /* boxes along h and w */
     int64_t P = 0, V = 0, N = 0, k = 0;
+    bool padded = false;               /* no `sparsity`: rows of at most k = V tiles, then -1 */
     std::vector<int64_t> start, len;   /* the prefix tiles' rows */
 };
 
 /* The tiles of this call; RAD_E_SHAPE where `segs` is not cumulative offsets from 0 covering at
  * least one row and at most `rows`, the last segment is not the grid's F Hp Wp rows, a box extent
- * or `patch` is not positive, or `sparsity` is outside [0, 1). */
+ * or `patch` is not positive, or `sparsity` is given and outside [0, 1). */
 int tiles_of(const RadArgs* a, const RadTensor* segs, const RadTensor* geom, int64_t rows,
              Tiles* g) {
     g->tt = p_int(a, "tile_t", 0);
@@ -61,8 +64,9 @@ int tiles_of(const RadArgs* a, const RadTensor* segs, const RadTensor* geom, int
     g->tw = p_int(a, "tile_w", 0);
     const int64_t patch = p_int(a, "patch", 0);
     const double sparsity = p_f64(a, "sparsity");
+    g->padded = sparsity != sparsity;
     if (g->tt <= 0 || g->th <= 0 || g->tw <= 0 || patch <= 0 ||
-        !(sparsity >= 0.0 && sparsity < 1.0))
+        (!g->padded && !(sparsity >= 0.0 && sparsity < 1.0)))
         return RAD_E_SHAPE;
     const int64_t n_seg = numel(segs) - 1;
     if (n_seg < 1 || numel(geom) <= RAD_VGEOM_LAT_W || cu_at(segs, 0) != 0) return RAD_E_SHAPE;
@@ -93,7 +97,8 @@ int tiles_of(const RadArgs* a, const RadTensor* segs, const RadTensor* geom, int
     g->V = (g->F + g->tt - 1) / g->tt * g->nb * g->nc;
     g->N = g->P + g->V;
     const double keep = (1.0 - sparsity) * (double)g->V;
-    g->k = std::max<int64_t>(1, std::min<int64_t>((int64_t)std::ceil(keep), g->V));
+    g->k = g->padded ? g->V
+                     : std::max<int64_t>(1, std::min<int64_t>((int64_t)std::ceil(keep), g->V));
     return RAD_OK;
 }
 
@@ -177,19 +182,40 @@ inline bool above(float a, float b) {
  * S[h][i][:] (the max subtracted, e_j = exp(S_j - max) summed in ascending j, p_j = e_j / sum),
  * coarse[h][i][d] = sum over ascending j of p_j vp[h][j][d], rounded once to coarse's dtype.
  * `sel` is i32 [n_head, tiles_cap >= N, k_cap >= k], `coarse` [n_head, tiles_cap >= N,
- * head_dim]. */
+ * head_dim].
+ *
+ * With `cdf` in place of `sparsity`, NABLA's top-CDF selection as its reference evaluates it in
+ * the model dtype: rd rounds to q's dtype, each mean is rounded once after the division, and
+ *
+ *   S[h][i][j] = rd(rd(dot) * scale)                          over the video tiles j
+ *   p_j = rd(e_j / sum)                                       e_j = exp(S_j - max), sum ascending j
+ *
+ * The video tiles are taken by ascending p, ties to the lower tile, with c the f32 running sum of
+ * their p; a tile is kept once rd(c) >= rd(1 - cdf), so the kept ones carry the top cdf of the
+ * mass. With sta_t, sta_h and sta_w (STA: odd window extents in tiles, all three or none) a tile
+ * whose box is within half of each extent of the query tile's along t, h and w is kept too.
+ * sel[h][i] is the kept tiles ascending, then -1 to its end; k_cap must be at least V. `coarse`
+ * is refused (RAD_E_INVAL), as are both or neither of `sparsity` and `cdf`, `cdf` outside (0, 1]
+ * and a window without `cdf`. */
 int ref_vsa_select(const RadArgs* a, RadStream) {
     const RadTensor *q = t_in(a, 0), *k = t_in(a, 1), *v = t_in(a, 2), *segs = t_in(a, 3);
     const RadTensor *geom = t_in(a, 4), *sel = t_in(a, 5), *co = t_in(a, 6);
     if (!q || !k || !segs || !geom || !sel) return RAD_E_INVAL;
     if (!v != !co) return RAD_E_SHAPE;
     if (sel->dtype != RAD_I32) return RAD_E_DTYPE;
+    const double cdf = p_f64(a, "cdf");
+    const bool topcdf = cdf == cdf;
+    const int64_t wt = p_int(a, "sta_t", 0), wh = p_int(a, "sta_h", 0), ww = p_int(a, "sta_w", 0);
+    const bool sta = wt || wh || ww;
+    if (topcdf && (co || !(cdf > 0.0 && cdf <= 1.0))) return RAD_E_INVAL;
+    if (sta && (!topcdf || wt <= 0 || wh <= 0 || ww <= 0)) return RAD_E_INVAL;
     const int64_t hd = p_int(a, "head_dim", 0);
     if (hd <= 0) return RAD_E_SHAPE;
     const int64_t nh = heads_in(q, hd);
     if (nh <= 0) return RAD_E_SHAPE;
     Tiles g;
     RAD_REF_TRY(tiles_of(a, segs, geom, numel(q) / (nh * hd), &g));
+    if (g.padded != topcdf) return RAD_E_INVAL;
     const int64_t need = g.R * nh * hd;
     if (numel(k) < need || (v && numel(v) < need)) return RAD_E_SHAPE;
     const int64_t kc = sel->rank ? sel->shape[sel->rank - 1] : 0;
@@ -201,6 +227,9 @@ int ref_vsa_select(const RadArgs* a, RadStream) {
     const Heads Q = heads_of(q, nh, hd), K = heads_of(k, nh, hd);
     const Heads Vh = v ? heads_of(v, nh, hd) : Heads{ nullptr, 0, 0, 0 };
     const int64_t N = g.N, P = g.P;
+    /* rd: the top-CDF form's rounding to q's dtype; the top-k form keeps f32. */
+    const uint32_t rdt = topcdf ? q->dtype : (uint32_t)RAD_F32;
+    auto rd = [rdt](float x) { return round_dt(rdt, x); };
 
     /* The pooled means, [n_head][N][head_dim] each. */
     std::vector<float> qp((size_t)(nh * N * hd)), kp(qp.size()), vp(co ? qp.size() : 0);
@@ -223,8 +252,8 @@ int ref_vsa_select(const RadArgs* a, RadStream) {
         });
         const float n = (float)tile_size(g, j);
         for (int64_t d = 0; d < hd; ++d) {
-            qs[d] /= n;
-            ks[d] /= n;
+            qs[d] = rd(qs[d] / n);
+            ks[d] = rd(ks[d] / n);
             if (vs) vs[d] /= n;
         }
     }
@@ -241,9 +270,47 @@ int ref_vsa_select(const RadArgs* a, RadStream) {
             const float* ks = &kp[(size_t)((h * N + j) * hd)];
             float dot = 0.0f;
             for (int64_t d = 0; d < hd; ++d) dot += qs[d] * ks[d];
-            S[(size_t)j] = dot * scale;
+            S[(size_t)j] = rd(rd(dot) * scale);
         }
-        if (i >= P) {
+        if (i >= P && topcdf) {
+            const int64_t V = g.V;
+            float mx = -INFINITY;
+            for (int64_t j = P; j < N; ++j) mx = std::max(mx, S[(size_t)j]);
+            float sum = 0.0f;
+            for (int64_t j = P; j < N; ++j) {
+                S[(size_t)j] = ref_exp(S[(size_t)j] - mx);
+                sum += S[(size_t)j];
+            }
+            std::vector<int64_t> ord((size_t)V);
+            for (int64_t j = 0; j < V; ++j) {
+                S[(size_t)(P + j)] = rd(S[(size_t)(P + j)] / sum);
+                ord[(size_t)j] = j;
+            }
+            const float* p = &S[(size_t)P];
+            std::stable_sort(ord.begin(), ord.end(),
+                             [p](int64_t x, int64_t y) { return above(p[y], p[x]); });
+            std::vector<uint8_t> kept((size_t)V, 0);
+            const float cut = rd((float)(1.0 - cdf));
+            float c = 0.0f;
+            for (int64_t j : ord) {
+                c += p[j];
+                kept[(size_t)j] = rd(c) >= cut;
+            }
+            if (sta) {
+                const Box b = box_of(g, i);
+                for (int64_t j = 0; j < V; ++j) {
+                    const Box x = box_of(g, P + j);
+                    kept[(size_t)j] |= std::abs(x.t0 / g.tt - b.t0 / g.tt) <= wt / 2 &&
+                                       std::abs(x.h0 / g.th - b.h0 / g.th) <= wh / 2 &&
+                                       std::abs(x.w0 / g.tw - b.w0 / g.tw) <= ww / 2;
+                }
+            }
+            const int64_t sb = rowoff(sel, h * scap + i, kc), ss = laststride(sel);
+            int64_t n = 0;
+            for (int64_t j = 0; j < V; ++j)
+                if (kept[(size_t)j]) st_int(sel->dtype, sel->data, sb + (n++) * ss, P + j);
+            for (; n < kc; ++n) st_int(sel->dtype, sel->data, sb + n * ss, -1);
+        } else if (i >= P) {
             const int64_t V = g.V, kk = g.k;
             std::vector<float> ord(S.begin() + P, S.end());
             std::nth_element(ord.begin(), ord.begin() + (kk - 1), ord.end(), above);
@@ -283,7 +350,9 @@ int ref_vsa_select(const RadArgs* a, RadStream) {
 /* Block-sparse softmax attention over the tiles, per head (q, k and v share their heads). A query
  * row of tile i sees the rows of every tile when i < P, else of the prefix tiles and the k video
  * tiles sel[h][i][0 .. k); each such row of `sel` must be k ascending video tiles, RAD_E_INVAL
- * otherwise, checked before anything is written. Keys are taken by ascending tile and each tile
+ * otherwise, checked before anything is written. Without `sparsity` a row is any number of
+ * ascending video tiles followed by -1 to its end (vsa_select's top-CDF form); a row of none
+ * leaves its query rows zero. Keys are taken by ascending tile and each tile
  * in its raster order: every score f32(dot * scale) (the dot an f32 sum in ascending d), their
  * max, then e = exp(score - max) and e v accumulated in that order, o = acc * (1 / sum).
  *
@@ -328,16 +397,20 @@ int ref_attn_vsa(const RadArgs* a, RadStream) {
         return RAD_E_SHAPE;
     const int64_t kc = sel->rank ? sel->shape[sel->rank - 1] : 0;
     const int64_t scap = tiles_cap(sel, kc, nh);
-    if (kc < g.k || scap < g.N) return RAD_E_SHAPE;
+    /* Padded rows may be of any length. */
+    if (kc < (g.padded ? 1 : g.k) || scap < g.N) return RAD_E_SHAPE;
     const int64_t ccap = co ? tiles_cap(co, hd, nh) : 0;
     if (co && (co->shape[co->rank - 1] != hd || ccap < g.N)) return RAD_E_SHAPE;
-    const int64_t N = g.N, P = g.P, kk = g.k, ss = laststride(sel);
+    const int64_t N = g.N, P = g.P, ss = laststride(sel);
+    /* A row's slots: k tiles, or up to k_cap padded ones. */
+    const int64_t kk = g.padded ? kc : g.k;
     for (int64_t h = 0; h < nh; ++h)
         for (int64_t i = P; i < N; ++i) {
             const int64_t sb = rowoff(sel, h * scap + i, kc);
             int64_t prev = P - 1;
             for (int64_t s = 0; s < kk; ++s) {
                 const int64_t j = ld_int(sel->dtype, sel->data, sb + s * ss);
+                if (g.padded && j == -1) { prev = N; continue; }
                 if (j <= prev || j >= N) return RAD_E_INVAL;
                 prev = j;
             }
@@ -364,8 +437,11 @@ int ref_attn_vsa(const RadArgs* a, RadStream) {
             for (int64_t j = 0; j < (i < P ? N : P); ++j) vis.push_back(j);
             if (i >= P) {
                 const int64_t sb = rowoff(sel, h * scap + i, kc);
-                for (int64_t s = 0; s < kk; ++s)
-                    vis.push_back(ld_int(sel->dtype, sel->data, sb + s * ss));
+                for (int64_t s = 0; s < kk; ++s) {
+                    const int64_t j = ld_int(sel->dtype, sel->data, sb + s * ss);
+                    if (j < 0) break;
+                    vis.push_back(j);
+                }
             }
             const int64_t cb = co ? rowoff(co, h * ccap + i, hd) : 0;
             const int64_t cs = co ? laststride(co) : 0;

@@ -813,9 +813,17 @@ std::vector<BlockHash> PrefixCache::restorable_from(const std::vector<int32_t>& 
         const int64_t upto = best == ck_by_prefix_.end() ? 0 : best->second.pos / block_size_;
         keep = std::lower_bound(at.begin(), at.begin() + keep, upto) - at.begin();
     }
-    RAD_DEBUG("prefix cache: restore of %zu entries cut to %lld: the pool holds %lld of them, and "
-              "the hit ends at token %lld", out.size(), (long long)keep,
-              (long long)std::max<int64_t>(0, fit), (long long)(at[(size_t)keep] * block_size_));
+    const int64_t dropped = (int64_t)out.size() - keep;
+    if (dropped > 0 && dropped * 2 >= (int64_t)out.size()) {
+        RAD_WARN("prefix cache: restore of %zu entries cut to %lld: the pool holds %lld of them, "
+                 "so the hit ends at token %lld (set prefill-room-gate: on to hold concurrent "
+                 "prefills back while restoring)", out.size(), (long long)keep,
+                 (long long)std::max<int64_t>(0, fit), (long long)(at[(size_t)keep] * block_size_));
+    } else {
+        RAD_DEBUG("prefix cache: restore of %zu entries cut to %lld: the pool holds %lld of them, "
+                  "and the hit ends at token %lld", out.size(), (long long)keep,
+                  (long long)std::max<int64_t>(0, fit), (long long)(at[(size_t)keep] * block_size_));
+    }
     out.resize((size_t)keep);
     return out;
 }

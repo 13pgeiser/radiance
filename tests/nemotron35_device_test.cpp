@@ -10,8 +10,8 @@
 #include <random>
 
 namespace {
-const RadKernelInfo* find_op(const KernelPlugin& plug, const char* op, int dim) {
-    const RadKernelInfo* found = plug.find_if([op, dim](const RadKernelInfo* k) {
+const RadKernelInfo* find_op_opt(const KernelPlugin& plug, const char* op, int dim) {
+    return plug.find_if([op, dim](const RadKernelInfo* k) {
         if (!k->op || std::strcmp(k->op, op)) return false;
         for (int j = 0; j < k->n_constraints; ++j) {
             auto& c = k->constraints[j];
@@ -24,6 +24,9 @@ const RadKernelInfo* find_op(const KernelPlugin& plug, const char* op, int dim) 
         }
         return true;
     });
+}
+const RadKernelInfo* find_op(const KernelPlugin& plug, const char* op, int dim) {
+    const RadKernelInfo* found = find_op_opt(plug, op, dim);
     if (!found) throw std::runtime_error(std::string("missing row ") + op);
     return found;
 }
@@ -64,10 +67,13 @@ struct Buffer {
 };
 void compare(const char* op, std::vector<Buffer*> b, std::vector<RadParam> params, int output,
              int dim = 128, bool exact = true) {
-    KernelPlugin ref, gpu;
+    KernelPlugin ref, gpu, gen;
     ref.open_named_or_throw("libref", false);
     gpu.open_named_or_throw("libr4d", false);
-    auto kr = find_op(ref, op, dim), kg = find_op(gpu, op, dim);
+    gen.open_named_or_throw("libgeneric", false);
+    auto kr = find_op(ref, op, dim);
+    auto kg = find_op_opt(gpu, op, dim);
+    if (!kg) kg = find_op(gen, op, dim);
     RadStreamGuard stream;
     std::vector<RadTensor> ht, dt;
     std::vector<std::vector<uint8_t>> oracle;

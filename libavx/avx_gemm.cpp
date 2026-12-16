@@ -1023,6 +1023,9 @@ static int gemm_ntq_impl(const RadArgs* a, bool bias_operand) {
     if (numel(A) < M * K || numel(B) < N * K) return RAD_E_SHAPE;
     if (bias && numel(bias) < N) return RAD_E_SHAPE;
 
+    if (B->dtype == rad_host_trellis::kCodes)
+        return bias_operand ? RAD_E_UNSUPPORTED : gemm_trellis(a, M, N, K);
+
     /* quant_act_i8's codes arrive with the middle two dwords of every 16-byte step exchanged;
      * exchange them back into a contiguous copy. */
     RadTensor Ac;
@@ -1238,7 +1241,13 @@ static int embed_impl(const RadArgs* a) {
     const int64_t voff = p_int(a, "vocab_offset", 0);
     if (n_embd <= 0 || n_vocab <= 0 || voff < 0) return RAD_E_SHAPE;
     const int64_t M = numel(x) / n_embd;
-    if (M <= 0 || numel(tok) < M || numel(wte) < n_vocab * n_embd) return RAD_E_SHAPE;
+    const bool joined = !QUANT && avxp::joined_embedding(wte);
+    if (M <= 0 || numel(tok) < M || (!joined && numel(wte) < n_vocab * n_embd)) return RAD_E_SHAPE;
+    avxp::ScaledRows table;
+    if (joined) {
+        const int st = avxp::scaled_rows(wte, n_vocab, n_embd, &table);
+        if (st != RAD_OK) return st;
+    }
     /* An absent scale is 1 (see ref_embed_lookup_q). embed_lookup's `mult` is the same multiply
      * as a parameter. */
     const float scale = QUANT ? (sc->data && numel(sc) >= 1 ? ldt(sc, 0) : 1.0f)
@@ -1258,7 +1267,7 @@ static int embed_impl(const RadArgs* a) {
     const int64_t wc = wte->rank >= 2 ? wte->stride[wte->rank - 1] : 1;
     /* Byte copy when nothing changes (same dtype, no scale), the usual case for the unquantised
      * gather. Whole-byte dtypes only: a sub-byte row can start mid-byte. */
-    const bool copy = !QUANT && scale == 1.0f && wte->dtype == x->dtype && wc == 1 &&
+    const bool copy = !QUANT && !joined && scale == 1.0f && wte->dtype == x->dtype && wc == 1 &&
                       laststride(x) == 1 && rad_dtype_bits(x->dtype) % 8 == 0;
     const size_t rowb = copy ? (size_t)((rad_dtype_bits(x->dtype) * n_embd) / 8) : 0;
 
@@ -1277,8 +1286,9 @@ static int embed_impl(const RadArgs* a) {
         float* s = scratch_f32((size_t)n_embd);
         if (!have_row) {
             for (int64_t i = 0; i < n_embd; ++i) s[i] = 0.0f;
-        } else if (wc == 1) {
-            row_to_f32(wte->dtype, byte_at(wte->data, wte->dtype, id * ws), s, n_embd);
+        } else if (joined || wc == 1) {
+            if (joined) scaled_row(table, id, n_embd, s);
+            else row_to_f32(wte->dtype, byte_at(wte->data, wte->dtype, id * ws), s, n_embd);
             if (rscale != 1.0f) {
                 const vf vs = vf_set1(rscale);
                 int64_t i = 0;
@@ -1628,6 +1638,7 @@ static bool rows_form(const RadArgs* a, RowGather* g, RowScale* rs) {
     g->rank = a->rank;
     g->world_size = a->world_size;
     g->row_scale = nullptr;
+    g->instance = a->instance;
     if (per_row) {
         rs->ids = g->ids;
         rs->voff = g->voff;

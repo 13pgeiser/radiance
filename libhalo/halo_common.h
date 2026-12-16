@@ -9,6 +9,25 @@
 // it against the layout constant.
 #define HALO_GEMM_W4A8_GROUP 128      // K per scale
 
+// Streamed KV store claim (banked QFN cd7ecdb3): claim the block's identity slot on its first row.
+__device__ __forceinline__ bool halo_kv_stream_first(const int32_t* __restrict__ slot,
+                                                     uint32_t tok, int32_t s, uint32_t off) {
+    return off == 0u || (tok >= off && slot[tok - off] == s - (int32_t)off);
+}
+
+__device__ __forceinline__ int32_t halo_kv_stream_claim(int32_t* __restrict__ res,
+                                                        int32_t* __restrict__ slot_block,
+                                                        uint32_t blk, uint32_t slots, int32_t rs,
+                                                        bool first) {
+    if (!slot_block || !first || (rs >= 0 && (uint32_t)rs < slots) || blk >= slots) return rs;
+    const int32_t own = atomicCAS(&slot_block[blk], -1, (int32_t)blk);
+    if (own != -1 && own != (int32_t)blk) return rs;
+    const int32_t r = atomicCAS(&res[blk], -1, (int32_t)blk);
+    if (r == -1 || r == (int32_t)blk) return (int32_t)blk;
+    if (own == -1) atomicCAS(&slot_block[blk], (int32_t)blk, -1);
+    return r;
+}
+
 // ---- ragged query batches ----------------------------------------------------------------------
 // A paged-attention batch may have a different query length per sequence (HaloArgs::cu_q in halo.h).
 // These are the two lookups every kernel indexing the dense q or out block needs, plus the inverse
@@ -335,4 +354,22 @@ __host__ __device__ __forceinline__ uint32_t halo_cliff_rows(uint32_t rows, uint
     (void)per_row;
     (void)waves;
     return rows;
+}
+
+constexpr uint32_t kHaloSumLanes = 256;
+
+template <typename T, typename F>
+__device__ __forceinline__ float halo_lanes_sumsq(const T* row, uint32_t n, F f) {
+    float ss = 0.0f;
+    if (threadIdx.x >= kHaloSumLanes) return ss;
+    uint32_t i = threadIdx.x;
+    for (; i + 7 * kHaloSumLanes < n; i += 8 * kHaloSumLanes) {
+        float v[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v[k] = f(row[i + k * kHaloSumLanes]);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) ss += v[k] * v[k];
+    }
+    for (; i < n; i += kHaloSumLanes) { const float v = f(row[i]); ss += v * v; }
+    return ss;
 }

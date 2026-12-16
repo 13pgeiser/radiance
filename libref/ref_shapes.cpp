@@ -1708,7 +1708,7 @@ SHAPE_FN(kv_store_streamed) {
     const int64_t row = kvh * bs * rowe * (KV == (uint32_t)RAD_BF16 ? 2 : 1);
 
     return Opd().bf16({ M, kvh, hd }).bf16({ M, kvh, hd })
-        .idx_u({ M }, bs).t(KV, { 1, kvh, bs, rowe }).idx({ 1 }, 1).u8({ 1, row })
+        .idx_u({ M }, bs).t(KV, { 1, kvh, bs, rowe }).idx({ 1 }, 1).u8({ 1, row }).idx({ 1 }, 1)
         .finish("kv_store_streamed", operand, out);
 }
 
@@ -1953,7 +1953,7 @@ SHAPE_FN(qsa_score) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t S = qsa_seqs(p, n_p, M), pages = S * blocks;
     return Opd().t(D, { M, heads * n }).t(D, { pages, n }).idx({ S, blocks }, pages).cu(S)
-        .idx({ S }, blocks + 1).f32({ M, blocks }).finish("qsa_score", operand, out);
+        .idx({ S }, blocks + 1).f32({ M, blocks }).skip().finish("qsa_score", operand, out);
 }
 
 SHAPE_FN(qsa_select) {
@@ -2223,6 +2223,45 @@ SHAPE_FN(moe_gemm_q) {
     const int64_t N0 = G("N"), K0 = G("K");
     const int64_t Nc[2] = { N0, GD("N_odd", N0) }, Kc[2] = { K0, GD("K_odd", K0) };
     return moe_gemm_q_classes(p, n_p, operand, "moe_gemm_q", 2, Nc, Kc, out);
+}
+
+int ref_moe_gemm_q_sparse6_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = gi(p, n_p, "M", 0);
+    const int64_t N0 = gi(p, n_p, "N", 0), K0 = gi(p, n_p, "K", 0);
+    const int64_t ne = gi(p, n_p, "n_expert", 0);
+    const int64_t k  = gi(p, n_p, "top_k", 0);
+    int64_t g = gi(p, n_p, "group", 0);
+    if (M <= 0 || N0 <= 0 || K0 <= 0 || ne <= 0 || k <= 0)
+        return RAD_E_UNSUPPORTED;
+    /* A single compact table holds the local regular experts. Global routing
+     * offsets still include each absent run, whose output must be zero. */
+    const int64_t N = N0, K = K0;
+    const int64_t skip = gi(p, n_p, "skip_mod6", -1);
+    if (skip < 0 || skip > 5) return RAD_E_UNSUPPORTED;
+    const int64_t ne0 = ne - (ne + 5 - skip) / 6;
+    if (g <= 0) g = K;
+    const MoeScaleGrid sg = moe_scale_grid(p, n_p, g);
+    if (sg.rows <= 0 || sg.k <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    const int64_t AR = sorted_a_order(p, n_p) ? M * k : M;
+    const char* kind = gs(p, n_p, "dtype");
+    const bool mx = kind && !std::strcmp(kind, "mxfp4a8");
+    const auto SD = kind && !std::strcmp(kind, "fp8a8f32") ? (uint32_t)RAD_F32 : D;
+    const MoeCodes cd = moe_codes(p, n_p);
+    /* The K one activation scale covers: `a_group` where stated, else `group`. */
+    const int64_t ag = gi(p, n_p, "a_group", g) > 0 ? gi(p, n_p, "a_group", g) : g;
+    o.t(cd.a, { AR, K });                             /* a -- E4M3 or int8 codes, see `a_order` */
+    o.t((uint32_t)RAD_F32, { AR, (K + ag - 1) / ag }); /* a_scale */
+    /* w -- the local experts; mxfp4a8 carries e2m1 codes with an E8M0 byte per (row, 32 of K) */
+    o.t(mx ? (uint32_t)RAD_FP4E2M1 : cd.w, { ne0, N0, K0 });
+    if (mx) o.t_idx_dt(RAD_U8, { ne0, N0, (K0 + 31) / 32 }, 0, 127, 0);    /* w_scale */
+    else    o.t(SD, { ne0, (N0 + sg.rows - 1) / sg.rows, (K0 + sg.k - 1) / sg.k });
+    o.t_idx({ M * k }, M * k, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE);   /* sorted_tok */
+    o.t_idx({ ne + 1 }, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX);   /* expert_offset */
+    o.t(D, { M * k, N });                             /* y -- in sorted order */
+    o.skip();                                         /* split -- optional */
+    return o.finish("moe_gemm_q_sparse6", operand, out);
 }
 
 SHAPE_FN(moe_gemm_q_mod4) {
@@ -3222,6 +3261,14 @@ static int64_t cube_side(int64_t M) {
     return c;
 }
 
+/* M counts pixels: a cube of side c, c frames of c x c at dilation c. */
+SHAPE_FN(wavelet_blur) {
+    const int64_t M = G("M"), n = G("n"), c = cube_side(M);
+    if (c <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { c * c * c, n }).idx_c({ 4 }, c).t(D, { c * c * c, n })
+        .finish("wavelet_blur", operand, out);
+}
 SHAPE_FN(conv3d_ndhwc) {
     const int64_t M = G("M"), cin = G("cin"), cout = G("cout");
     const int64_t k = G("k"), kt = G("kt"), c = cube_side(M);
@@ -3424,6 +3471,7 @@ SHAPE_FN(conv1d) {
     /* A strided convolution is described over one sequence: two would each need a whole number
      * of strides. Bounds in coarser units (cu_div) are not drawn; ref_test checks them. */
     const int64_t S = st > 1 ? 1 : two_seqs(M);
+    if (padded && M + 2 * pp < dil * (k - 1) + 1) return RAD_E_UNSUPPORTED;
     const int64_t O = padded ? (M + 2 * pp - dil * (k - 1) - 1) / st + 1 : M / st;
     if (O <= 0) return RAD_E_UNSUPPORTED;
     return Opd().t(D, { M, cin }).t(D, { cout, cin, k }).cu(S).t(D, { O, cout }).t(D, { O, cout })
@@ -3729,6 +3777,24 @@ SHAPE_FN(attn_na3d) {
     const int64_t V = c * c * c;
     return Opd().t(D, { V, 2 * hd }).t(D, { V, 2 * hd }).t(D, { V, 2 * hd }).idx_c({ 3 }, c)
         .t(D, { V, 2 * hd }).finish("attn_na3d", operand, out);
+}
+
+/* FlashVSR's selection of M pooled query blocks against as many key blocks. */
+SHAPE_FN(attn_block_select) {
+    const int64_t M = G("M"), H = G("heads"), hd = G("head_dim");
+    return Opd().f32({ M, H * hd }).f32({ M, H * hd }).f32({ H * M, M }).u8({ H * M, M }).skip()
+        .finish("attn_block_select", operand, out);
+}
+
+/* attn_block_sparse over M rows of queries and keys, the mask drawn per block. */
+SHAPE_FN(attn_block_sparse) {
+    const int64_t M = G("M"), H = G("heads"), hd = G("head_dim"), blk = G("block");
+    if (blk <= 0 || M % blk) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t n = M / blk;
+    return Opd().t(D, { M, H * hd }).t(D, { M, H * hd }).t(D, { M, H * hd })
+        .t_idx_dt((uint32_t)RAD_U8, { H * n, n }, 2, -1, 0).t(D, { M, H * hd })
+        .finish("attn_block_sparse", operand, out);
 }
 
 SHAPE_FN(vol_index) {

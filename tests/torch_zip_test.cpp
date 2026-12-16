@@ -14,6 +14,7 @@
 #include "rad_test.h"
 #include "format/torch_zip.h"
 #include "format/checkpoint.h"
+#include "rad_plugin.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -223,6 +224,23 @@ TEST(a_state_dict_reads_back_as_its_tensors) {
     }
 }
 
+/* torch.save of one tensor reads as that tensor, under the archive's name ("ck" here). */
+TEST(a_bare_tensor_reads_back_under_its_archive_name) {
+    Pkl p;
+    p.op((char)0x80);
+    p.b += (char)2;
+    put_tensor(p, Tensor{ "", "FloatStorage", "0", { 2, 3 }, { 3, 1 }, 0, 6 });
+    p.op('.');
+    const std::string bytes = archive(p.b);
+    TorchZipFile f;
+    std::string why;
+    REQUIRE_EQ(f.open_bytes((const uint8_t*)bytes.data(), bytes.size(), &why), (int)RAD_OK);
+    REQUIRE_EQ(f.tensors().size(), (size_t)1);
+    CHECK_EQ(f.tensors()[0].name, std::string("ck"));
+    CHECK(f.tensors()[0].shape == std::vector<int64_t>({ 2, 3 }));
+    CHECK_EQ(f32_at(f.tensors()[0], 5), 6.0f);
+}
+
 /* What a malicious or foreign file holds is refused by name before anything is read past it: a
  * global outside the allow-list (os.system, builtins.eval), a storage class that is not one, an
  * opcode the subset does not use, a compressed entry, a pickle cut short, and a tensor that runs
@@ -427,6 +445,56 @@ TEST(a_pth_beside_the_safetensors_joins_the_checkpoint_under_its_stem) {
     CHECK(ck.find("codec.a.bias") != nullptr);
     CHECK(ck.find("pytorch_model.a.weight") == nullptr);
     CHECK(ck.find("optimizer.a.weight") == nullptr);
+    std::filesystem::remove_all(d);
+}
+
+/* torch.save of one tensor (SeedVR2's pos_emb.pt) names it after its archive, which torch takes
+ * from the file; added beside a checkpoint it joins under that name. */
+TEST(a_saved_tensor_is_named_by_its_archive_and_joins_a_checkpoint) {
+    Pkl p;
+    p.op((char)0x80);
+    p.b += (char)2;
+    put_tensor(p, Tensor{ "", "FloatStorage", "0", { 2, 3 }, { 3, 1 }, 0, 6 });
+    p.op('.');
+    const std::string bytes = zip_of({ { "pos_emb/data.pkl", p.b }, { "pos_emb/byteorder", "little" },
+                                       { "pos_emb/data/0", floats({ 1, 2, 3, 4, 5, 6 }) } });
+    TorchZipFile f;
+    std::string why;
+    REQUIRE_EQ(f.open_bytes((const uint8_t*)bytes.data(), bytes.size(), &why), (int)RAD_OK);
+    REQUIRE_EQ(f.tensors().size(), (size_t)1);
+    const TorchTensor* t = by_name(f, "pos_emb");
+    REQUIRE(t != nullptr);
+    CHECK(t->shape == std::vector<int64_t>({ 2, 3 }));
+    CHECK_EQ(f32_at(*t, 5), 6.0f);
+
+    const std::string d = radtest::make_tmp_dir("tz"), pt = radtest::make_tmp_dir("pt") + "/pos_emb.pt";
+    {
+        std::string hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
+        while (hdr.size() % 8) hdr += ' ';
+        std::string st;
+        le(&st, hdr.size(), 8);
+        st += hdr + floats({ 1 });
+        FILE* out = std::fopen((d + "/model.safetensors").c_str(), "wb");
+        REQUIRE(out != nullptr);
+        std::fwrite(st.data(), 1, st.size(), out);
+        std::fclose(out);
+        out = std::fopen((d + "/config.json").c_str(), "wb");
+        REQUIRE(out != nullptr);
+        std::fputs("{\"model_type\": \"tiny\"}", out);
+        std::fclose(out);
+        out = std::fopen(pt.c_str(), "wb");
+        REQUIRE(out != nullptr);
+        std::fwrite(bytes.data(), 1, bytes.size(), out);
+        std::fclose(out);
+    }
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(d), (int)RAD_OK);
+    REQUIRE_EQ(ck.add_file(pt), (int)RAD_OK);
+    const SrcTensor* added = ck.find("pos_emb");
+    REQUIRE(added != nullptr);
+    CHECK(added->shape == std::vector<int64_t>({ 2, 3 }));
+    CHECK_EQ(rad_load_f32(added->data, added->rad_dtype, 4), 5.0f);
+    std::filesystem::remove(pt);
     std::filesystem::remove_all(d);
 }
 

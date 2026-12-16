@@ -2008,7 +2008,7 @@ TEST(a_scored_request_names_at_most_the_candidate_cap) {
         rs[i]->max_tokens = 1;
         rs[i]->prompt.assign(16, 7);
         rs[i]->token_scores = std::make_shared<TokenScores>();
-        rs[i]->token_scores->tokens.assign(4096 + i, 1);
+        rs[i]->token_scores->tokens.assign(65536 + i, 1);
     }
     int rc[2] = { -1, -1 };
     f.sch.add_all(rs, 2, rc);
@@ -3544,6 +3544,36 @@ TEST(draft_max_lanes_gates_the_block_drafter_above_k_and_resumes_below) {
     f.step_commit();
     CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 2);
     CHECK_EQ(f.sch.metrics().draft_gated_steps, (int64_t)1);   /* not counted while drafting */
+    if (const RadBatch* bc = f.sch.block_context(1)) CHECK_EQ(bc->n_spec, 0);
+    f.sch.block_end();
+}
+
+/* Verify passes with speculative tokens must pass n_spec through block_context and block_query so
+ * streamed KV groups stay on the ring view instead of staging and wiping residency every step. */
+TEST(block_context_and_query_carry_verify_n_spec) {
+    Fixture f;
+    f.start_block_drafter(7, 2);
+    const uint64_t a = f.submit(16, 64);
+    for (int k = 0; k < 6; ++k) {
+        f.step_commit();
+        if (!f.sch.find(a)->output.empty()) break;
+    }
+    REQUIRE(!f.sch.find(a)->output.empty());
+    /* Queue 3 speculative draft tokens so the next step is a verify with n_spec == 3. */
+    std::vector<int32_t> draft = { 5, 6, 7 };
+    REQUIRE_OK(f.sch.set_draft(a, draft.data(), (int)draft.size()));
+    const RadBatch* vb = f.sch.step();
+    REQUIRE(vb != nullptr);
+    REQUIRE_EQ(vb->n_spec, 3);
+    /* Commit 2 accepted + 1 bonus token, then enter block_begin for the drafter passes. */
+    REQUIRE_OK(f.commit(8, 0, [](const StepEntry&) { return 2; }));
+    Scheduler::BlockRow rows[4];
+    REQUIRE_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 1);
+    const RadBatch* ctx = f.sch.block_context(1);
+    const RadBatch* qry = f.sch.block_query(1);
+    REQUIRE(ctx != nullptr && qry != nullptr);
+    CHECK_EQ(ctx->n_spec, 3);
+    CHECK_EQ(qry->n_spec, 7);
     f.sch.block_end();
 }
 

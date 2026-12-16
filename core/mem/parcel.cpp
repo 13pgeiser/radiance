@@ -247,41 +247,49 @@ bool ParcelLayout::paged_exact_match(const ParcelLayout& dec) const {
     return true;
 }
 
-bool ParcelLayout::can_slice_to(const ParcelLayout& dec) const {
-    if (!valid() || !dec.valid()) return false;
-    if (base_sig == 0 || base_sig != dec.base_sig || block_tokens != dec.block_tokens) return false;
-    if (tp <= 0 || dec.tp <= 0) return false;
+bool ParcelLayout::can_slice_to(const ParcelLayout& dec, std::string* why) const {
+    auto no = [&](const std::string& r) { if (why) *why = r; return false; };
+    if (!valid() || !dec.valid()) return no("a layout is not valid");
+    if (base_sig == 0 || dec.base_sig == 0 || block_tokens != dec.block_tokens)
+        return no("a base signature is unset or the block size differs");
+    if (tp <= 0 || dec.tp <= 0) return no("tp is zero");
     if ((int32_t)rank_ck_off.size() != tp || (int32_t)rank_ck_bytes.size() != tp ||
         (int32_t)dec.rank_ck_off.size() != dec.tp || (int32_t)dec.rank_ck_bytes.size() != dec.tp)
-        return false;
+        return no("checkpoint rank tables do not match tp");
     if (paged_groups.size() != dec.paged_groups.size() ||
         snap_groups.size() != dec.snap_groups.size())
-        return false;
+        return no("group counts differ");
     for (size_t i = 0; i < paged_groups.size(); ++i) {
         const PagedGroup& pg = paged_groups[i];
         const PagedGroup& dg = dec.paged_groups[i];
         if (pg.n_layers != dg.n_layers || pg.block_size != dg.block_size ||
             pg.per_head_bytes <= 0 || pg.per_head_bytes != dg.per_head_bytes ||
             pg.total_layer_bytes <= 0 || pg.total_layer_bytes != dg.total_layer_bytes)
-            return false;
+            return no("paged group: layers, block size, per-head bytes or whole-layer bytes differ (group " +
+                      std::to_string(i) + ")");
         if ((int32_t)pg.rank_layer_off.size() != tp || (int32_t)pg.rank_layer_bytes.size() != tp ||
             (int32_t)dg.rank_layer_off.size() != dec.tp ||
             (int32_t)dg.rank_layer_bytes.size() != dec.tp)
-            return false;
+            return no("paged group: rank tables do not match tp (group " + std::to_string(i) + ")");
         for (int32_t r = 0; r < tp; ++r) {
             const int64_t rb = pg.rank_layer_bytes[(size_t)r], ro = pg.rank_layer_off[(size_t)r];
             if (rb < 0 || ro < 0 || rb % pg.per_head_bytes != 0 ||
                 ro % pg.per_head_bytes != 0 || ro + rb > pg.total_layer_bytes)
-                return false;
+                return no("paged group: a producer rank's head span is not whole heads inside the layer (group " +
+                          std::to_string(i) + ")");
         }
         for (int32_t r = 0; r < dec.tp; ++r) {
             const int64_t rb = dg.rank_layer_bytes[(size_t)r], ro = dg.rank_layer_off[(size_t)r];
             if (rb < 0 || ro < 0 || rb % pg.per_head_bytes != 0 ||
                 ro % pg.per_head_bytes != 0 || ro + rb > pg.total_layer_bytes)
-                return false;
-            if (dg.replicated && (rb != pg.total_layer_bytes || ro != 0)) return false;
+                return no("paged group: a consumer rank's head span is not whole heads inside the layer (group " +
+                          std::to_string(i) + ")");
+            if (dg.replicated && (rb != pg.total_layer_bytes || ro != 0))
+                return no("paged group: a replicated consumer group is not whole (group " +
+                          std::to_string(i) + ")");
             if (!parcel_intersect_intervals(pg.rank_layer_off, pg.rank_layer_bytes, ro, rb))
-                return false;
+                return no("paged group: no producer rank holds a consumer rank's heads (group " +
+                          std::to_string(i) + ")");
         }
     }
     for (size_t i = 0; i < snap_groups.size(); ++i) {
@@ -290,22 +298,30 @@ bool ParcelLayout::can_slice_to(const ParcelLayout& dec) const {
         if (pg.kind != dg.kind || pg.n_layers != dg.n_layers ||
             pg.ck_dtype != dg.ck_dtype ||
             pg.drafter != dg.drafter || pg.window_blocks != dg.window_blocks)
-            return false;
+            return no("state group: kind, layers, dtype, drafter or window differ (group " +
+                      std::to_string(i) + ")");
         if ((int32_t)pg.rank_off.size() != tp || (int32_t)pg.rank_layer_bytes.size() != tp ||
             (int32_t)dg.rank_off.size() != dec.tp || (int32_t)dg.rank_layer_bytes.size() != dec.tp)
-            return false;
+            return no("state group: rank tables do not match tp (group " + std::to_string(i) + ")");
         if (pg.kind == RAD_KV_CONV) {
             if (pg.conv_width != dg.conv_width || pg.elem_bytes <= 0 ||
                 pg.elem_bytes != dg.elem_bytes || pg.conv_slots <= 0 ||
                 dg.conv_slots < pg.conv_slots)
-                return false;
-            if (!conv_slice_spans(pg, tp, dg, dec.tp)) return false;
+                return no("conv group: width, element size or slots differ (group " +
+                          std::to_string(i) + ")");
+            if (!conv_slice_spans(pg, tp, dg, dec.tp))
+                return no("conv group: channels cannot be sliced (group " + std::to_string(i) + ")");
         } else {
             if (pg.total_layer_bytes <= 0 || pg.total_layer_bytes != dg.total_layer_bytes)
-                return false;
-            if (!snap_slice_spans(pg, tp, dg, dec.tp)) return false;
+                return no("state group: whole-layer bytes differ (group " + std::to_string(i) + ")");
+            if (!snap_slice_spans(pg, tp, dg, dec.tp))
+                return no("state group: heads cannot be sliced (group " + std::to_string(i) + ")");
         }
     }
+    /* Last, so a group that differs is named above: the base signature hashes the groups'
+     * widths too, besides the model, vocabulary, cache dtypes and rotary scaling. */
+    if (base_sig != dec.base_sig)
+        return no("base signature differs (model, vocabulary, cache dtypes or rotary scaling)");
     return true;
 }
 

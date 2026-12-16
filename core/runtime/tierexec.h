@@ -251,8 +251,10 @@ private:
         Resolved gather, scatter;
     };
 
-    /* Builds the staging and index buffers, events and transfer stream lazily on the first pass
-     * with a job, never at bringup (see the definition for the cost). */
+    /* Pre-allocates staging and index buffers at configure() time (no extra hardware queue). */
+    int  alloc_buffers();
+    /* Builds the events and transfer stream lazily on the first pass with a job, never at bringup
+     * (creating an extra hardware queue eagerly slows decode even when nothing moves). */
     int  device_init();
     /* Frees what device_init() allocated; the stream is the caller's to drain first. */
     void release_device();

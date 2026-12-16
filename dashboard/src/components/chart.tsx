@@ -140,6 +140,7 @@ export function Chart({ data, version, lines, range, fmt, height = 220, stack, m
     const oFmt = ov?.fmt ?? ((v: number) => Math.round(v * 100) + "%")
     const opts: uPlot.Options = {
       width: Math.max(120, el.clientWidth), height,
+      pxAlign: 0,
       padding: [10, 22, 0, 0],
       legend: { show: false },
       cursor: { y: false, points: { size: 7, width: 2 }, drag: { x: false, y: false } },

@@ -171,4 +171,45 @@ bool resolve_hf_model(Config& c) {
     return true;
 }
 
+std::string hf_vectors_cache_dir(const Config& c) {
+    const std::string root = c.download_dir.empty() ? hf_default_download_dir() : c.download_dir;
+    if (root.empty()) return std::string();
+    return root + "/" + kHfVectorsRepo;
+}
+
+bool hf_fetch_vectors(const Config& c, std::string* out_dir) {
+    if (out_dir) out_dir->clear();
+    const std::string dest = hf_vectors_cache_dir(c);
+    if (dest.empty()) {
+        RAD_WARN("control vectors: no download cache directory (set --download-dir, XDG_CACHE_HOME, "
+                 "or HOME) to fetch %s", kHfVectorsRepo);
+        return false;
+    }
+    std::error_code ec;
+    const bool cached = fs::is_regular_file(dest + "/.hfget-manifest", ec);
+    const std::string script = hfget_path();
+    if (script.empty()) {
+        if (cached) {
+            if (out_dir) *out_dir = dest;
+            return true;
+        }
+        RAD_WARN("control vectors: hfget.sh is not installed beside this binary (libexec/radiance/), "
+                 "so %s could not be fetched", kHfVectorsRepo);
+        return false;
+    }
+    RAD_INFO("control vectors: fetching %s into %s", kHfVectorsRepo, dest.c_str());
+    const int rc = run_hfget(script, kHfVectorsRepo, dest, std::string());
+    if (rc != 0) {
+        if (rc == 3 && cached) {
+            RAD_WARN("control vectors: %s could not be checked for updates (hfget.sh, above); "
+                     "using cached copy in %s", kHfVectorsRepo, dest.c_str());
+        } else {
+            RAD_WARN("control vectors: fetching %s failed (hfget.sh exit %d)", kHfVectorsRepo, rc);
+            return false;
+        }
+    }
+    if (out_dir) *out_dir = dest;
+    return true;
+}
+
 }  /* namespace rad */

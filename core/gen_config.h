@@ -59,15 +59,19 @@ std::vector<GenFieldSource> gen_sampling_sources(const GenSampling& stated, cons
                                                  const SamplingParams& served, const Config& cfg);
 
 /* Parse the sampler fields from generation_config.json text. `src` names the origin in warnings.
- * Returns whether anything was taken; unparseable text warns and takes nothing. */
+ * Returns whether anything was taken; unparseable text warns and takes nothing. Top-level fields
+ * not read are named, not dropped unseen: settings such as repetition_penalty in one warning, the
+ * ids and version stamps the file carries for other readers in one info line. */
 bool gen_sampling_parse(const std::string& json_text, const char* src, GenSampling* out);
 
 /* The same from a file. Absent is not an error unless `required`. */
 bool gen_sampling_from_file(const std::string& path, bool required, GenSampling* out);
 
 /* The same from the container's `generation.*` metadata (string values). `get` takes a bare field
- * name ("top_k") and returns null when absent. */
-bool gen_sampling_from_kv(const std::function<const char*(const char*)>& get, GenSampling* out);
+ * name ("top_k") and returns null when absent. `fields`, when given, lists the bare names the
+ * container holds, so the ones not read are named as gen_sampling_parse names them. */
+bool gen_sampling_from_kv(const std::function<const char*(const char*)>& get, GenSampling* out,
+                          const std::vector<std::string>* fields = nullptr);
 
 /* `<model>.rad` -> `<model>.generation.json`: a sidecar that supplies or corrects a container's
  * sampling without reconverting it. */

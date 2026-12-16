@@ -1,0 +1,12 @@
+# kandinsky-6-vsr-bf16.recipe -- Kandinsky 6.0 Video SR 2.0 (distilled, two steps) at bf16.
+#
+#   rad-convert ~/models/hf/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers \
+#       --recipe data/recipes/kandinsky-6-vsr-bf16.recipe -o kandinsky-6-vsr-2.0-bf16.rad
+#
+# The q/k norm gains and the baked PiFlow biases stay f32 (the plugin declares them so); the
+# transformer, its baked modulation tables and the K-VAE are bf16. The optional latent upscaler is
+# not converted.
+transformer.visual_transformer_blocks.*.self_attention.query_norm.weight  cast dtype=f32
+transformer.visual_transformer_blocks.*.self_attention.key_norm.weight    cast dtype=f32
+transformer.piflow.*.bias                                                 cast dtype=f32
+*                                                                         cast dtype=bf16

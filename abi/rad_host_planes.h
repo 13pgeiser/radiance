@@ -5,9 +5,11 @@
 #define RAD_HOST_PLANES_H
 
 #include "rad_abi.h"
+#include "rad_host_trellis.h"
 #include "rad_planes.h"
 #include "rad_plugin.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -138,6 +140,25 @@ static inline int host_layout_head(const RadParam*, int, int operand, const RadE
     return layout_scaled(operand, 1, -1, enc, sel, planes, n, out);
 }
 
+/* A launch sees the logical table shape for both plain and joined weights. Only probe the
+ * magic and plane count when a plain table would also hold them. Refuse a smaller join at
+ * layout time so the gather can never mistake its header for plain codes. */
+static inline bool can_probe_embedding(const RadTensor* t) {
+    return (t->dtype == RAD_I8 || t->dtype == RAD_F8E4M3) &&
+           rad_tensor_numel(t) >= (int64_t)offsetof(RadPlanesHeader, transform);
+}
+
+static inline bool joined_embedding(const RadTensor* t) {
+    return can_probe_embedding(t) && rad_tensor_is_contiguous(t) && is_joined(t);
+}
+
+static inline int host_layout_embed(const RadParam*, int, int operand, const RadEncoding* enc,
+                                    const int* sel, const RadTensor* planes, int n, RadLayout* out) {
+    const int st = layout_scaled(operand, 1, -1, enc, sel, planes, n, out);
+    if (st == RAD_OK && !can_probe_embedding(&planes[0])) return RAD_E_SHAPE;
+    return st;
+}
+
 static inline int host_layout_hc(const RadParam*, int, int operand, const RadEncoding* enc,
                                  const int* sel, const RadTensor* planes, int n, RadLayout* out) {
     return layout_scaled(operand, 2, 3, enc, sel, planes, n, out);
@@ -151,6 +172,8 @@ static inline int host_layout_mtp(const RadParam*, int, int operand, const RadEn
 static inline int host_layout_gemm_q(const RadParam* p, int n_p, int operand,
                                      const RadEncoding* enc, const int* sel,
                                      const RadTensor* planes, int n, RadLayout* out) {
+    if ((operand == 2 || operand == 3) && enc && rad_enc_is(enc, "trellis"))
+        return rad_host_trellis::layout(p, n_p, operand, enc, sel, planes, n, out);
     if (n < 2 || operand != 3) return RAD_E_UNSUPPORTED;
     const ZpGrid* zg = zp_grid(rad_param_gets(p, n_p, "dtype", nullptr));
     const long long group = rad_param_geti(p, n_p, "group", 0);
@@ -191,6 +214,8 @@ static int host_relayout_planes(const RadParam* p, int n_p, int operand, const R
     RadLayout lay{};
     const int rc = L(p, n_p, operand, enc, sel, planes, n, &lay);
     if (rc != RAD_OK) return rc;
+    if (lay.dtype == rad_host_trellis::kCodes)
+        return rad_host_trellis::relayout(enc, sel, planes, n, dst, dst_bytes);
     return rad_planes_relayout(enc, sel, planes, n, dst, dst_bytes);
 }
 

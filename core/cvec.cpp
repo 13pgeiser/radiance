@@ -5,6 +5,8 @@
 
 #include "text/gguf.h"
 
+#include "rad_plugin.h"   /* rad_f16_to_f32, for f16 direction rows */
+
 #include <algorithm>
 #include <cerrno>
 #include <climits>
@@ -54,7 +56,8 @@ bool file_present(const std::string& p) {
 
 int control_vector_discover(const std::string& model_path, const std::string& arch,
                             const std::string& radiance_home, std::string* found,
-                            std::string* tried, int64_t n_embd, int64_t n_layers) {
+                            std::string* tried, int64_t n_embd, int64_t n_layers,
+                            const std::string& extra_dir) {
     if (!found) return RAD_E_INVAL;
     found->clear();
     if (tried) tried->clear();
@@ -68,52 +71,44 @@ int control_vector_discover(const std::string& model_path, const std::string& ar
          * since the file names the architecture and its width, not the quantisation. */
         cand.push_back(dir + "/control-vector.gguf");
     }
-    /* The shipped default is keyed by what the engine READS from the container itself — the
-     * architecture id, the width, the depth — never by a name anyone chose. That is the same
-     * knowledge the run itself is built on, so a renamed download (a `puppy.rad` that is a
-     * Qwen4-35B-A3B) asks for exactly the file the engine's own log line could name, and two
-     * models of one architecture — qwen4exp ships 2560-wide and 2048-wide — cannot answer for
-     * each other: that is how an arch-only key offered a 2560-wide projection to a 2048-wide
-     * model and refused its boot. The shipped file leads with the model's name
-     * (`qwen4-35b-a3b-qwen4exp-2048-40-control-vector.gguf`) for the human opening the folder;
-     * the name is decoration, never a lookup input, so the engine searches vectors/ for the
-     * ending it does know: `<anything>-<key>-control-vector.gguf`, or the bare `<key>-…`.
-     * The '-' anchoring the key means a 2048x40 model cannot match a 2048x400 one's file.
-     * Every match is offered as a candidate in name order — first existing and non-empty
-     * wins, the same contract as the sidecar candidates — and the chosen path is the one the
-     * boot log prints. */
-    if (!arch.empty() && n_embd > 0 && n_layers > 0 && !radiance_home.empty()) {
+    /* The published default is keyed by what the engine reads from the container itself: the
+     * architecture id, width, and depth. Files lead with the model's name for readability
+     * (`qwen4-35b-a3b-qwen4exp-2048-40-control-vector.gguf`), never as a lookup input, so the
+     * engine searches each vector directory for `<anything>-<key>-control-vector.gguf` or bare
+     * `<key>-control-vector.gguf`. Every match is offered as a candidate in name order so an empty
+     * or partial file falls through to the next match. */
+    if (!arch.empty() && n_embd > 0 && n_layers > 0) {
         const std::string key = arch + "-" + std::to_string(n_embd) + "-" + std::to_string(n_layers);
         const std::string suffix = "-" + key + "-control-vector.gguf";
         const std::string plain = key + "-control-vector.gguf";
-        size_t at = 0;
-        while (at <= radiance_home.size()) {
-            const size_t colon = radiance_home.find(':', at);
-            const std::string home = radiance_home.substr(
-                at, colon == std::string::npos ? std::string::npos : colon - at);
-            if (!home.empty()) {
-                const std::string vdir = home + "/vectors";
-                std::vector<std::string> hits;
-                std::error_code ec;
-                for (std::filesystem::directory_iterator it(vdir, ec), end; !ec && it != end;
-                     it.increment(ec)) {
-                    if (!it->is_regular_file(ec)) continue;
-                    const std::string name = it->path().filename().string();
-                    if (name == plain ||
-                        (name.size() > suffix.size() &&
-                         name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0))
-                        hits.push_back(it->path().string());
-                }
-                std::sort(hits.begin(), hits.end());
-                /* Every match is a candidate, not just the first: discovery's contract is the
-                 * first candidate that EXISTS and is non-empty, so an empty or half-downloaded
-                 * file must fall through to the good one beside it rather than mask it. */
-                cand.insert(cand.end(), hits.begin(), hits.end());
-                if (hits.empty()) cand.push_back(vdir + "/<model>-" + plain); /* the log's name for it */
+        auto scan_dir = [&](const std::string& vdir) {
+            std::vector<std::string> hits;
+            std::error_code ec;
+            for (std::filesystem::directory_iterator it(vdir, ec), end; !ec && it != end;
+                 it.increment(ec)) {
+                if (!it->is_regular_file(ec)) continue;
+                const std::string name = it->path().filename().string();
+                if (name == plain ||
+                    (name.size() > suffix.size() &&
+                     name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0))
+                    hits.push_back(it->path().string());
             }
-            if (colon == std::string::npos) break;
-            at = colon + 1;
+            std::sort(hits.begin(), hits.end());
+            cand.insert(cand.end(), hits.begin(), hits.end());
+            if (hits.empty()) cand.push_back(vdir + "/<model>-" + plain);
+        };
+        if (!radiance_home.empty()) {
+            size_t at = 0;
+            while (at <= radiance_home.size()) {
+                const size_t colon = radiance_home.find(':', at);
+                const std::string home = radiance_home.substr(
+                    at, colon == std::string::npos ? std::string::npos : colon - at);
+                if (!home.empty()) scan_dir(home + "/vectors");
+                if (colon == std::string::npos) break;
+                at = colon + 1;
+            }
         }
+        if (!extra_dir.empty()) scan_dir(extra_dir);
     }
 
     for (const std::string& p : cand) {
@@ -239,6 +234,41 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
 
 namespace {
 
+/* A direction row may be F32 or F16. The rows are all the payload a published package has
+ * (both files this box ships are nothing but rows: 42 x [4096, 8] is 5.5 MB), so f16 halves
+ * the file. What the reader takes from a row is its direction -- every mode below re-normalises
+ * it -- and the f32 norm, so an 11-bit mantissa only tilts the direction: round-tripping every
+ * row of both shipped packages measured a worst relative L2 error of 2.2e-4 and a 1-cos of
+ * 2.4e-8, roughly 300x below the paired CI of the KLD jig (±0.004), and the scale a layer is
+ * steered at is recovered from the decoded row, so f16 cannot move it. Every other tensor in a
+ * vector file -- router.*, tgate.* -- stays F32 (`f32_rows`): they are small and are consumed
+ * raw, not projected. */
+int64_t dir_rows(const GgufTensor& t, int64_t n_embd) {
+    const uint32_t dt = gguf_to_rad_dtype(t.ggml_type);
+    if (dt != RAD_F32 && dt != RAD_F16) return 0;
+    if (t.n_dims == 1 && t.ne[0] == n_embd) return 1;
+    if (t.n_dims == 2 && t.ne[0] == n_embd && t.ne[1] >= 1) return t.ne[1];
+    return 0;
+}
+
+/* Decode a direction tensor to f32: an F32 one is copied verbatim, an F16 one through
+ * rad_f16_to_f32(), which is exact (subnormals renormalised, inf/NaN preserved -- the finite
+ * checks on the normalised rows then catch a NaN exactly where an f32 file's would). */
+bool decode_dir(const GgufFile& f, const GgufTensor& t, size_t want, std::vector<float>* out) {
+    const void* raw = f.tensor_data(t);
+    if (!raw) return false;
+    const size_t n = (size_t) t.ne[0] * (size_t) (t.n_dims >= 2 ? t.ne[1] : 1);
+    if (n != want) return false;
+    out->resize(n);
+    if (gguf_to_rad_dtype(t.ggml_type) == RAD_F16) {
+        const uint16_t* h = (const uint16_t*) raw;
+        for (size_t i = 0; i < n; ++i) (*out)[i] = rad_f16_to_f32(h[i]);
+    } else {
+        std::memcpy(out->data(), raw, n * sizeof (float));
+    }
+    return true;
+}
+
 /* Validate an open container and keep its directions. `path` names it in messages; `pj` is the
  * package's JSON, or its defaults, and `pj_why` why it was refused ("" when it was not). `upload`
  * adds the checks for bytes an admin request brought: plain-decimal tensor names, and lengths
@@ -300,9 +330,9 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                         std::to_string(t.ne[0]) + "] with rank " + std::to_string(t.n_dims) +
                         "; this model's residual streams are " + std::to_string(n_embd) +
                         " wide and a direction is one row of that");
-        if (gguf_to_rad_dtype(t.ggml_type) != RAD_F32)
+        if (gguf_to_rad_dtype(t.ggml_type) != RAD_F32 && gguf_to_rad_dtype(t.ggml_type) != RAD_F16)
             return fail("control vector " + path + ": " + t.name +
-                        " is not F32 -- only an f32 direction is read");
+                        " is neither F32 nor F16 -- directions are stored as f32 or f16");
         if (dir_first < 0 || layer < dir_first) dir_first = layer;
         if (layer > dir_last)                  dir_last  = layer;
         ++n_dir;
@@ -355,11 +385,9 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
     for (int64_t l = 1; l <= n_model_layers; ++l) {
         const GgufTensor* t = f.tensor("direction." + std::to_string(l));
         if (!t) continue;
-        const float* d = (const float*) f.tensor_data(*t);
-        if (!d) return fail("control vector " + path + ": " + t->name + " lies outside the file");
-
-        std::vector<float> row((size_t) n_embd);
-        std::memcpy(row.data(), d, (size_t) n_embd * sizeof(float));
+        std::vector<float> row;
+        if (!decode_dir(f, *t, (size_t) n_embd, &row))
+            return fail("control vector " + path + ": " + t->name + " lies outside the file");
         double nn = 0.0;
         for (int64_t i = 0; i < n_embd; ++i)
             nn += (double) row[(size_t) i] * (double) row[(size_t) i];
@@ -1112,10 +1140,10 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
         if (layer < 1 || layer >= n_model_layers)
             return fail("control vector " + path + ": direction." + std::to_string(layer) +
                         " is outside this model's " + std::to_string(n_model_layers) + " layers");
-        const int64_t k = f32_rows(t, n_embd);
+        const int64_t k = dir_rows(t, n_embd);
         if (k < 1)
             return fail("control vector " + path + ": " + t.name +
-                        " must be F32 [n_embd] or [n_embd, k]");
+                        " must be F32 or F16 [n_embd] or [n_embd, k]");
         if (k > kControlVectorMaxRank)
             return fail("control vector " + path + ": " + t.name + " carries " +
                         std::to_string(k) + " directions; at most " +
@@ -1367,8 +1395,10 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
         for (int64_t l = 1; l < n_model_layers; ++l) {
             const GgufTensor* t = f.tensor("direction." + std::to_string(l));
             if (!t) continue;
-            const float* d = (const float*) f.tensor_data(*t);
-            if (!d) return fail("control vector " + path + ": " + t->name + " lies outside the file");
+            std::vector<float> drow;
+            if (!decode_dir(f, *t, (size_t) file_rank * (size_t) n_embd, &drow))
+                return fail("control vector " + path + ": " + t->name + " lies outside the file");
+            const float* d = drow.data();
             has_dir[(size_t) l] = 1;
 
             if (mode == RAD_CVEC_MODE_ADD || mode == RAD_CVEC_MODE_CAST) {

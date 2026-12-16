@@ -27,7 +27,8 @@ namespace rad {
 template <class Row>   /* Scheduler::SerialRow or Scheduler::BlockRow: a sequence and its card */
 inline int mtp_couple_plan_stage(const StepPlan& plan, int n_card, const Row* rows,
                                  int n, std::vector<RadMtpCoupleDraw>* by_card,
-                                 RadMtpCoupleDraw* stage, std::string* why) {
+                                 RadMtpCoupleDraw* stage, std::string* why,
+                                 bool pack_temp = false) {
     if (!by_card || !stage || !why) return RAD_E_INVAL;
     if ((int)by_card->size() < n_card) {
         *why = "the draw plane holds " + std::to_string(by_card->size()) +
@@ -37,8 +38,11 @@ inline int mtp_couple_plan_stage(const StepPlan& plan, int n_card, const Row* ro
     for (int c = 0; c < n_card; ++c) (*by_card)[(size_t)c] = RadMtpCoupleDraw{};
     for (const StepEntry& e : plan.e)
         if (e.req && e.card >= 0 && e.card < n_card)
-            (*by_card)[(size_t)e.card] = { e.req->sp.seed, (uint64_t)e.req->output.size(), e.seq,
-                                           e.card, e.req->sp.greedy() ? 0u : 1u };
+            (*by_card)[(size_t)e.card] = {
+                e.req->sp.seed, (uint64_t)e.req->output.size(), e.seq, e.card,
+                pack_temp ? rad_mtp_couple_pack_mode(!e.req->sp.greedy(), e.req->sp.temp)
+                          : (e.req->sp.greedy() ? 0u : 1u)
+            };
     for (int i = 0; i < n; ++i) {
         const Row& row = rows[i];
         if (row.card < 0 || row.card >= n_card || (*by_card)[(size_t)row.card].seq != row.seq) {

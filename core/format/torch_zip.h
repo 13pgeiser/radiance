@@ -15,7 +15,9 @@
  * stack, memo and object counts are capped.
  *
  * Storages are mmapped, not copied; a tensor must be contiguous in its storage. Nested dicts
- * flatten to dotted names, and values that are not tensors (an epoch count) are skipped.
+ * flatten to dotted names, and values that are not tensors (an epoch count) are skipped. A file
+ * that saved one tensor rather than a dict (SeedVR2's pos_emb.pt) holds that tensor under the
+ * archive's name, which torch takes from the file's.
  */
 #pragma once
 #include "../rad_internal.h"
