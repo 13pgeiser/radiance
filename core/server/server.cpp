@@ -1,4 +1,5 @@
 #include "server.h"
+#include "request_scope.h"
 #include "loras.h"
 #include "server_priv.h"
 
@@ -555,7 +556,8 @@ void Server::log_admitted(const OaiRequest& r) const {
 /* ------------------------------------------------------------------ submission */
 
 int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err,
-                       const std::function<bool()>* gone) {
+                       const HttpRequest* http) {
+    const auto* gone = http ? &http->closed : nullptr;
     const int64_t n_choices = r.n_choices();
     if (n_choices <= 0 || n_choices > queue_depth_) {
         *err = err_bad("prompt", "invalid choice count");
@@ -709,6 +711,8 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.priority = r.priority;
             rq.stream = r.stream;
             rq.media = r.prompts[p].media;
+            if (http && k == 0 && rq.media && lora_slot < 0 && !projection_on && !rq.cvec_on2)
+                ds41vision::mark(*rq.media, *http);
             rq.history_end = r.prompts[p].history_end;
             rq.session_label = r.session_label;
             rq.lora_slot = lora_slot;
@@ -1287,7 +1291,7 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r) 
     r.t_received_ns = req.t_received_ns;
     std::vector<Generation> gens;
     ApiError err;
-    const int sub = submit_all(r, &gens, &err, &req.closed);
+    const int sub = submit_all(r, &gens, &err, &req);
     if (sub < 0) {
         if (sub == RAD_E_CANCELLED)
             if (auto no = abandoned(req, gens, r.n_choices(), r.shape, &r)) return *no;
@@ -1541,7 +1545,7 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
     st->peer_closed = req.closed;
 
     ApiError err;
-    const int sub = submit_all(st->r, &st->gens, &err, &req.closed);
+    const int sub = submit_all(st->r, &st->gens, &err, &req);
     if (sub < 0) {
         if (sub == RAD_E_CANCELLED)
             if (auto no = abandoned(req, st->gens, r.n_choices(), r.shape, &st->r)) return *no;

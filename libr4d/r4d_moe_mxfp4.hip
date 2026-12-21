@@ -296,6 +296,10 @@ __device__ __forceinline__ void moe_mxfp4_fp8_body(const uint8_t* a, const float
     const int tid = threadIdx.x, lane = tid & 31, col0 = blockIdx.x * 16;
     const int first = blockIdx.y * 16, group_end = min((int)(blockIdx.y + 1) * 16, m.T);
     for (int start = first; start < group_end;) {
+        if (start < offset[0]) {
+            start = min(group_end, offset[0]);
+            continue;
+        }
         if (offset[m.experts] <= start) {
             if (m.no_zero_tail) break;
             if (tid < 16 && col0 + tid < m.N) y[(long)start * m.yr + col0 + tid] = 0;
@@ -487,7 +491,8 @@ __device__ __forceinline__ void moe_mxfp4_prefill_body(const uint8_t* a, const f
     __shared__ int src[BM];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, col0 = blockIdx.x * BN;
     const int wave_col = wave & 3, wave_row = wave >> 2;
-    const int job = blockIdx.y, tail = offset[m.experts] / BM + m.experts;
+    const int off0 = offset[0];
+    const int job = blockIdx.y, tail = (offset[m.experts] - off0) / BM + m.experts;
     if (job >= tail) {
         if (m.no_zero_tail) return;
         const int r0 = offset[m.experts] + (job - tail) * BM;
@@ -504,12 +509,12 @@ __device__ __forceinline__ void moe_mxfp4_prefill_body(const uint8_t* a, const f
     int lo = 0, hi = m.experts;
     while (lo + 1 < hi) {
         const int mid = (lo + hi) / 2;
-        if (offset[mid] / BM + mid <= job)
+        if ((offset[mid] - off0) / BM + mid <= job)
             lo = mid;
         else
             hi = mid;
     }
-    const int first = offset[lo] + (job - (offset[lo] / BM + lo)) * BM,
+    const int first = offset[lo] + (job - ((offset[lo] - off0) / BM + lo)) * BM,
               end = min(first + BM, offset[lo + 1]);
     if (first >= end) return;
     const int cls = lo & 1, kc = m.k[cls], pw = m.N / m.parts, cw = m.n[cls] / m.parts;
@@ -744,8 +749,9 @@ __device__ __forceinline__ void moe_mxfp4_p64_body(const uint8_t* a, const float
               wave = __builtin_amdgcn_readfirstlane(tid >> 5), wave_row = wave / WC,
               wave_col = wave % WC;
     constexpr int kBmShift = __builtin_ctz(BM);
+    const int off0 = offset[0];
     const int colb = blockIdx.x * (BN * CT), job = blockIdx.y,
-              tail = (int)((uint32_t)offset[m.experts] >> kBmShift) + m.experts;
+              tail = (int)((uint32_t)(offset[m.experts] - off0) >> kBmShift) + m.experts;
     if (job >= tail) {
         if (m.no_zero_tail) return;
         const int r0 = offset[m.experts] + (job - tail) * BM, rows = min(r0 + BM, m.T) - r0;
@@ -779,14 +785,14 @@ __device__ __forceinline__ void moe_mxfp4_p64_body(const uint8_t* a, const float
     int lo = 0, hi = m.experts;
     while (lo + 1 < hi) {
         const int mid = (lo + hi) >> 1;
-        if ((int)((uint32_t)offset[mid] >> kBmShift) + mid <= job)
+        if ((int)((uint32_t)(offset[mid] - off0) >> kBmShift) + mid <= job)
             lo = mid;
         else
             hi = mid;
     }
     const int off_lo = offset[lo];
     const int first = __builtin_amdgcn_readfirstlane(
-                  off_lo + (job - ((int)((uint32_t)off_lo >> kBmShift) + lo)) * BM),
+                  off_lo + (job - ((int)((uint32_t)(off_lo - off0) >> kBmShift) + lo)) * BM),
               end = __builtin_amdgcn_readfirstlane(min(first + BM, offset[lo + 1]));
     if (first >= end) return;
     lo = __builtin_amdgcn_readfirstlane(lo);
@@ -2384,7 +2390,7 @@ __device__ __forceinline__ void moe_mxfp4_small_body(
     }
 }
 template <int StageK, int ColTiles, bool AG32 = false, class CH = R4dUnchained>
-__global__ __launch_bounds__(128) R4D_WAVES((StageK == 256 ? 8 : 4)) void moe_mxfp4_small_kernel(
+__global__ __launch_bounds__(128) R4D_WAVES((StageK <= 256 ? 8 : 4)) void moe_mxfp4_small_kernel(
     const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
     const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
     if (CH::on) r4d_chain_wait_vec();
@@ -2687,6 +2693,14 @@ __global__ __launch_bounds__(128) R4D_WAVES(12) void moe_mxfp4_small_kpar_kernel
     if (CH::on) r4d_chain_done();
 }
 
+/* Lower wave cap for short latent MoE batches on gfx1201. Same arithmetic and LDS
+ * reduction as small_kpar; dispatched only for the unchained launch. */
+__global__ __launch_bounds__(128) R4D_WAVES(7) void moe_mxfp4_small_kpar_decode_kernel(
+    const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
+    const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
+    moe_mxfp4_small_kpar_body(a, as, w0, s0, w1, s1, sorted, offset, y, m);
+}
+
 
 int table(const RadTensor* t, uint32_t dtype, int bits, long experts, long n, long k, long* step,
           int* row) {
@@ -2712,7 +2726,7 @@ int body(const RadArgs* a, RadStream stream) {
                kk[2] = { k0, r4d_geti_or(a, "K_odd", k0) };
     const long ne = r4d_geti_or(a, "n_expert", 0), top = r4d_geti_or(a, "top_k", 0),
                parts = r4d_geti_or(a, "parts", 1);
-    if (ne < 2 || ne > 512 || top < 1 || top > ne || parts < 1 || parts > INT_MAX ||
+    if (ne < 2 || ne > 512 || top < 1 || top > 32 || parts < 1 || parts > INT_MAX ||
         r4d_geti_or(a, "group", 0) != 128)
         return RAD_E_SHAPE;
     const long ag = r4d_geti_or(a, "a_group", 128);
@@ -2739,10 +2753,10 @@ int body(const RadArgs* a, RadStream stream) {
     if (aq->dtype != RAD_F8E4M3 || as->dtype != RAD_F32 || y->dtype != RAD_BF16 ||
         sorted->dtype != RAD_I32 || off->dtype != RAD_I32)
         return RAD_E_DTYPE;
-    if (aq->rank != 2 || aq->shape[0] > INT_MAX || aq->shape[1] != m.K || aq->stride[1] != 1 ||
+    if (aq->rank != 2 || aq->shape[0] > INT_MAX || aq->shape[1] < m.K || aq->stride[1] != 1 ||
         aq->stride[0] < m.K || as->rank != 2 || as->shape[0] != aq->shape[0] ||
-        as->shape[1] != m.K / ag || as->stride[1] != 1 || as->stride[0] < m.K / ag ||
-        y->rank != 2 || y->shape[0] < 1 || y->shape[0] > INT_MAX || y->shape[1] != m.N ||
+        as->shape[1] < m.K / ag || as->stride[1] != 1 || as->stride[0] < m.K / ag ||
+        y->rank != 2 || y->shape[0] < 1 || y->shape[0] > INT_MAX || y->shape[1] < m.N ||
         y->stride[1] != 1 || y->stride[0] < m.N || sorted->rank != 1 || sorted->stride[0] != 1 ||
         sorted->shape[0] < y->shape[0] || off->rank != 1 || off->stride[0] != 1 ||
         off->shape[0] < ne + 1)
@@ -2872,11 +2886,18 @@ int body(const RadArgs* a, RadStream stream) {
 #undef MX_P64_AG32
         }
     }
-    if (ag32_fast && m.T < p64_min_T && kk[0] % 256 == 0) {
+    if (ag32_fast && m.T < p64_min_T && kk[0] % 128 == 0) {
         const long rows = std::min<long>(m.experts, m.T) + tail_row;
-        if (m.N <= 1024 && kk[0] >= 2048) {
+        if (m.N <= 1024 && kk[0] >= 2048 && kk[0] % 256 == 0) {
             const long gx = ((long)m.N + 15) / 16;
             const long lrows = (long)r4d_cliff_rows((uint32_t)rows, (uint32_t)gx, 4u);
+            if (m.K == 4096 && m.N == 768 && m.experts == 256 && m.topk == 10 &&
+                m.sorted_a && m.parts == 1 && m.T <= 50 && gx * lrows > 96)
+                return R4D_EMIT(stream, moe_mxfp4_small_kpar_decode_kernel,
+                                dim3(gx, lrows), dim3(128), 0, (const uint8_t*)aq->data,
+                                (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,
+                                s[1]->data, (const int*)sorted->data, (const int*)off->data,
+                                (uint16_t*)y->data, m);
             return (decode_chain && gx * lrows <= 96)
                        ? R4D_EMIT(stream, (moe_mxfp4_small_kpar_kernel<r4dchain>),
                                   dim3(gx, lrows), dim3(128), 0, (const uint8_t*)aq->data,
@@ -2905,6 +2926,7 @@ int body(const RadArgs* a, RadStream stream) {
                               s[1]->data, (const int*)sorted->data, (const int*)off->data,         \
                               (uint16_t*)y->data, m);                                              \
     }()
+        if (kk[0] % 256 != 0) return MX_SMALL_AG32(128, 2);
         if (kk[0] <= 512) return MX_SMALL_AG32(256, 2);
         if (m.N <= 1024) return MX_SMALL_AG32(256, 1);
         if (kk[0] % 512 == 0) {
@@ -2955,9 +2977,10 @@ int body(const RadArgs* a, RadStream stream) {
         return m.ag32 ? MX_EXPERTS(256, 1, true) : MX_EXPERTS(256, 1, false);
 #undef MX_EXPERTS
     }
-    /* From 512 routed rows (past the expert-major band) the pipelined 32x64 prefill form at GLM's
-     * slices or ERNIE's ag32=1 shapes; elsewhere the 16-row group form. */
-    const bool pipe = (glm_prefill || ag32_fast) && m.T >= 512;
+    /* From 512 routed rows (past the expert-major band) the pipelined 32x64 prefill form at every
+     * 128-wide activation scale and at ERNIE's uniform ag32=1 shapes; elsewhere the 16-row group
+     * form. */
+    const bool pipe = (!m.ag32 || ag32_fast) && m.T >= 512;
     const int jobs = pipe ? (m.T + 31) / 32 + m.experts : (m.T + 15) / 16;
     if (pipe && jobs <= 65535) {
         const long gx = ((long)m.N + 63) / 64;
@@ -2996,7 +3019,7 @@ int body_relu2_fp8(const RadArgs* a, RadStream stream) {
                kk[2] = { k0, r4d_geti_or(a, "K_odd", k0) };
     const long ne = r4d_geti_or(a, "n_expert", 0), top = r4d_geti_or(a, "top_k", 0),
                parts = r4d_geti_or(a, "parts", 1);
-    if (ne < 2 || ne > 512 || top < 1 || top > ne || parts != 1 ||
+    if (ne < 2 || ne > 512 || top < 1 || top > 32 || parts != 1 ||
         r4d_geti_or(a, "group", 0) != 128)
         return RAD_E_SHAPE;
     const long ag = r4d_geti_or(a, "a_group", 128);
@@ -3036,12 +3059,12 @@ int body_relu2_fp8(const RadArgs* a, RadStream stream) {
     if (aq->dtype != RAD_F8E4M3 || as->dtype != RAD_F32 || q->dtype != RAD_F8E4M3 ||
         qs->dtype != RAD_F32 || sorted->dtype != RAD_I32 || off->dtype != RAD_I32)
         return RAD_E_DTYPE;
-    if (aq->rank != 2 || aq->shape[0] > INT_MAX || aq->shape[1] != m.K || aq->stride[1] != 1 ||
+    if (aq->rank != 2 || aq->shape[0] > INT_MAX || aq->shape[1] < m.K || aq->stride[1] != 1 ||
         aq->stride[0] < m.K || as->rank != 2 || as->shape[0] != aq->shape[0] ||
-        as->shape[1] != m.K / ag || as->stride[1] != 1 || as->stride[0] < m.K / ag ||
-        q->rank != 2 || q->shape[0] < 1 || q->shape[0] > INT_MAX || q->shape[1] != m.N ||
+        as->shape[1] < m.K / ag || as->stride[1] != 1 || as->stride[0] < m.K / ag ||
+        q->rank != 2 || q->shape[0] < 1 || q->shape[0] > INT_MAX || q->shape[1] < m.N ||
         q->stride[1] != 1 || q->stride[0] < m.N || qs->rank != 2 || qs->shape[0] != q->shape[0] ||
-        qs->shape[1] != m.N / 32 || qs->stride[1] != 1 || qs->stride[0] < m.N / 32 ||
+        qs->shape[1] < m.N / 32 || qs->stride[1] != 1 || qs->stride[0] < m.N / 32 ||
         sorted->rank != 1 || sorted->stride[0] != 1 || sorted->shape[0] < q->shape[0] ||
         off->rank != 1 || off->stride[0] != 1 || off->shape[0] < ne + 1)
         return RAD_E_SHAPE;
@@ -3125,6 +3148,9 @@ int body_relu2_fp8(const RadArgs* a, RadStream stream) {
                               s[1]->data, (const int*)sorted->data, (const int*)off->data,         \
                               (uint8_t*)q->data, (float*)qs->data, m);                             \
     }()
+        /* One 64-column tile per block for short latent MoE verify passes. */
+        if (kk[0] == 768 && nn[0] == 4096 && m.experts == 256 && m.topk == 10 &&
+            m.T >= 20 && m.T <= 50) return MX_SMALL_AG32_R2(256, 1);
         if (kk[0] <= 512) return MX_SMALL_AG32_R2(256, 2);
         if (m.N <= 1024) return MX_SMALL_AG32_R2(256, 1);
         if (kk[0] % 512 == 0) {

@@ -212,8 +212,10 @@ public:
      * Ctx::last_histogram_reports): 1 for a non-speculative step, n_spec for a draft head. It
      * scales the credit, not the decay, because every layer still decays exactly once a step.
      *
-     * When `prefill` is true (a pure prefill pass), only routing telemetry is updated: heat is
-     * neither decayed nor credited so long prompts do not wash out the decode hot set. */
+     * When `prefill` is true (a pure prefill pass) and the plan holds SSD/file-tier units, only
+     * routing telemetry is updated so bulk NVMe prefills do not wash out the decode hot set. When
+     * off-device experts live in host RAM, prefill credits heat normally so long prompts promote
+     * their active experts into VRAM. */
     void observe(int32_t layer, const int32_t* counts, int32_t n_expert, float weight = 1.0f,
                  bool prefill = false);
     /* The same, sparse: distinct expert ids and their counts. `counts` may be null for one each. */
@@ -294,6 +296,7 @@ public:
 private:
     HeatParams params_;
     bool       enabled_ = false;
+    bool       has_ssd_ = false;
     int32_t    n_layer_ = 0;
     HeatCounters stats_;
 

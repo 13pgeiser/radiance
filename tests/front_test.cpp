@@ -237,6 +237,66 @@ TEST(a_generator_lists_its_adapter_files_without_waking) {
     CHECK_EQ(opened["metadata"]["model_name"], "Detail");
 }
 
+/* A client checking a prompt's fit asks a model that is not open: its tokenizer-only server
+ * (Engine::prompt_server) answers, as the loaded model does, without loading it or counting a
+ * use. What that server refuses (an image part) loads the model as before. */
+TEST(a_model_not_open_counts_prompt_tokens_without_loading) {
+    Fixture loaded;
+    Fixture counter(Fixture::Tweak{[](ServerOptions&, Deps& d) {
+        d.sched = nullptr;
+        d.grammar = nullptr;
+    }});
+    Front front(TransportOptions{}, 0);
+    front.add("writer", {}, 20, false, {}, false, 0, false, R"({"chat":true})");
+    front.add("painter", {}, 20, false, {}, false, 0, false, R"({"image_generation":true})");
+    DemandLog demanded;
+    demanded.wire(front);
+    int asked = 0;
+    front.set_counter([&](const std::string& name) {
+        ++asked;
+        CHECK_EQ(name, "writer");
+        return std::shared_ptr<Server>(counter.srv.get(), [](Server*) {});
+    });
+    const auto count = [&front](const char* path, const std::string& model, const char* content) {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = path;
+        q.body = R"({"model":")" + model + R"(","messages":[{"role":"user","content":)" +
+                 content + "}]}";
+        return front.forward(std::move(q));
+    };
+    const char* const text = R"("How many tokens is this?")";
+    const char* const paths[] = { "/v1/chat/completions/input_tokens",
+                                  "/v1/messages/count_tokens" };
+    std::vector<std::string> cold;
+    for (const char* p : paths) {
+        const HttpResponse r = count(p, "writer", text);
+        REQUIRE_EQ(r.status, 200);
+        cold.push_back(r.body);
+    }
+    CHECK(json::parse(cold[0]).value("input_tokens", (int64_t)0) > 0);
+    CHECK(demanded.empty());
+    CHECK_EQ(front.activity("writer").uses, (uint64_t)0);
+    CHECK_EQ(asked, 2);
+
+    count(paths[0], "writer",
+          R"([{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}])");
+    CHECK(demanded.contains("writer"));
+    demanded.clear();
+    count(paths[0], "painter", text);
+    CHECK(demanded.contains("painter"));
+    CHECK_EQ(asked, 3);
+
+    front.attach("writer", {}, loaded.srv.get());
+    for (size_t i = 0; i < 2; ++i) {
+        const HttpResponse r = count(paths[i], "writer", text);
+        REQUIRE_EQ(r.status, 200);
+        CHECK_EQ(r.body, cold[i]);
+    }
+    CHECK_EQ(asked, 3);
+    CHECK_EQ(front.activity("writer").uses, (uint64_t)2);
+}
+
 TEST(slot_changes_do_not_bring_a_model_back_but_an_upload_does) {
     Front f(TransportOptions{}, 0);
     f.add("test-model", {}, 20, false);
@@ -463,6 +523,8 @@ TEST(model_cards_report_declared_and_learnt_capabilities_without_waking_models) 
     const json replacement = {{"embedding", true}};
     front.update("test-model", {"alias"}, 100, false, false, 0, replacement.dump(), true);
     check_cold(replacement);
+    front.seed_caps("test-model", R"({"chat":true,"embedding":false})");
+    check_cold({{"chat", true}, {"embedding", true}});
 }
 
 /* Exercise the public routes: both cards and collection reads retain the server while they

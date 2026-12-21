@@ -480,14 +480,30 @@ int VisionConfig::from_meta(const RadModelMeta& m, std::string* why) {
         tok_video_start = (int32_t)rad_meta_geti(&m, "video_start_token_id", -1);
         tok_video_end   = (int32_t)rad_meta_geti(&m, "video_end_token_id", -1);
         tok_video_sep   = (int32_t)rad_meta_geti(&m, "video_frame_separator_token_id", -1);
+        const int64_t vcr = meta_geti_any(m, {
+            "vision_config.video_compression_ratio",
+            "processor.video_processor.video_compression_ratio" }, 1);
+        if (vcr < 1)
+            return fail(RAD_E_INVAL, "vision_config.video_compression_ratio must be a positive "
+                        "perfect square");
+        int64_t vp = (int64_t)std::sqrt((double)vcr);
+        while (vp > 0 && vp > vcr / vp) --vp;
+        while (vp + 1 <= vcr / (vp + 1)) ++vp;
+        if (vp < 1 || vcr % vp != 0 || vcr / vp != vp)
+            return fail(RAD_E_INVAL, "vision_config.video_compression_ratio must be a positive "
+                        "perfect square");
+        if (vcr != 1 && vcr != 4)
+            return fail(RAD_E_UNSUPPORTED, "museglimmer serves video_compression_ratio 1 or 4");
+        video_compression_ratio = (int32_t)vcr;
         max_image_tokens = (int32_t)rad_meta_geti(&m, "processor.image_processor.max_image_tokens", 4096);
         max_frame_rows   = (int32_t)rad_meta_geti(&m, "processor.video_processor.max_video_frame_tokens", 144);
         max_frames       = (int32_t)rad_meta_geti(&m, "processor.video_processor.num_frames", 96);
         fps              = rad_meta_getf(&m, "processor.video_processor.fps", 2.0);
         min_frames       = temporal;
         const int64_t f2 = (int64_t)factor() * factor();
+        const int64_t vf2 = (int64_t)video_factor() * video_factor();
         set_bands(f2, std::max<int64_t>(f2, (int64_t)std::max(1, max_image_tokens) * f2),
-                  f2, std::max<int64_t>(f2, (int64_t)std::max(1, max_frame_rows) * f2));
+                  vf2, std::max<int64_t>(vf2, (int64_t)std::max(1, max_frame_rows) * vf2));
         return finish(spec->check_label,
                       (max_image_tokens < 1 || max_frame_rows < 1)
                       ? "max_image_tokens and max_video_frame_tokens must be positive" : "");
@@ -598,6 +614,15 @@ int VisionConfig::check(std::string* why) const {
                       ") is not a range of whole merged patches");
         if (!(max_pixels_tolerance > 0.0) || max_segment_patches <= 0)
             return no("max_pixels_tolerance and max_num_patches must be positive");
+    }
+    if (family == Family::MuseGlimmer) {
+        const int32_t vp = video_pool_factor();
+        if (video_compression_ratio < 1 || (int64_t)vp * vp != video_compression_ratio)
+            return no("vision_config.video_compression_ratio must be a positive perfect square");
+        if (video_compression_ratio != 1 && video_compression_ratio != 4)
+            return no("museglimmer serves video_compression_ratio 1 or 4");
+        if (max_image_tokens < 1 || max_frame_rows < 1)
+            return no("max_image_tokens and max_video_frame_tokens must be positive");
     }
     if (family == Family::UnlimitedOcr) {
         if (patch <= 0 || downsample <= 0 || merge != downsample)
@@ -1867,14 +1892,25 @@ int Processor::init(const VisionConfig& cfg,
                 cfg_.tok_video_end < 0 || cfg_.tok_video_sep < 0)
                 return RAD_E_NOTFOUND;
         }
+        const int32_t vp = cfg_.video_pool_factor();
+        if (cfg_.video_compression_ratio < 1 ||
+            (int64_t)vp * vp != cfg_.video_compression_ratio)
+            return RAD_E_INVAL;
+        if (cfg_.video_compression_ratio != 1 && cfg_.video_compression_ratio != 4)
+            return RAD_E_UNSUPPORTED;
         const int64_t pass_tok = cfg.max_patches / ((int64_t)cfg.merge * cfg.merge);
-        if (pass_tok < 1 || (int64_t)cfg_.max_frame_rows * cfg.merge * cfg.merge > cfg.max_patches)
+        const int64_t v_per_row =
+            (int64_t)cfg.merge * cfg.merge * cfg_.video_compression_ratio;
+        const int64_t pass_vtok = cfg.max_patches / v_per_row;
+        if (pass_tok < 1 || pass_vtok < 1 || cfg_.max_image_tokens < 1 ||
+            cfg_.max_frame_rows < 1 ||
+            (int64_t)cfg_.max_frame_rows * v_per_row > cfg.max_patches)
             return RAD_E_INVAL;
         if (cfg_.max_image_tokens > pass_tok) cfg_.max_image_tokens = (int32_t)pass_tok;
         if (cfg_.max_video_patches <= 0)
             cfg_.max_video_patches =
                 (int64_t)((cfg.max_frames + cfg.temporal - 1) / cfg.temporal) *
-                (int64_t)cfg_.max_frame_rows * cfg.merge * cfg.merge;
+                (int64_t)cfg_.max_frame_rows * v_per_row;
         encode_text_ = std::move(encode_text);
         return RAD_OK;
     }
@@ -2928,9 +2964,15 @@ int Processor::video_muse(const Video& v, std::shared_ptr<Item>* out, std::strin
     std::vector<int64_t> idx;
     RAD_TRY(pad_video_frames(v, c.temporal, &frames, &idx, why));
     int64_t h = 0, w = 0;
-    RAD_TRY(muse_size(v.frames[0].h, v.frames[0].w, c.factor(), c.max_frame_rows, &h, &w, why));
+    RAD_TRY(muse_size(v.frames[0].h, v.frames[0].w, c.video_factor(), c.max_frame_rows, &h, &w, why));
     auto it = make_grid_item(c, Kind::Video, (int32_t)(frames.size() / (size_t)c.temporal),
                              (int32_t)(h / c.patch), (int32_t)(w / c.patch));
+    if (c.video_compression_ratio > 1) {
+        const int32_t vm = c.merge * c.video_pool_factor();
+        it->rows_h   = it->grid_h / vm;
+        it->rows_w   = it->grid_w / vm;
+        it->seg_rows = it->rows_h * it->rows_w;
+    }
     if (const int st = check_video_patches(c, (int64_t)it->grid_h * it->grid_w, *it, why);
         st != RAD_OK)
         return st;
@@ -3110,7 +3152,8 @@ int Processor::video_hy(const Video& v, std::shared_ptr<Item>* out, std::string*
     return RAD_OK;
 }
 
-int Processor::video_from(const Video& v, std::shared_ptr<Item>* out, std::string* why) const {
+int Processor::video_from(const Video& v, std::shared_ptr<Item>* out, std::string* why,
+                          int64_t max_frame_pixels) const {
     const VisionConfig& c = cfg_;
     if (c.family == Family::Gemma4) return video_gemma4(v, out, why);
     if (c.family == Family::Radio) return video_radio(v, out, why);
@@ -3133,6 +3176,11 @@ int Processor::video_from(const Video& v, std::shared_ptr<Item>* out, std::strin
         const int64_t per = std::max<int64_t>(std::min(cap, share),
                                               (int64_t)((double)c.video_min_pixels * 1.05));
         max_px = per * nf;
+    }
+    if (max_frame_pixels > 0) {
+        const int64_t floor_per = (int64_t)((double)c.video_min_pixels * 1.05);
+        const int64_t per = std::max<int64_t>(max_frame_pixels, floor_per);
+        max_px = std::min(max_px, per * nf);
     }
     int64_t h = 0, w = 0;
     RAD_TRY(smart_resize_video(nf, v.frames[0].h, v.frames[0].w, c.temporal, c.factor(),
@@ -3217,18 +3265,31 @@ int Processor::image(const uint8_t* bytes, size_t n, int32_t image_tokens,
 }
 
 namespace {
-/* A picture's sides for a video encoder: the longer one scaled to at most `max_side`, aspect
- * kept, then each floored to a multiple of `ratio`, at least one multiple. */
+/* A picture or video frame's sides for a video VAE encoder: scaled down (never upscaled) to fit
+ * within the `max_side * max_side` pixel-area budget with aspect kept, then each floored to a
+ * multiple of `ratio`, at least one multiple. Using area rather than max(w, h) lets 9:16/16:9
+ * reference videos keep ~7x more detail within the same VAE volume budget (e.g. 384x672 for
+ * max_side=512). */
 void encoder_sides(int32_t fw, int32_t fh, int32_t ratio, int32_t max_side, int32_t* w,
                    int32_t* h) {
+    const int64_t max_area = (int64_t)max_side * (int64_t)max_side;
+    const int64_t src_area = (int64_t)fw * (int64_t)fh;
+    double scale = src_area > max_area ? std::sqrt((double)max_area / (double)src_area) : 1.0;
+    const int32_t max_edge = std::max(max_side * 2, ratio);
     const int32_t longest = std::max(fw, fh);
-    const double  scale = longest > max_side ? (double)max_side / (double)longest : 1.0;
+    if (longest * scale > max_edge) scale = (double)max_edge / (double)longest;
     auto snap = [&](int32_t s) {
         const int64_t v = (int64_t)std::floor(s * scale) / ratio * ratio;
-        return (int32_t)std::min<int64_t>(std::max<int64_t>(v, ratio), max_side / ratio * ratio);
+        return (int32_t)std::max<int64_t>(v, ratio);
     };
-    *w = snap(fw);
-    *h = snap(fh);
+    int32_t rw = snap(fw), rh = snap(fh);
+    while ((int64_t)rw * (int64_t)rh > max_area && (rw > ratio || rh > ratio)) {
+        if (rw >= rh && rw > ratio) rw -= ratio;
+        else if (rh > ratio) rh -= ratio;
+        else break;
+    }
+    *w = rw;
+    *h = rh;
 }
 }  /* namespace */
 
@@ -3357,7 +3418,7 @@ std::vector<int64_t> muse_sample_cb(const VideoInfo& info, const void* user) {
 }  /* namespace */
 
 int Processor::video(const uint8_t* bytes, size_t n, std::shared_ptr<Item>* out,
-                     std::string* why) const {
+                     std::string* why, int64_t max_frame_pixels) const {
     if (cfg_.family != Family::QwenVL && cfg_.family != Family::Gemma4 &&
         cfg_.family != Family::Radio && cfg_.family != Family::MuseGlimmer) {
         if (why) *why = "this model's processor takes pictures, not video";
@@ -3367,12 +3428,12 @@ int Processor::video(const uint8_t* bytes, size_t n, std::shared_ptr<Item>* out,
     if (cfg_.family == Family::MuseGlimmer) {
         const SampleArgs a{ cfg_.fps, cfg_.min_frames, cfg_.max_frames, false, cfg_.temporal };
         RAD_TRY(decode_video(bytes, n, muse_sample_cb, &a, cfg_.max_source_pixels, &v, why));
-        return video_from(v, out, why);
+        return video_from(v, out, why, max_frame_pixels);
     }
     const SampleArgs a{ cfg_.fps, cfg_.min_frames, cfg_.max_frames,
                         cfg_.family == Family::Gemma4, cfg_.temporal };
     RAD_TRY(decode_video(bytes, n, sample_cb, &a, cfg_.max_source_pixels, &v, why));
-    return video_from(v, out, why);
+    return video_from(v, out, why, max_frame_pixels);
 }
 
 /* ================================================================== audio */

@@ -725,7 +725,9 @@ private:
                   int rec1);
     int  haz_mark(PassTape& t);
 
-    static constexpr size_t  kTapes      = 48;     /* recorded passes kept, least recently used out */
+    static constexpr size_t  kTapes      = 256;    /* recorded passes kept, least recently used out;
+                                                    * decode batches vary by active shape and
+                                                    * draft width, so 48 evicted hot tapes */
     static constexpr int64_t kAuditPlays = 1024;
 
     std::vector<PassTape> tapes_;
@@ -852,7 +854,7 @@ private:
      * the CPU, so run_pass keeps no recording made under it (the audit would see other stretches). */
     bool ct_unready_ = false;
     void ct_free(CtState& x);
-    bool ct_bind(int layer, const RadCpuTail& d);
+    bool ct_bind(int layer, const RadCpuTail& d, int64_t* n_ok);
     int  ct_refresh_slot(int32_t slot);
     int  ct_refresh_live(WeightTable& t);
     void xp_serve(XpState& x);

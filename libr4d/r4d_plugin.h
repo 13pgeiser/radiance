@@ -328,10 +328,12 @@ int64_t r4d_rad_attn_prefill_h256_gqa8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h256_gqa8_bf16 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h256_gqa8_scratch(const RadArgs*);
 int     r4d_rad_attn_prefill_h128_gqa8_bf16(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h128_gqa8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa8_bf16 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa8_scratch(const RadArgs*);
 /* The i8 cache at head_dim 128 (R4D_ATTN_I8 in r4d_attn_paged_gqa8.hip). */
 int     r4d_rad_attn_prefill_h128_gqa8_i8  (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h128_gqa8_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa8_i8   (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa8_i8_scratch(const RadArgs*);
 /* SEVEN queries a KV head, head_dim 128 -- Nanbeige4.3-33B (56 over 8). Same body at 21 warps and
@@ -382,10 +384,14 @@ int64_t r4d_rad_attn_decode_h128_gqa2_scratch(const RadArgs*);
 /* Sixteen queries per KV head at head_dim 128 (Nemotron-H): the gqa8 body at gqa 16
  * (r4d_attn_paged_h128_gqa16.hip). */
 int     r4d_rad_attn_prefill_h128_gqa16_i8 (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h128_gqa16_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_prefill_h128_gqa16_bf16(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h128_gqa16_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa16_i8 (const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_ghq_h128_gqa16_i8(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa16_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa16_bf16 (const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_ghq_h128_gqa16_bf16(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa16_scratch(const RadArgs*);
 /* Twelve queries per KV head, head_dim 256 only: Qwen3.8-Flash-Next's QSA layers. Same body,
  * another instantiation (r4d_attn_paged_h256_gqa12.hip). */
@@ -600,6 +606,8 @@ int  r4d_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_had_quant_i8g_4rank(const RadArgs*, RadStream);
 int  r4d_rad_ar_gather_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int64_t r4d_rad_ar_gather_rmsnorm_had_quant_i8g_scratch(const RadArgs*);
+int  r4d_rad_ar_rmsnorm_post_had_quant_i8g_2rank(const RadArgs*, RadStream);
+int  r4d_rad_ar_rmsnorm_post_had_quant_i8g_4rank(const RadArgs*, RadStream);
 int  r4d_rad_ar_hc_write(const RadArgs*, RadStream);
 int  r4d_rad_ar_wres_write(const RadArgs*, RadStream);
 int  r4d_rad_ar_wres_write_read_had_quant_i8g(const RadArgs*, RadStream);
@@ -945,6 +953,7 @@ int r4d_rad_mqa_attn_sparse_h256(const RadArgs*, RadStream);
 int64_t r4d_rad_mqa_attn_sparse_h256_scratch(const RadArgs*);
 int r4d_rad_dsa_quant_pow2(const RadArgs*, RadStream);
 int r4d_rad_kv_store_fp8ds(const RadArgs*, RadStream);
+int r4d_rad_kv_store_streamed_fp8ds(const RadArgs*, RadStream);
 int r4d_shape_dsa_index_store(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_dsa_token_score(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_dsa_token_select(const RadParam*, int, int, RadOpdDesc*);
@@ -1048,6 +1057,7 @@ int r4d_shape_ar_rmsnorm      (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_mhc_post_collapse_rmsnorm(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_rmsnorm_had_quant_i8g (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_gather_rmsnorm_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_ar_rmsnorm_post_had_quant_i8g (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_hc_write          (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_ar_gather_hc_write   (const RadParam*, int, int operand, RadOpdDesc*);
 

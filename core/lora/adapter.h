@@ -5,7 +5,8 @@
  * converted it, so the same delta arrives under several spellings:
  *
  *   LoRA     `<m>.lora_down.weight` / `<m>.lora_up.weight` (+ `<m>.alpha`): kohya, ComfyUI;
- *            `<m>.lora_A[.default].weight` / `<m>.lora_B[...]` (+ `.alpha`): PEFT, diffusers, ai-toolkit;
+ *            `<m>.lora_A[[.default].weight]` / `<m>.lora_B[...]` (+ `.alpha`): PEFT, diffusers,
+ *            ai-toolkit, MOSS-Image's edit adapters;
  *            `<m>.lora.down.weight` / `<m>.lora.up.weight`; `<m>.lora_linear_layer.down/up.weight`.
  *            delta = alpha / rank * up @ down; no alpha is a scale of 1. A convolution's down is
  *            [rank, cin, kh, kw] and its up [cout, rank, 1, 1], read as the flattened matrices.

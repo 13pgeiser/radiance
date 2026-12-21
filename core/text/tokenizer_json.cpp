@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <cstring>
 #include <new>
+#include <string_view>
+#include <unordered_map>
 
 namespace rad {
 
@@ -73,6 +75,42 @@ struct MergeIds {
         add(s.substr(0, sp), s.substr(sp + 1), out);
     }
 };
+
+/* A SentencePiece BPE vocab's merges from its pieces' scores, as transformers' converter derives a
+ * tokenizer.json from a .model file (SentencePieceExtractor.extract with scores): for every piece,
+ * in id order, each split into two pieces of the vocab, at a character boundary, those of one
+ * piece ordered by the ids of the left and then the right half; then all of them by the piece's
+ * score, highest first, keeping that order among equal scores. Merging by that rank joins the
+ * adjacent pair whose union is the highest-scoring piece, which is SentencePiece's (and
+ * llama.cpp's) bigram rule. Appended to `out.merges`. */
+void spm_merges_from_scores(VocabBuild& out) {
+    std::unordered_map<std::string_view, uint32_t> id_of;
+    id_of.reserve(out.tokens.size() * 2);
+    for (size_t i = 0; i < out.tokens.size(); ++i) id_of.emplace(out.tokens[i], (uint32_t)i);
+    struct M { uint32_t l, r; float score; };
+    std::vector<M> all;
+    std::vector<M> local;
+    for (size_t p = 0; p < out.tokens.size(); ++p) {
+        const std::string_view piece = out.tokens[p];
+        local.clear();
+        for (size_t at = 1; at < piece.size(); ++at) {
+            if (((unsigned char)piece[at] & 0xC0) == 0x80) continue;   /* inside a character */
+            const auto l = id_of.find(piece.substr(0, at));
+            if (l == id_of.end()) continue;
+            const auto r = id_of.find(piece.substr(at));
+            if (r == id_of.end()) continue;
+            local.push_back({ l->second, r->second, out.scores[p] });
+        }
+        std::sort(local.begin(), local.end(), [](const M& a, const M& b) {
+            return a.l != b.l ? a.l < b.l : a.r < b.r;
+        });
+        all.insert(all.end(), local.begin(), local.end());
+    }
+    std::stable_sort(all.begin(), all.end(),
+                     [](const M& a, const M& b) { return a.score > b.score; });
+    out.merges.reserve(out.merges.size() + all.size());
+    for (const M& m : all) out.merges.emplace_back(m.l, m.r);
+}
 
 /* A Metaspace step over U+2581 that always prepends it, as a SentencePiece vocab reads. */
 VocabStep metaspace(uint32_t kind) {
@@ -1046,7 +1084,7 @@ namespace {
  *
  * The list is not exhaustive. A GGUF whose `pre` is missing is refused, with the advice to
  * convert from tokenizer.json. */
-struct PreEntry { const char* name; const char* regex[4]; bool byte_encode; };
+struct PreEntry { const char* name; const char* regex[4]; bool byte_encode; bool ignore_merges = false; };
 
 /* The patterns several entries share. */
 constexpr const char* kGpt2 =
@@ -1055,6 +1093,8 @@ constexpr const char* kLlama3 =
     "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 constexpr const char* kQwen2 =
     "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+constexpr const char* kQwen35 =
+    "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 constexpr const char* kGpt4o =
     "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 constexpr const char* kLines = "[^\\n]+|[\\n]+";
@@ -1091,7 +1131,8 @@ const PreEntry k_pre[] = {
     { "hunyuan", { kQwen2 }, true },
     { "solar-open", { kQwen2 }, true },
     { "grok-2", { kQwen2 }, true },
-    { "qwen35", { "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" }, true },
+    { "qwen35", { kQwen35 }, true },
+    { "qwen4", { kQwen35 }, true, true },
     { "gpt-4o", { kGpt4o }, true },
     { "llama4", { kGpt4o }, true },
     { "tekken", { "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" }, true },
@@ -1166,6 +1207,7 @@ int vocab_from_gguf(const GgufFile& g, VocabBuild& out) {
                     "tokenizer.json instead, which needs no table.", pre.c_str());
             return RAD_E_UNSUPPORTED;
         }
+        out.ignore_merges = e->ignore_merges;
         for (const char* r : e->regex) {
             if (!r) break;
             VocabStep s;
@@ -1200,15 +1242,38 @@ int vocab_from_gguf(const GgufFile& g, VocabBuild& out) {
     } else if (model == "llama") {
         out.kind = RAD_TOK_BPE;
         /* SPM: whitespace escaped to U+2581, byte fallback for the rest, expressed as steps so
-         * the runtime has no per-model branch. */
-        out.steps.push_back(metaspace(RAD_PRE_METASPACE));
+         * the runtime has no per-model branch. llama.cpp puts U+2581 before the text (and after
+         * each special token) unless the file says add_space_prefix false (Gemma's). */
+        bool prefix = true;
+        if (int64_t v = 0; g.get_i64("tokenizer.ggml.add_space_prefix", &v)) prefix = v != 0;
+        VocabStep pre = metaspace(RAD_PRE_METASPACE), dec = metaspace(RAD_DEC_METASPACE);
+        if (!prefix) pre.iarg = dec.iarg = 0;
+        out.steps.push_back(pre);
         VocabStep bf;
         bf.kind = RAD_PRE_BYTE_FALLBACK;
         out.steps.push_back(bf);
-        out.steps.push_back(metaspace(RAD_DEC_METASPACE));
-        RAD_WARN("gguf: '%s' is a SentencePiece vocab, tokenised as BPE over its pieces rather "
-                 "than by the SPM bigram algorithm; convert from tokenizer.json for an exact match",
-                 model.c_str());
+        out.steps.push_back(dec);
+        /* The pieces' merges: the file's when it has them, else derived from the scores. */
+        std::vector<std::string> merges;
+        if (g.get_strs("tokenizer.ggml.merges", &merges) && !merges.empty()) {
+            MergeIds ids(out.tokens);
+            out.merges.reserve(merges.size());
+            for (const std::string& m : merges) ids.add_spaced(m, out);
+            if (ids.dropped)
+                RAD_WARN("gguf: %zu of %zu merges dropped (one side of the merge is not a token); "
+                         "token boundaries may differ from the reference tokeniser",
+                         ids.dropped, merges.size());
+        } else if (!out.scores.empty()) {
+            spm_merges_from_scores(out);
+            RAD_INFO("gguf: SentencePiece vocab: %zu merges derived from the pieces' scores, as "
+                     "transformers derives a tokenizer.json from a SentencePiece model, so BPE "
+                     "over them splits text as SentencePiece's highest-score-first merging does",
+                     out.merges.size());
+        } else {
+            RAD_WARN("gguf: '%s' is a SentencePiece vocab with neither merges nor scores, so text "
+                     "is cut into single characters (and bytes), not the model's pieces; convert "
+                     "with --tokenizer tokenizer.json for the model's split", model.c_str());
+        }
     } else if (model == "t5") {
         out.kind = RAD_TOK_UNIGRAM;
         out.steps.push_back(metaspace(RAD_PRE_METASPACE));

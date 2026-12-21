@@ -135,7 +135,7 @@ struct MtpHcBlock {
     int     layer  = 0;
     int64_t rows   = 0;
     int     depth  = 0;    /* rounds this deployment runs; decides whether the carry is needed */
-    int64_t ngroup = 0;    /* the pre-fc norm's groups: 1, one rsqrt over the wide row */
+    int64_t ngroup = 0;    /* the pre-fc norm's groups: hc, one rsqrt per sub-stream */
     bool    q2     = false;
     /* The 2-bit draft head's name. The plugin passes it to mtp_draft_head_q2 (which declares the
      * map) and declares the head's buffers if that returns true. */
@@ -202,12 +202,11 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                                const Wire& wire, const Src& src) {
     g = geom; w = wire; layer = l; w_tok = tok_embd; w_lm = lm_head;
     rows = g.max_tok; depth = draft_depth;
-    /* The pre-fc norm over the wide stream is flat, one rsqrt over the whole [hc*n] row, as the
-     * Qwen4 MTP of vLLM and SGLang defines it (GemmaRMSNorm(hc * hidden_size), split into the
-     * streams after the norm), not grouped like the gated residuals' reads. The [hc*n] gain fits
-     * both and per-op checks pass either way; only the acceptance rate tells them apart
-     * (docs/OPS.md's `mtp_enter` row). */
-    ngroup = 1;
+    /* The pre-fc norm over the wide stream is grouped, one rsqrt per sub-stream, like every gated
+     * residual here. A flat norm (ngroup = 1) fits the same [hc*n] gain and passes per-op checks,
+     * but empirically degrades MTP acceptance across prompts (issue #1469: e.g. 63.6% -> 55.2%
+     * overall on qwen3.8-next-flash-iqr-v4, 61.1% -> 38.1% on JSON, -21..27% decode on 2.11.0). */
+    ngroup = hc.hc;
     if (rows <= 0 || !w_tok || !w_lm || hc.hc <= 1) return RAD_E_INVAL;
     if (!w.src || !w.hin || !w.hw || !w.e || !w.hout) return RAD_E_INVAL;
     const int64_t HN = hc.hc * g.n_embd;

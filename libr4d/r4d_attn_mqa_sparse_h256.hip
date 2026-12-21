@@ -638,6 +638,10 @@ __device__ __forceinline__ void mqa_sparse_h256_fp8_body() {
             sacc0 = wmma_bf16(fp8x8_to_v8s((u32x2_t){ k0_b[2], k0_b[3] }), qf[3], sacc0);
             sacc1 = wmma_bf16(fp8x8_to_v8s((u32x2_t){ k1_b[2], k1_b[3] }), qf[3], sacc1);
 
+            /* Keep all QK WMMAs convergent under full EXEC=0xffffffff: LLVM does not treat the
+             * gfx12 WMMA builtin as convergent and can sink it into `if (n < 8)`, masking out
+             * half the wave's K rows during the cross-lane matrix multiply. */
+            asm volatile("" : "+v"(sacc0), "+v"(sacc1));
             if (n < 8) {
                 const int lid = hh * 8 + n;
                 s_x[(sl * 4 + 0) * 16 + lid] = make_float4(sacc0[0], sacc0[1], sacc0[2], sacc0[3]);
@@ -1074,6 +1078,8 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
         for (int c = 0; c < kDW / 16; ++c)
             sacc = wmma_bf16(__builtin_bit_cast(v8s_t, rk[c]), qf[c], sacc);
         if constexpr (H8) {
+            /* Keep all QK WMMAs convergent under full EXEC=0xffffffff (see fp8_ds H8 comment). */
+            asm volatile("" : "+v"(sacc));
             if (n < 8) {
                 const int lid = hh * 8 + n;
                 s_x[(sl * 2 + 0) * 16 + lid] = make_float4(sacc[0], sacc[1], sacc[2], sacc[3]);
@@ -1569,18 +1575,15 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
     const uint32_t gx = r4d_cliff_rows((uint32_t)M, (uint32_t)((long)m.splits * hg), kWaves);
     const dim3 grid(gx, (unsigned)m.splits, (unsigned)hg);
     const bool chain_req = r4d_geti_or(a, "chain", 0) != 0 && M <= 32;
-    const long main_blocks = (long)gx * (long)m.splits * hg;
-    const bool chain_main = chain_req && main_blocks * kWaves <= 384 && main_blocks <= 128;
     const bool h8 = heads <= 8;
     const int rc = fp8
-        ? (h8 ? emit_mqa_main<true,  true>(s, chain_main, grid, m)
-              : emit_mqa_main<true,  false>(s, chain_main, grid, m))
-        : (h8 ? emit_mqa_main<false, true>(s, chain_main, grid, m)
-              : emit_mqa_main<false, false>(s, chain_main, grid, m));
+        ? (h8 ? emit_mqa_main<true,  true>(s, chain_req, grid, m)
+              : emit_mqa_main<true,  false>(s, chain_req, grid, m))
+        : (h8 ? emit_mqa_main<false, true>(s, chain_req, grid, m)
+              : emit_mqa_main<false, false>(s, chain_req, grid, m));
     if (rc != RAD_OK || !m.part) return rc;
     const uint32_t mgx = r4d_cliff_rows((uint32_t)M, (uint32_t)heads, 1u);
-    const bool chain_merge = chain_req && (long)mgx * heads <= 128;
     const dim3 mgrid(mgx, (unsigned)heads);
-    return chain_merge ? R4D_EMIT(s, mqa_sparse_h256_merge<r4dchain>,     mgrid, dim3(kMergeThreads), 0, m)
-                       : R4D_EMIT(s, mqa_sparse_h256_merge<R4dUnchained>, mgrid, dim3(kMergeThreads), 0, m);
+    return chain_req ? R4D_EMIT(s, mqa_sparse_h256_merge<r4dchain>,     mgrid, dim3(kMergeThreads), 0, m)
+                     : R4D_EMIT(s, mqa_sparse_h256_merge<R4dUnchained>, mgrid, dim3(kMergeThreads), 0, m);
 }

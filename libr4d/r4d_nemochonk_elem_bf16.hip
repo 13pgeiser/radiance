@@ -42,7 +42,6 @@ namespace {
 
 constexpr int kThreads = 256;
 constexpr int kMaxStreams = 8;   /* ref_wres.cpp's kMaxStreams */
-constexpr uint32_t kChainMaxWaves = 384; /* 64 CUs * 6 waves: chain_room ceiling */
 
 typedef __attribute__((address_space(1))) const r4d_u32x4* nm_gu4;
 typedef __attribute__((address_space(1))) r4d_u32x4*       nm_gu4w;
@@ -1065,9 +1064,8 @@ unsigned nm_grid_blks(long blks, bool chain = false, uint32_t waves = kThreads /
     return chain ? g : r4d_cliff_rows(g, 1u, waves);
 }
 
-inline bool nm_chain_ok(const RadArgs* a, long blks, uint32_t waves = kThreads / 32) {
-    return r4d_geti_or(a, "chain", 0) != 0 && blks > 0 &&
-           (uint64_t)blks * (uint64_t)waves <= (uint64_t)kChainMaxWaves;
+inline bool nm_chain_ok(const RadArgs* a, long blks, uint32_t = kThreads / 32) {
+    return r4d_geti_or(a, "chain", 0) != 0 && blks > 0 && blks <= 128;
 }
 
 unsigned grid_for(long total, bool chain = false) {

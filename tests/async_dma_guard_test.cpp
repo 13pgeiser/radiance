@@ -212,4 +212,44 @@ TEST(tp_step_lock_and_card_pause_exclude_vmem_remaps_under_concurrency) {
     CHECK_EQ(violations.load(), 0);
 }
 
+/* 5. CardGate fairness: a continuous TP=2 exclusive step loop must not starve a TP=1 shared
+ *    reader on a shared card, and tp_gate_contended() must report waiting TP=1 readers so TP=2
+ *    yields pipelining promptly. */
+TEST(tp_step_lock_does_not_starve_tp1_readers) {
+    TpGateActive g0({ 0 });
+    TpGateActive g1({ 0, 1 });
+
+    std::atomic<bool> stop{ false };
+    std::atomic<bool> saw_contended{ false };
+    std::atomic<int>  tp1_turns{ 0 };
+    std::atomic<int>  tp2_turns{ 0 };
+
+    std::thread tp2([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            TpStepLock lk({ 0, 1 }, /*acquire=*/true);
+            tp2_turns.fetch_add(1, std::memory_order_relaxed);
+            if (tp_gate_contended({ 0, 1 }))
+                saw_contended.store(true, std::memory_order_relaxed);
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    });
+
+    /* Wait until TP=2 has started stepping, then run 30 TP=1 shared turns against it. */
+    while (tp2_turns.load(std::memory_order_relaxed) < 2) std::this_thread::yield();
+
+    std::thread tp1([&] {
+        for (int i = 0; i < 30; ++i) {
+            TpStepLock lk({ 0 }, /*acquire=*/true);
+            tp1_turns.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    });
+
+    tp1.join();
+    stop.store(true, std::memory_order_relaxed);
+    tp2.join();
+    CHECK_EQ(tp1_turns.load(), 30);
+    CHECK(saw_contended.load());
+}
+
 RAD_TEST_MAIN()

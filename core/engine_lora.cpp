@@ -452,10 +452,9 @@ int Engine::lora_unload(const std::string& name, std::string* err, int* in_fligh
 }
 
 std::vector<std::string> Engine::lora_names() const {
-    if (!lora_gen_) return lora_table_.names();
-    std::vector<std::string> names;
-    for (const auto& [name, path] : gen_loras()) names.push_back(name);
-    return names;
+    /* A generator's adapters are a file library selected per request (`gen_loras()`, /v1/loras),
+     * not `base:adapter` model names or scheduler-indexed slots. */
+    return lora_gen_ ? std::vector<std::string>{} : lora_table_.names();
 }
 
 /* ================================================================== generator adapters */
@@ -672,6 +671,12 @@ int Engine::gen_lora_slot(const std::vector<LoraUse>& uses_in, int32_t* slot,
             return RAD_E_INVAL;
         }
         by[u.name] += u.weight;
+    }
+    for (const auto& [n, w] : by) {
+        if (!std::isfinite(w) || std::fabs(w) > 16.0) {
+            *err = fmt("adapter '%s': summed strength %g is outside [-16, 16]", n.c_str(), w);
+            return RAD_E_INVAL;
+        }
     }
     std::vector<LoraUse> uses;
     for (const auto& [n, w] : by) if (w != 0.0) uses.push_back({ n, w });

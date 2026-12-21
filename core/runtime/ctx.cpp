@@ -644,9 +644,10 @@ int Ctx::bind_routing() {
             r.step[i]    = -1;          /* never written (distinct from step 0) */
         }
     }
-    /* Local scope is enough: the preceding copy's own packets carry the system-scope release that
-     * makes the bank visible to the host. */
-    for (RadEvent& e : route_done_) RAD_TRY(rad_event_create_local(&e));
+    /* System-scope release (not RAD_EVENT_LOCAL; see device.h) so the host only reads route_pool_
+     * once the preceding copy's PCIe writes are globally visible; no host-wait interrupt needed
+     * because callers poll via rad_event_query(). */
+    for (RadEvent& e : route_done_) RAD_TRY(rad_event_create_as(&e, 0));
     return RAD_OK;
 }
 

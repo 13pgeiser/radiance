@@ -68,13 +68,13 @@ std::vector<std::string> engine_env(const std::vector<std::string>& more = {}) {
 
 /* The shape the preemption cases run in: four sequences of at most 512 tokens, 256 a step. Their
  * small KV pool comes from a small device, whose size small_device() finds. --prefill-interleave 0
- * pins the schedule these cases are sized for: the bring-up default auto:1 follows measured step
+ * pins the schedule these cases are sized for: the bring-up default auto:0.25 follows measured step
  * times, so on a loaded host the four sequences may never overlap enough to preempt. The room
  * gate is off: it admits a prompt only when the whole of it fits, which is what keeps a serving
  * pool from preempting, and these cases exercise the preemption. */
 std::vector<std::string> small_pool_args() {
     return { "--max-num-seqs", "4", "--max-num-batched-tokens", "256", "--max-model-len", "512",
-             "--prefill-interleave", "0", "--prefill-room-gate", "off" };
+             "--prefill-interleave", "0" };
 }
 std::vector<std::string> device_env(int device_mib) {
     return { "RADIANCE_HOST_VRAM_MIB=" + std::to_string(device_mib) };
@@ -2753,6 +2753,61 @@ TEST(several_models_in_one_process_answer_as_they_do_alone) {
         CHECK_EQ(st, 400);                                   /* several models, none named */
         CHECK_EQ(s.stop(), 0);
     }
+}
+
+/* A client checks a prompt's fit before sending it. A fleet counts it for a model not loaded from
+ * the model's tokenizer and chat template alone (Engine::prompt_server), the same count the loaded
+ * model gives, and the model stays unloaded; a request that count cannot answer exactly (an image
+ * part) loads the model as before. */
+TEST(a_fleet_counts_a_prompt_for_a_model_not_loaded_as_the_loaded_model_does) {
+    REQUIRE(world().ok);
+    tiny::TempDir dir("e2e_count");
+    const std::string chat = dir / "chat";
+    std::filesystem::copy(world().qwen35, chat);
+    REQUIRE(tiny::write_text(chat + "/chat_template.jinja",
+                             "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}"
+                             "<|im_end|>\n{% endfor %}"
+                             "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"));
+    Server s;
+    REQUIRE(s.start_yaml("server: {host: 127.0.0.1, port: 0, http-threads: 4, kernels: libref,\n"
+                         "         debug-accept-reference-kernels: true}\n"
+                         "defaults: {max-num-seqs: 4, gpu-memory-mib: 200}\n"
+                         "models:\n  chat: {model: " + chat + ", capabilities: {chat: true}}\n"
+                         "  other: {model: " + world().llama + "}\n"));
+    auto open = [&] {
+        Call c;
+        std::string body;
+        return c.send(s.port, "GET", "/health?model=chat", "") && c.read(&body) == 200;
+    };
+    auto count = [&](const char* path, const json& content, int* st) {
+        const json req = { { "model", "chat" },
+                           { "messages", { { { "role", "user" }, { "content", content } } } } };
+        return post(s.port, path, req, st).value("input_tokens", (int64_t)-1);
+    };
+    const char* const paths[] = { "/v1/chat/completions/input_tokens",
+                                  "/v1/messages/count_tokens" };
+    const json text = "How many tokens is this?";
+    int64_t cold[2] = { -1, -1 };
+    for (int i = 0; i < 2; ++i) {
+        int st = 0;
+        cold[i] = count(paths[i], text, &st);
+        CHECK_EQ(st, 200);
+    }
+    CHECK(cold[0] > 0);
+    CHECK(!open());
+
+    int st = 0;
+    count(paths[0],
+          json::array({ { { "type", "image_url" },
+                          { "image_url", { { "url", "data:image/png;base64,AAAA" } } } } }),
+          &st);
+    CHECK(st != 200);
+    CHECK(open());
+    for (int i = 0; i < 2; ++i) {
+        CHECK_EQ(count(paths[i], text, &st), cold[i]);
+        CHECK_EQ(st, 200);
+    }
+    CHECK_EQ(s.stop(), 0);
 }
 
 /* Disaggregated prefill (docs/DISAGG.md): two engines of one container in one process, `pre`

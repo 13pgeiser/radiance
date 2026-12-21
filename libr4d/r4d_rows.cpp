@@ -23,6 +23,7 @@
  */
 
 #include "r4d_plugin.h"
+#include "r4d_attn_gqa3.h"
 #include "rad_op_schemas.h"
 #include "rad_abi_layout.h"
 #include "rad_row_macros.h"
@@ -579,6 +580,8 @@ static const RadConstraint cHcCastTgateAdd[] = {
 #undef R4D_DS41_SPECS
 
 static const RadConstraint cAttnUmt5[] = { C_IN("dtype", "bf16") };
+/* conv1d_bf16: bf16 only; its launcher takes every geometry libref does. */
+static const RadConstraint cConv1dBf16[] = { C_IN("dtype", "bf16") };
 
 /* ================================================================================ constraints
  *
@@ -698,11 +701,29 @@ static const RadConstraint cAttnPrefillH128Gqa2wBf16[] = {
  * is q_len <= 8 (q_len*gqa <= 64, the drafter's block), prefill takes the rest. */
 static const RadConstraint cAttnDecodeH128Gqa8wI8[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cAttnDecodeH128Gqa8wBf16[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+/* Head_dim 128, 3 queries per kv head (NemoChonk DFlash2: 24 over 8, 4x sliding 4096 + 1x full).
+ * Decode covers q_len * 3 <= 64 (q_len <= 21); window >= 0 covers both sliding and full layers. */
+static const RadConstraint cAttnDecodeH128Gqa3I8[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 3), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 21), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeH128Gqa3Bf16[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 3), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 21), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnPrefillH128Gqa3I8[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 3), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnPrefillH128Gqa3Bf16[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 3), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnPrefillH128Gqa8wI8[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
@@ -1098,7 +1119,7 @@ static const RadConstraint cAttnPrefillH128G8Bf16[] = {
  * so a windowed geometry would silently attend to everything. */
 static const RadConstraint cAttnDecodeH128G8Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 /* The i8 cache on the same pair (MiniCPM5-2B's trunk and its DSpark drafter). */
 static const RadConstraint cAttnPrefillH128G8I8[] = {
@@ -1107,7 +1128,7 @@ static const RadConstraint cAttnPrefillH128G8I8[] = {
 };
 static const RadConstraint cAttnDecodeH128G8I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 
 /* Seven queries per kv head at head_dim 128 (Nanbeige4.3-33B: 56 query heads over 8), from
@@ -1203,11 +1224,21 @@ static const RadConstraint cAttnPrefillH128G16Bf16[] = {
 };
 static const RadConstraint cAttnDecodeH128G16I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeGqH128G16I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
 static const RadConstraint cAttnDecodeH128G16Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnDecodeGqH128G16Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
 
 /* Key rename: libr4d writes C_IN("q_dtype","bf16") and C_IN("kv_dtype","bf16"); docs/OPS.md's
@@ -2237,6 +2268,16 @@ static const RadConstraint cArRmsNormHadQuantIq8r4[] = {
     C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_EQ("wire", 0),
     C_P2P,
 };
+static const RadConstraint cArRmsNormPostHadQuantIq8r2[] = {
+    C_DIV("n", R4D_I8_GROUP_WIDE), C_EQ("group", R4D_I8_GROUP_WIDE), C_LE("n", 28672),
+    C_IN("dtype", "bf16"), C_EQ("world_size", 2), C_EQ("wire", 0),
+    C_P2P,
+};
+static const RadConstraint cArRmsNormPostHadQuantIq8r4[] = {
+    C_DIV("n", R4D_I8_GROUP_WIDE), C_EQ("group", R4D_I8_GROUP_WIDE), C_LE("n", 28672),
+    C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_EQ("wire", 0),
+    C_P2P,
+};
 static const RadConstraint cArHcWrite[] = {
     C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
     C_EQ("world_size", 2),
@@ -2345,6 +2386,11 @@ static const RadConstraint cArMhcPcn4[] = {
 static const RadConstraint cArMhcPcn3[] = {
     C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 3), C_P2P,
+    C_EQ("wire", 0),
+};
+static const RadConstraint cArMhcPcn6[] = {
+    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 6), C_P2P,
     C_EQ("wire", 0),
 };
 static const RadConstraint cArMhcPcn4Ti8[] = {
@@ -2779,6 +2825,14 @@ static const RadConstraint cKvStoreStreamedI8[] = { C_GE("block_size", 1), C_DIV
                                                     C_IN("kv_dtype", "i8") };
 /* The same store into a bf16 cache: the mirror and the ring are the value itself, as kv_store_bf16
  * writes it. */
+/* The reference FP8 row stores both planes as opaque U8. Admit only its exact group format, not
+ * every U8 cache. */
+static const RadConstraint cKvStoreStreamedFp8ds[] = { C_GE("block_size", 1),
+                                                       C_IN("kv_dtype", "fp8_ds"),
+                                                       C_GE("head_dim", 128),
+                                                       C_LE("head_dim", 4096),
+                                                       C_DIV("head_dim", 128),
+                                                       C_EQ("n_head_kv", 1) };
 /* The rotated int4 cache, plain and streamed: two waves a (token, head), a head one wave's, so head_dim
  * 64, 128 or 256 (the kernel refuses 192). */
 static const RadConstraint cKvStoreI4r[] = { C_GE("block_size", 1), C_DIV("head_dim", 64),
@@ -2859,7 +2913,7 @@ static const RadConstraint cPatchFold[] = { C_IN("dtype", "bf16 f32"), C_LE("C",
 /* The two lists are kernel arguments, 64 floats each at most (r4d_gen.hip). */
 /* No parity on `n`, which a curve table's need not have: the shim checks the sinusoid's. */
 /* The paged prefix at libr4d's block of 16, both caches bf16, up to eight query heads a KV head
- * (the shim takes 1, 2, 4 and 8). */
+ * (the shim takes 1..8). */
 static const RadConstraint cAttnPrefixSelf[] = {
     C_EQ("head_dim", 128), C_LE("gqa", 8), C_EQ("block_size", 16), C_IN("q_dtype", "bf16"),
     C_IN("kv_dtype", "bf16"),
@@ -3105,7 +3159,7 @@ ROW_DEV_NOTUNE("attn_dense_h1024_bf16", "attn_dense", "attn",
     R4D_PRIO_ONLY, cAttnDenseH1024, r4d_rad_attn_dense_wide),
 ROW_DEV_NOTUNE("attn_dense_ref_h128_bf16", "attn_dense_ref", "attn",
     "dense attention with a logit bias on target queries to reference keys",
-    "head_dim 128, 1/2/4/7/8 query heads a KV head",
+    "head_dim 128, 1..8 query heads a KV head",
     "bf16 operands, fp32 accumulate",
     R4D_PRIO_ONLY, cAttnDenseH128, r4d_rad_attn_dense_ref_h128),
 
@@ -3366,6 +3420,14 @@ ROW_DEV_NOTUNE("kv_store_streamed_i6r", "kv_store_streamed", "attn",
     "bf16 k / v, rotated-int6 mirror and ring (kv_store_i6r's bytes), i32 slot mapping and residency map",
     R4D_PRIO_ONLY, cKvStoreI6r, r4d_rad_kv_store_streamed, nullptr, nullptr, nullptr, nullptr),
 
+/* The same store into the reference FP8 row. Both destinations are opaque U8; quantize once and
+ * write the host mirror always, then the ring slot when the residency map names one. */
+ROW_DEV_NOTUNE("kv_store_streamed_fp8ds", "kv_store_streamed", "attn",
+    "the host mirror and ring of the reference's per-128-group FP8 row, one workgroup a token",
+    "cache exactly [slots, 1, block_size, 2*head_dim + 8*head_dim/128], mirror [blocks, the same row pitch]; head_dim a multiple of 128; a negative or out-of-range slot stores nothing",
+    "bf16, f16 or f32 k and v, u8 mirror and ring (kv_store_fp8ds's bytes), i32 slot mapping and residency map",
+    R4D_PRIO_ONLY, cKvStoreStreamedFp8ds, r4d_rad_kv_store_streamed_fp8ds, nullptr, nullptr, nullptr, nullptr),
+
 /* The same store into a bf16 cache: the mirror and the ring hold the values themselves, as
  * kv_store_bf16 writes them. */
 
@@ -3538,15 +3600,53 @@ ROW_DEV_NOTUNE("attn_prefill_h128_gqa8w_bf16kv", "attn_paged", "attn",
 
 ROW_DEV("attn_decode_h128_gqa8w_i8", "attn_paged", "attn",
     D_20,
-    "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 64, window >= 1 from the launch argument",
+    "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 128, window >= 1 from the launch argument",
     D_1,
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128Gqa8wI8, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa8w_i8, r4d_rad_attn_decode_h128_gqa8w_i8_scratch, nullptr, nullptr, nullptr),
 
 ROW_DEV("attn_decode_h128_gqa8w_bf16kv", "attn_paged", "attn",
     D_20,
-    "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 64, window >= 1 from the launch argument",
+    "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 128, window >= 1 from the launch argument",
     D_7,
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128Gqa8wBf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa8w_bf16, r4d_rad_attn_decode_h128_gqa8w_scratch, nullptr, nullptr, r4d_shape_attn_paged),
+
+{ "attn_prefill_h128_gqa3_i8", "attn_paged", "attn",
+  "paged causal attention (full or sliding window), query-tiled (prefill / chunked prefill)",
+  "head_dim 128, 3 queries per kv head, paged block 16, varlen, window >= 0",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH128Gqa3I8), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa3_i8, nullptr, nullptr, nullptr,
+  nullptr },
+
+{ "attn_prefill_h128_gqa3_bf16kv", "attn_paged", "attn",
+  "paged causal attention (full or sliding window), query-tiled (prefill / chunked prefill)",
+  "head_dim 128, 3 queries per kv head, paged block 16, varlen, window >= 0",
+  "bf16 query, bf16 kv cache, bf16 out",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH128Gqa3Bf16), NOTUNE,
+  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa3_bf16, nullptr, nullptr, nullptr,
+  r4d_shape_attn_paged },
+
+{ "attn_decode_h128_gqa3_i8", "attn_paged", "attn",
+  "paged attention (full or sliding window), split-KV (decode / verify)",
+  "head_dim 128, 3 queries per kv head, paged block 16, q_len*gqa <= 64, window >= 0",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH128Gqa3I8), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, r4d_rad_attn_decode_h128_gqa3_i8, r4d_rad_attn_decode_h128_gqa3_i8_scratch,
+  nullptr, nullptr,
+  nullptr },
+
+{ "attn_decode_h128_gqa3_bf16kv", "attn_paged", "attn",
+  "paged attention (full or sliding window), split-KV (decode / verify)",
+  "head_dim 128, 3 queries per kv head, paged block 16, q_len*gqa <= 64, window >= 0",
+  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH128Gqa3Bf16), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, r4d_rad_attn_decode_h128_gqa3_bf16, r4d_rad_attn_decode_h128_gqa3_scratch,
+  nullptr, nullptr,
+  r4d_shape_attn_paged },
 
 { "attn_prefill_h128_gqa4w_i8", "attn_paged", "attn",
   "paged causal attention with a sliding window, query-tiled (prefill / chunked prefill)",
@@ -4466,11 +4566,11 @@ ROW_DEV_NOTUNE("attn_prefill_h128_gqa8_bf16kv", "attn_paged", "attn",
     D_0,
     "head_dim 128, 8 queries per kv head, paged block 16, varlen",
     "bf16 query, bf16 kv cache, bf16 out",
-    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G8Bf16, r4d_rad_attn_prefill_h128_gqa8_bf16, nullptr, nullptr, nullptr, r4d_shape_attn_paged),
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G8Bf16, r4d_rad_attn_prefill_h128_gqa8_bf16, r4d_rad_attn_prefill_h128_gqa8_scratch, nullptr, nullptr, r4d_shape_attn_paged, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT),
 
 ROW_DEV("attn_decode_h128_gqa8_bf16kv", "attn_paged", "attn",
     D_3,
-    "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 64, no window",
+    "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 128, no window",
     D_7,
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G8Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa8_bf16, r4d_rad_attn_decode_h128_gqa8_scratch, nullptr, nullptr, r4d_shape_attn_paged),
 
@@ -4478,11 +4578,11 @@ ROW_DEV_NOTUNE("attn_prefill_h128_gqa8_i8", "attn_paged", "attn",
     D_0,
     "head_dim 128, 8 queries per kv head, paged block 16, varlen",
     D_2,
-    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G8I8, r4d_rad_attn_prefill_h128_gqa8_i8, nullptr, nullptr, nullptr, nullptr),
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G8I8, r4d_rad_attn_prefill_h128_gqa8_i8, r4d_rad_attn_prefill_h128_gqa8_i8_scratch, nullptr, nullptr, nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT),
 
 ROW_DEV("attn_decode_h128_gqa8_i8", "attn_paged", "attn",
     D_3,
-    "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 64, no window",
+    "head_dim 128, 8 queries per kv head, paged block 16, q_len*gqa <= 128, no window",
     D_1,
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G8I8, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa8_i8, r4d_rad_attn_decode_h128_gqa8_i8_scratch, nullptr, nullptr, nullptr),
 
@@ -4568,25 +4668,37 @@ ROW_DEV_NOTUNE("attn_prefill_h128_gqa16_i8", "attn_paged", "attn",
     D_0,
     "head_dim 128, 16 queries per kv head, paged block 16, varlen",
     D_2,
-    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G16I8, r4d_rad_attn_prefill_h128_gqa16_i8, nullptr, nullptr, nullptr, nullptr),
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G16I8, r4d_rad_attn_prefill_h128_gqa16_i8, r4d_rad_attn_prefill_h128_gqa16_i8_scratch, nullptr, nullptr, nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT),
 
 ROW_DEV_NOTUNE("attn_prefill_h128_gqa16_bf16kv", "attn_paged", "attn",
     D_0,
     "head_dim 128, 16 queries per kv head, paged block 16, varlen",
     "bf16 query, bf16 kv cache, bf16 out",
-    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G16Bf16, r4d_rad_attn_prefill_h128_gqa16_bf16, nullptr, nullptr, nullptr, r4d_shape_attn_paged),
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G16Bf16, r4d_rad_attn_prefill_h128_gqa16_bf16, r4d_rad_attn_prefill_h128_gqa16_scratch, nullptr, nullptr, r4d_shape_attn_paged, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT),
 
 ROW_DEV("attn_decode_h128_gqa16_i8", "attn_paged", "attn",
     D_16,
-    "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 128, no window",
+    "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 256, no window",
     D_1,
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G16I8, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa16_i8, r4d_rad_attn_decode_h128_gqa16_i8_scratch, nullptr, nullptr, nullptr),
 
 ROW_DEV("attn_decode_h128_gqa16_bf16kv", "attn_paged", "attn",
     D_16,
-    "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 128, no window",
+    "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 256, no window",
     D_7,
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G16Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa16_bf16, r4d_rad_attn_decode_h128_gqa16_scratch, nullptr, nullptr, r4d_shape_attn_paged),
+
+ROW_DEV("attn_decode_ghq_h128_gqa16_i8", "attn_paged_gate_had_quant", "attn",
+    D_13,
+    "attn_decode_h128_gqa16_i8's geometry; gate_had_quant_i8g over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    D_12,
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeGqH128G16I8, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_ghq_h128_gqa16_i8, r4d_rad_attn_decode_h128_gqa16_i8_scratch, nullptr, nullptr, nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant),
+
+ROW_DEV("attn_decode_ghq_h128_gqa16_bf16kv", "attn_paged_gate_had_quant", "attn",
+    D_13,
+    "attn_decode_h128_gqa16_bf16kv's geometry; gate_had_quant_i8g over the merged (token, head) rows: sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+    "bf16 query, bf16 kv cache, bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeGqH128G16Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_ghq_h128_gqa16_bf16, r4d_rad_attn_decode_h128_gqa16_scratch, nullptr, nullptr, nullptr, nullptr, r4d_fuse_attn_paged_gate_had_quant),
 
 ROW_DEV_NOTUNE("attn_vit_h72_bf16", "attn_dense", "attn",
     "dense non-causal vision-encoder attention, varlen over images / windows",
@@ -5013,8 +5125,8 @@ ROW_DEV("ar_oneshot_4rank_exact", "all_reduce", "ar",
   "decoding each 128-K unit of its tile into int8 fragments through its own LDS just before the "
   "unit's WMMA steps against the run's activation rows; the (tile, run) grid inside the decode "
   "band, the run map in the op's scratch above it",
-  "N a multiple of 16 a part and of the trellis's run, K a multiple of 128, group 128, at most "
-  "512 experts; a computed trellis (tcq_code=mad) of two to six bits under one f32 scale a row",
+  "N a multiple of 16 per part with whole trellis runs across the weight, K a multiple of 128, group 128, at most "
+  "512 experts; a computed trellis (tcq_code=mad) of one to six bits under one f32 scale a row",
   "i8 activation with an f32 scale per (row, 128 or 256 of K), each expert an IQR weight (codes, "
   "the code's constants) and its scales (f32 a row, f32 a 128-K block), /fwht128 against "
   "had_quant_act_i8g's activation; bf16 out, the product within f32 rounding",
@@ -5488,7 +5600,7 @@ ROW_DEV_NOTUNE("moe_gemm_i8a8_mod4", "moe_gemm_q_mod4", "moe",
 
 ROW_DEV_NOTUNE("moe_gemm_iqr", "moe_gemm_q", "moe",
     "moe_gemm_q over experts stored as IQR weights, each at its codes' width in VRAM: a block serves one run of up to sixteen sorted rows against a group of the expert's 16-row tiles, a wave decoding each 128-K unit of its tile into int8 fragments through its own LDS just before the unit's WMMA steps against the run's activation rows; the (tile, run) grid inside the decode band, the run map in the op's scratch above it",
-    "N a multiple of 16 a part and of the trellis's run, K a multiple of 128, group 128, at most 512 experts; a computed trellis (tcq_code=mad) of two to six bits under one f32 scale a row",
+    "N a multiple of 16 per part with whole trellis runs across the weight, K a multiple of 128, group 128, at most 512 experts; a computed trellis (tcq_code=mad) of one to six bits under one f32 scale a row",
     "i8 activation with an f32 scale per (row, 128 or 256 of K), each expert an IQR weight (codes, the code's constants) and its scales (f32 a row, f32 a 128-K block), /fwht128 against had_quant_act_i8g's activation; bf16 out, the product within f32 rounding",
     R4D_PRIO_ONLY, cMoeGemmIqr, r4d_rad_moe_gemm_iqr, r4d_rad_moe_gemm_iqr_scratch, r4d_rad_layout_moe_iqr, r4d_rad_relayout_moe_iqr, nullptr, r4d_rad_unrelayout_moe_iqr),
 
@@ -5766,6 +5878,12 @@ ROW_DEV("ar_mhc_post_collapse_rmsnorm_3rank", "ar_mhc_post_collapse_rmsnorm", "n
     "bf16 in and out; exact ascending-rank fp32 fold into x (the three-rank one-shot's), then mhc_post -> mhc_collapse -> rmsnorm into out, xc, y -- byte-identical to all_reduce + mhc_post_collapse_rmsnorm",
     R4D_PRIO_ONLY, cArMhcPcn3, ROW(tArQ84), nullptr, r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_collapse_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_ar_mhc_post_collapse_rmsnorm, nullptr, r4d_fuse_ar_mhc_post_collapse_rmsnorm),
 
+ROW_DEV("ar_mhc_post_collapse_rmsnorm_6rank", "ar_mhc_post_collapse_rmsnorm", "norm",
+    "the six-rank exact all-reduce of x and mhc_post_collapse_rmsnorm (mhc_post -> mhc_collapse -> rmsnorm) after it, in one kernel",
+    "exactly 6 ranks, all peer-accessible; exact wire only; n a multiple of 16 (n <= 16384) and x unpitched 16-byte aligned; hc 2..8; one-shot wide by default, with two-shot tail (`tail`) for 5..32 rows; cudagraph-safe",
+    "bf16 in and out; exact ascending-rank fp32 fold into x (the six-rank one-shot's), then mhc_post -> mhc_collapse -> rmsnorm into out, xc, y -- byte-identical to all_reduce + mhc_post_collapse_rmsnorm",
+    R4D_PRIO_ONLY, cArMhcPcn6, ROW(tArQ84), nullptr, r4d_rad_ar_mhc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_mhc_post_collapse_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_ar_mhc_post_collapse_rmsnorm, nullptr, nullptr),
+
 ROW_DEV("ar_mhc_post_collapse_rmsnorm_4rank_ti8", "ar_mhc_post_collapse_rmsnorm", "norm",
     "the four-rank tiered-int8 all-reduce of x and mhc_post_collapse_rmsnorm (mhc_post -> mhc_collapse -> rmsnorm) after it, in one kernel",
     "exactly 4 ranks, all peer-accessible; wire 6 (ti8); M 1..32, n a multiple of 32 (128..16384) and x unpitched 16-byte aligned; hc 2..8; two-shot tiered-int8 all-reduce before mhc_post -> mhc_collapse -> rmsnorm; cudagraph-safe",
@@ -5841,6 +5959,18 @@ ROW_DEV("ar_gather_rmsnorm_had_quant_iq8r", "ar_gather_rmsnorm_had_quant_i8g", "
     "exactly 2 ranks; n a multiple of 256; top_k 1..64; group 256; exact wire only; optional out_bf16 and x_out",
     "bf16 y_expert, f32/bf16 expert_w and norm gain, i32 sorted/inv; int8 codes and f32 scales per 256 columns out",
     R4D_PRIO_ONLY, cArGatherRmsNormHadQuantIq8r, ROW(tAr), nullptr, r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_gather_rmsnorm_had_quant_i8g, r4d_rad_ar_gather_rmsnorm_had_quant_i8g_scratch, nullptr, nullptr, r4d_shape_ar_gather_rmsnorm_had_quant_i8g),
+
+ROW_DEV("ar_rmsnorm_post_had_quant_iq8r", "ar_rmsnorm_post_had_quant_i8g", "quant",
+    "the two-rank exact all-reduce and sandwich post-norm (post_eps), residual add, pre-norm (eps), 128-wide Hadamard and IQ8R (256-group) int8 quantisation in one kernel",
+    "exactly 2 ranks; exact wire only (wire 0); n a multiple of 256 (n <= 28672) and group 256; x unpitched; residual and w_post required; out_bf16 optional (may alias x); cudagraph-safe",
+    "bf16 in, int8 out with an f32 scale per (row, 256 columns) and optional bf16 out; byte-identical to all_reduce + rmsnorm(w_post, post_eps) + add + rmsnorm_had_quant_iq8r(w, eps)",
+    R4D_PRIO_ONLY, cArRmsNormPostHadQuantIq8r2, ROW(tAr), nullptr, r4d_rad_ar_ln_win_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_post_had_quant_i8g_2rank, nullptr, nullptr, nullptr, r4d_shape_ar_rmsnorm_post_had_quant_i8g),
+
+ROW_DEV("ar_rmsnorm_post_had_quant_iq8r_4rank", "ar_rmsnorm_post_had_quant_i8g", "quant",
+    "four-rank exact all-reduce and sandwich post-norm (post_eps), residual add, pre-norm (eps), 128-wide Hadamard and IQ8R (256-group) int8 quantisation in one kernel",
+    "exactly 4 ranks, all peer-accessible; exact wire only (wire 0); n a multiple of 256 (n <= 28672) and group 256; x unpitched; one-shot wide, two-shot tail (`tail`, 5..32 rows), or split (`sp` 1/2, no out_bf16); cudagraph-safe",
+    "bf16 in, int8 out with an f32 scale per (row, 256 columns) and optional bf16 out; byte-identical to all_reduce + rmsnorm(w_post, post_eps) + add + rmsnorm_had_quant_iq8r(w, eps)",
+    R4D_PRIO_ONLY, cArRmsNormPostHadQuantIq8r4, ROW(tArQ84), nullptr, r4d_rad_ar_hc_wide_win_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_post_had_quant_i8g_4rank, nullptr, nullptr, nullptr, r4d_shape_ar_rmsnorm_post_had_quant_i8g),
 
 ROW_DEV("ar_hc_write", "ar_hc_write", "norm",
     "the two-rank all-reduce and the gated residual's write that always follows it, in one kernel: h[s] += inj[s] * y over the reduced y",
@@ -6032,19 +6162,19 @@ ROW_DEV_NOTUNE("lora_expand_mm_wmma", "lora_expand_mm", "gemm",
     R4D_PRIO_LORA_TILED, cLoraExpand, r4d_rad_lora_expand_mm),
 ROW_DEV_NOTUNE("attn_prefix_self_h128_bf16", "attn_prefix_self", "attn",
     "attention over a paged prefix and the pass's own rows, causal over the own rows or not",
-    "head_dim 128, 1/2/4/7/8 query heads a KV head, a flat grid over the sequences' query blocks; the int8 Q.K form (k_i8 / k_scale) at 1 only; the fp8 P.V form (v_scale) at 1 without a prefix",
+    "head_dim 128, 1..8 query heads a KV head, a flat grid over the sequences' query blocks; the int8 Q.K form (k_i8 / k_scale) at 1 only; the fp8 P.V form (v_scale) at 1 without a prefix",
     "bf16 q/k/v/out and cache, bf16 operands, fp32 accumulate; or i8 Q.K codes, i32 accumulate; or E4M3 V codes and P, fp32 accumulate",
     R4D_PRIO_ONLY, cAttnPrefixSelf, r4d_rad_attn_prefix_self),
 
 ROW_DEV_NOTUNE("attn_dense_h128_bf16", "attn_dense", "attn",
     "dense varlen attention over cu_seqlens, causal or bidirectional",
-    "head_dim 128, 1/2/4/7/8 query heads a KV head",
+    "head_dim 128, 1..8 query heads a KV head",
     D_8,
     R4D_PRIO_ONLY, cAttnDenseH128, r4d_rad_attn_dense_h128),
 
 ROW_DEV_NOTUNE("attn_cross_h128_bf16", "attn_cross", "attn",
     "dense varlen attention with the keys bounded apart from the queries (cross attention)",
-    "head_dim 128, 1/2/4/7/8 query heads a KV head; attn_dense_h128's kernel",
+    "head_dim 128, 1..8 query heads a KV head; attn_dense_h128's kernel",
     D_8,
     R4D_PRIO_ONLY, cAttnDenseH128, r4d_rad_attn_cross),
 
@@ -6091,7 +6221,7 @@ ROW_DEV_NOTUNE("conv1d_bf16", "conv1d", "conv",
     "a 1-D convolution over sequences as an implicit GEMM over (tap, cin), the weight tap-major",
     "128 rows x 64 or 128 output channels a block, 64 K a stage; cin % 8 != 0 or cout < 16 takes a direct kernel",
     "bf16 rows, weight, bias and residual, fp32 accumulate, one rounding; act none, tanh or clamp",
-    R4D_PRIO_ONLY, cAttnUmt5, r4d_rad_conv1d, nullptr, r4d_rad_layout_conv1d_tap, r4d_rad_relayout_conv1d_tap, nullptr, r4d_rad_unrelayout_conv1d_tap),
+    R4D_PRIO_ONLY, cConv1dBf16, r4d_rad_conv1d, nullptr, r4d_rad_layout_conv1d_tap, r4d_rad_relayout_conv1d_tap, nullptr, r4d_rad_unrelayout_conv1d_tap),
 
 
 ROW_DEV_NOTUNE("conv_t1d_bf16", "conv_t1d", "conv",
@@ -6629,6 +6759,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* the split-KV decode and its merge (r4d_decode_launch_win); their prefill kernel stays
          * plain, and the backend chains only the kernels named r4dchain* */
         "attn_decode_h256_gqa2_i8", "attn_decode_h256_gqa2_bf16kv",
+        "attn_decode_h128_gqa3_i8", "attn_decode_h128_gqa3_bf16kv",
         "attn_qrow_decode_h256_gqa2_i8", "attn_qrow_decode_h256_gqa2_bf16kv",
         /* ...and their tree verify forms (O_TREE instances, the same launch) */
         "attn_qrow_tree_decode_h256_gqa2_i8", "attn_qrow_tree_decode_h256_gqa2_bf16kv",
@@ -6639,11 +6770,12 @@ extern "C" int rad_kernel_chain(int i) {
          * M = 5..32, ti8 where the wire is 6. */
         "ar_rmsnorm_quant_i8", "ar_rmsnorm_quant_i8g", "ar_rmsnorm_quant_i8_4rank",
         "ar_rmsnorm_had_quant_i8g", "ar_rmsnorm_had_quant_iq8r", "ar_rmsnorm_had_quant_iq8r_4rank",
+        "ar_rmsnorm_post_had_quant_iq8r", "ar_rmsnorm_post_had_quant_iq8r_4rank",
         /* ...and its bf16 form (no quantiser) for the bf16 blocks' fold, at the same width */
         "ar_rmsnorm_bf16",
         "ar_mhc_post_collapse_rmsnorm_4rank", "ar_mhc_post_collapse_rmsnorm_4rank_ti8",
         "ar_mhc_post_3rank", "ar_mhc_post_4rank", "ar_mhc_post_4rank_ti8",
-        "ar_mhc_post_collapse_rmsnorm_3rank",
+        "ar_mhc_post_collapse_rmsnorm_3rank", "ar_mhc_post_collapse_rmsnorm_6rank",
         /* the 31B's full layers: the windowed attention and its merge (r4d_attn_paged_window.hip,
          * at decode heights) and the int8 quantiser before o_proj; h512 at every TP's gqa */
         "attn_qrow_h512_gqa2_i8kv", "attn_qrow_h512_gqa2_bf16kv",
@@ -6683,6 +6815,7 @@ extern "C" int rad_kernel_chain(int i) {
          * gemm_bf16x12_nt_tiled, stays plain) */
         "gemm_bf16x12_nt_m16", "gemm_bf16x12_nt_m64",
         "ar_oneshot_3rank_exact", "ar_oneshot_4rank_exact", "ar_twoshot_4rank_exact",
+        "ar_oneshot_8rank_exact",
         /* the two-rank one-shot at a decode-sized message, and the rotated wire's row for the
          * messages under its size floor, which the exact kernel carries */
         "ar_oneshot_2rank_exact", "ar_oneshot_2rank_wht6",
@@ -6782,6 +6915,8 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_decode_h256_gqa8_bf16kv", "attn_decode_h256_gqa8_i8",
         "attn_decode_h128_gqa8_bf16kv", "attn_decode_h128_gqa8_i8",
         "attn_window_h128_gqa1_bf16kv", "attn_window_h128_gqa1_i8kv",
+        "attn_window_h128_gqa16_bf16kv", "attn_window_h128_gqa16_i8kv",
+        "attn_decode_h128_gqa16_bf16kv", "attn_decode_h128_gqa16_i8",
         "attn_qrow_h128_gqa1_bf16kv", "attn_qrow_h128_gqa1_i8kv",
         /* the routed experts' rows summed back to token order, where that is one launch. The gated
          * delta net's convolution and recurrent update as two ops (the plain-bf16 plugins) have
@@ -6816,6 +6951,7 @@ extern "C" int rad_kernel_chain(int i) {
         "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16",
         "qsa_norm_work_pool_tail_fp8", "qsa_norm_work_pool_tail_i8",
         "idx_score_bf16", "dfly_sel_i32", "gate_mul_bf16", "had_quant_act_i8g",
+        "dspark_walk_step_f32",
 };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;
@@ -6919,7 +7055,7 @@ extern "C" int rad_kernel_collective(int i) {
         r4d_rad_ar_hc_write, r4d_rad_ar_gather_hc_write, r4d_rad_ar_wres_write,
         r4d_rad_ar_wres_write_read_had_quant_i8g,
         r4d_rad_ar_rmsnorm_had_quant_i8g, r4d_rad_ar_gather_rmsnorm_had_quant_i8g,
-        r4d_rad_ar_oneshot_4rank_exact, r4d_rad_ar_rmsnorm_had_quant_i8g_4rank, r4d_rad_ar_twoshot_4rank_exact,
+        r4d_rad_ar_oneshot_4rank_exact, r4d_rad_ar_rmsnorm_had_quant_i8g_4rank, r4d_rad_ar_rmsnorm_post_had_quant_i8g_4rank, r4d_rad_ar_twoshot_4rank_exact,
         r4d_rad_ar_twoshot_4rank_ti8, r4d_rad_ar_gather_4rank,
         r4d_rad_ar_hc_write_4rank, r4d_rad_ar_gather_hc_write_4rank,
         r4d_rad_ar_rmsnorm_quant_i8_4rank, r4d_rad_ar_rmsnorm_ihc_junction_4rank,
@@ -7004,27 +7140,16 @@ extern "C" void r4d_cfg_mxfp4_tiled(const RadArgs* a, R4dMxTileCfg* out) {
 extern "C" void r4d_cfg_split(const RadArgs* a, R4dSplitCfg* out) {
     out->splits = TUNE(a, tAttnSplit, "splits");
 }
-/* Four-rank collectives of at least kArFenceFromElems elements take drain 1, every thread's full
- * system fence before the flag, instead of the per-wave store wait. Without it a peer has been seen
- * to read stale scratch on 4x R9700 behind an EPYC root complex: a prefill all-reduce at the first
- * reuse of a double-buffered slot, on a freshly started server. The publisher's single writeback
- * and Relaxed Ordering off do not prevent it; the fence does, and the mechanism below it is not
- * known. The threshold, 24 rows of a 5376-wide trunk, lies above every decode and verify height
- * and below every prefill chunk, so decode pays nothing (the fence would cost it about 0.7%) and a
- * four-rank prefill about 0.5-0.8%. Two ranks have their own handshake and never take it. The
- * bytes are the same either way; only when the flag goes out moves. */
-static constexpr long long kArFenceFromElems = 131072;
-
+/* Four-rank collectives take drain 1 (every thread's full system fence before the flag) at every
+ * message size instead of the per-wave store wait, preventing stale scratch reads across PCIe on
+ * 4-rank systems for both decode and prefill. Two ranks have their own handshake and never take it. */
 extern "C" void r4d_cfg_ar(const RadArgs* a, R4dArCfg* out) {
     out->nblocks  = TUNE(a, tAr, "nblocks");
     out->nthreads = TUNE(a, tAr, "nthreads");
     out->drain    = TUNE(a, tAr, "drain");
     out->acq      = TUNE(a, tAr, "acq");
     out->pub      = 1;                 /* not an axis; see the note at tAr */
-    /* Operand 0 is the message on every collective that reads this (all_reduce's x, a junction's
-     * [M, n] input, all_gather's source). */
-    if (a && a->t && a->n_t > 0 && rad_tensor_numel(&a->t[0]) >= kArFenceFromElems &&
-        r4d_geti_or(a, "world_size", a->world_size) == 4)
+    if (r4d_geti_or(a, "world_size", a ? a->world_size : 0) == 4)
         out->drain = 1;
 }
 extern "C" int r4d_cfg_ar_tail(const RadArgs* a) {

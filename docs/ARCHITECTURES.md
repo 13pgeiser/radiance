@@ -24,10 +24,11 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 | `arch/bailing_hybrid*` | `bailing_hybrid` | Ling-3.0-flash / tiny (IQ8R + 5 GGUF variants: `iq4_nl`, `q4_K_M`, `q5_K_M`, `q6_K`, `q8_0`), MLA paged prefill |
 | `arch/mistrallarge5` | `mistrallarge5` | Mistral NemoChonk-Nano-95B-A7B-Preview (native `params.json` release): gated DeltaProduct linear attention (3 Householder steps) + DSA-indexed sparse MQA (1 KV head of 256), shortcut latent MoE (512 experts, top-10, 1 shared), 3-stream wide residual; BF16 trunk as stored + MXFP4 experts copied bit-exact, TP 1/2/4, optional FP8 core KV. Pixtral vision tower and MTP drafter (served; see below). NemoChonk-Flash's variant switches are refused by name. Tekken v15 via `tools/tekken_to_hf.py`, `[THINK]` reasoning, `[TOOL_CALLS]` tools, `reasoning_effort` low / high / max (see below) |
 | `arch/nemotronh` | `nemotronh` | NVIDIA Nemotron-3.5-Bolt-74B-A9B hybrid Mamba/attention/MoE, IQ2_XXS/IQ8R, LiliCorr drafter |
-| `arch/flint` | `flint` | Recursive Flint 39.8B-A2.5B, sink attention + 513 sliding window, IQ8R |
+| `arch/flint` | `flint` | Recursive Flint 39.8B-A2.5B, sink attention + 513 sliding window, IQ8R, DFlash2 drafter |
 | `arch/inkling2` | `inkling2` | Inkling 2 Mini loop backbone, relative attention (`RADIANCE_REL_COMPACT_MIN`), vision, DFlash2, `hc=1` control vector |
 | `arch/museglimmer`, `museglimmer_ct` | `museglimmer` | Meta Muse Glimmer 30B (BF16, W4A8, IQ8R, IQR-V4), windowed ViT + video, DFlash2 |
 | `arch/llama_fp8`, `llama_dense_fp8` | `llama`, `mistral`, `nanbeige` | LLaMA-family, MiniCPM5-2B, Mistral 7B (a `sliding_window` shorter than the context is refused), Nanbeige 4.3 33B & 3B (looped `num_loops=2`, BF16, IQ8R, DSpark / DFlash2 drafters) |
+| `arch/minicpm5moe` | `minicpm5moe` | MiniCPM5-15B-A2.5B MoE (dense L0, 160-expert top-16 MoE + ungated shared expert L1–27, gated Q attention, BF16 / IQ8R / W4NL64, DSpark drafter) |
 | `arch/relicy2k` | `relicy2k` | Relic-Y2K-20B-Chat, sliding and full attention with distinct RoPE bases, BF16 or IQ8R-V4 |
 | `arch/laguna` | `laguna` | Poolside Laguna S 2.1 (118B-A8B): 48 hybrid global/SWA layers, per-head softplus gates, sigmoid top-10 over 256 experts plus a shared expert. BF16 with a GPTQ-calibrated IQR-V4 expert recipe and a DFlash drafter |
 | `arch/spark25_bf16`, `spark25_w8a8` | `spark25` | Spark X2.6 4B (BF16, IQ8R, thinking + tool calls, DSpark drafter, TP 1/2/3/4/8) |
@@ -91,7 +92,7 @@ A readout container's `layer_types` is read as its layer schedule as written, so
 |---|---|---|
 | `arch/qwenimage21` | `/v1/images/*` | Qwen-Image 2.1 & 2.1-Turbo (IQ8R, text-to-image and up to 10-ref edits, 2048x2048 default) |
 | `arch/qwenimageeditplus` | `/v1/images/edits` | Qwen-Image-Edit-2511 (multi-image instruction editing, Qwen2.5-VL ViT encoder, `flow_euler` renorm) |
-| `arch/mossimage` | `/v1/images/*` | MOSS-Image (prompt-to-image, FLUX.2 VAE decoder, BF16 / IQ8R / LoRA) |
+| `arch/mossimage` | `/v1/images/*` | MOSS-Image (prompt-to-image, FLUX.2 VAE decoder, BF16 / IQ8R / LoRA; reference edits for an edit adapter with `plugin-options: {mossimage: {references: prefix-t0}}` and `edit-lora`, about 2.5 GiB of VRAM per reference at tp 1) |
 | `arch/krea2` | `/v1/images/*` | Krea 2 Raw & Turbo (IQ8R, text-to-image, instruction editing, registered outfill) |
 | `arch/flux2` | `/v1/images/*` | FLUX.2 [klein] 4B & 9B, base, distilled & finetunes (BF16 / IQ8R / LoRA, text-to-image and up to 10-ref edits) |
 | `arch/flux3` | `/v1/images/*` | FLUX.3 [klein] base & distilled (IQ8R, text-to-image and up to 10-ref edits) |
@@ -99,7 +100,7 @@ A readout container's `layer_types` is read as its layer schedule as written, so
 | `arch/sdxl` | `/v1/images/*` | Stable Diffusion XL & single-file finetunes (Illustrious, NoobAI, Pony) |
 | `arch/anima` | `/v1/images/*` | Anima (BF16) |
 | `arch/zimage` | `/v1/images/*` | Z-Image-Turbo & Z-Image (BF16 / IQ8R / LoRA, text-to-image, FLUX.1 VAE decoder, 8-step Turbo default) |
-| `arch/esrgan`, `realplksr`, `dat`, `kandinskyimagesr` | `/v1/images/edits` | Image filter upscalers: ESRGAN, RealPLKSR, DAT (BF16) and Kandinsky ImageSR 2.0 (BF16 / IQ8R, multi-scale & creativity levels) |
+| `arch/esrgan`, `realplksr`, `dat`, `kandinskyimagesr` | `/v1/images/edits` | Image filter upscalers: ESRGAN, RealPLKSR, DAT (BF16) and Kandinsky ImageSR 2.0 & 2.0 Flash (BF16 / IQ8R, multi-scale & creativity levels) |
 | `arch/u2net` | `/v1/images/mask` | U^2-Net and IS-Net subject masks: u2netp, u2net, isnet-general-use and their retrainings (BF16; 320x320, IS-Net 1024x1024) |
 | `arch/seedvr2` | `/v1/images/edits`, `/v1/videos` | SeedVR2 3B one-step restoration of pictures and clips (BF16 / block FP8) |
 | `arch/minimaxh3` | `/v1/videos`, `/v1/images/*` | MiniMax-H3 & FastH3 (int8/W4A8 DiT, stereo audio, optional 2x latent upscaler, ComfyUI node in `integrations/`); MiniMax-H3-Image (int8, text-to-image and up to 16-ref edits, distilled 6-step schedule, 2048x2048 default) |
@@ -288,6 +289,8 @@ Serve Hugging Face checkpoints directly (`tp: 1`), or quantise FFNs with `data/r
 
 ### Recursive Flint (`flint`)
 Convert with `data/recipes/flint-iq8r.recipe`, adding `data/flint-zero-bias.safetensors` (`--add`) and `deploy/chat-templates/flint-chat-template.jinja` (`--chat-template`). Uses sink attention with a 513-token sliding window; serve via `radiance.yaml` (`tp: 2`, `kv-cache-dtype: i8`).
+
+The DFlash2 drafter ([incoai/Flint-DFlash2](https://huggingface.co/incoai/Flint-DFlash2)) is bundled with `--draft-model /path/to/Flint-DFlash2` and `data/recipes/flint-iq8r-df2.recipe` in place of `flint-iq8r.recipe`. It is trained at block 8, so a container that carries it speculates at depth 7 by default (one drafter forward proposes 7 tokens, which the trunk verifies); `num-speculative-tokens: 0` serves without it. On two R9700s at `tp: 2` set `num-speculative-tokens: 3`: an 8-row verify fans out over the 256 experts and costs about three plain steps, so depth 7 does not pay (126 tok/s against 139 without the drafter), while depth 3 measured 239 tok/s (Flint 1.1, IQ8R, i8 KV, greedy, one sequence). The same drafter serves Flint 1.0 and 1.1; on 1.1 it accepted 2.1 of 7 drafts a step and 1.5 of 3.
 
 ### TranslateGemma 27B (`gemma3`)
 Its upstream chat template expects structured language-pair turns and rejects plain health-check turns at startup; set `override-chat-template: deploy/chat-templates/gemma3.jinja` and send formatted prompts to `/v1/completions` if needed.

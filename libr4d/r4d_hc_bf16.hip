@@ -7168,8 +7168,7 @@ extern "C" int r4d_rad_hc_enter(const RadArgs* a, RadStream s) {
     const bool vec8_e = (n & 7) == 0 && (xrow & 7) == 0 && (hrow & 7) == 0
                         && (((uintptr_t)x->data & 15u) == 0u) && (((uintptr_t)h->data & 15u) == 0u);
     const unsigned blocks = (unsigned)(((vec8_e ? n / 8 : n) + kThreads - 1) / kThreads);
-    const bool ch_e = r4d_geti_or(a, "chain", 0) != 0 && rows <= 64 &&
-                      (uint64_t)rows * blocks * (kThreads / 32u) <= 384u;
+    const bool ch_e = r4d_geti_or(a, "chain", 0) != 0 && rows <= 64;
     const unsigned gx_e = ch_e ? (unsigned)rows
                                : r4d_cliff_rows((uint32_t)rows, blocks, (uint32_t)(kThreads / 32u));
     const int emit_rc = ch_e

@@ -309,16 +309,31 @@ void kvstream_runs(const std::vector<const std::vector<int32_t>*>& tables, int64
             m.push_back(x);
     }
     if ((int64_t)m.size() > kStageMaxRuns) {
-        /* Join across the smallest gaps: every gap up to the one that leaves kStageMaxRuns. */
+        /* Join across the smallest gaps: close exactly `cut` gaps so tied gaps at the threshold
+         * do not collapse the remaining runs into a single span. */
         gaps.clear();
         for (size_t i = 1; i < m.size(); ++i) gaps.push_back(m[i].first - m[i - 1].second);
-        const size_t cut = m.size() - (size_t)kStageMaxRuns;   /* gaps to close, at least */
+        const size_t cut = m.size() - (size_t)kStageMaxRuns;
         std::nth_element(gaps.begin(), gaps.begin() + (ptrdiff_t)(cut - 1), gaps.end());
         const int64_t th = gaps[cut - 1];
+        size_t less = 0;
+        for (const int64_t g : gaps) less += g < th;
+        size_t ties = cut - less;
         j.clear();
         for (const Run& x : m) {
-            if (!j.empty() && x.first - j.back().second <= th) j.back().second = x.second;
-            else j.push_back(x);
+            if (!j.empty()) {
+                const int64_t gap = x.first - j.back().second;
+                if (gap < th) {
+                    j.back().second = x.second;
+                    continue;
+                }
+                if (gap == th && ties > 0) {
+                    --ties;
+                    j.back().second = x.second;
+                    continue;
+                }
+            }
+            j.push_back(x);
         }
         m.swap(j);
     }

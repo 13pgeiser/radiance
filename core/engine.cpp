@@ -55,19 +55,25 @@
 
 namespace rad {
 
-/* Writer-preferring per-card step/remap gate: concurrent TP=1 engines take shared locks and run
- * in parallel, TP>=2 engines and TpCardPause take exclusive locks in ascending card order, and
- * waiting writers block new readers so continuous traffic never starves VMem remaps. */
+/* Turn-taking per-card step/remap gate: concurrent TP=1 engines take shared locks and run in
+ * parallel, TP>=2 engines and TpCardPause take exclusive locks in ascending card order. Waiting
+ * writers block new readers so continuous traffic never starves VMem remaps, and unlock_exclusive
+ * hands a turn to any waiting readers so a busy TP>=2 generation never starves TP=1 engines. */
 struct CardGate {
     std::mutex mu;
     std::condition_variable cv;
     int readers = 0;
     int writers_waiting = 0;
+    std::atomic<int> readers_waiting{0};
     bool writer = false;
+    bool prefer_readers = false;
 
     void lock_shared() {
         std::unique_lock<std::mutex> lk(mu);
-        cv.wait(lk, [&] { return !writer && writers_waiting == 0; });
+        readers_waiting.fetch_add(1, std::memory_order_release);
+        cv.wait(lk, [&] { return !writer && (writers_waiting == 0 || prefer_readers); });
+        if (readers_waiting.fetch_sub(1, std::memory_order_acq_rel) == 1)
+            prefer_readers = false;
         ++readers;
     }
     void unlock_shared() {
@@ -77,13 +83,14 @@ struct CardGate {
     void lock_exclusive() {
         std::unique_lock<std::mutex> lk(mu);
         ++writers_waiting;
-        cv.wait(lk, [&] { return !writer && readers == 0; });
+        cv.wait(lk, [&] { return !writer && readers == 0 && !prefer_readers; });
         --writers_waiting;
         writer = true;
     }
     void unlock_exclusive() {
         std::lock_guard<std::mutex> lk(mu);
         writer = false;
+        prefer_readers = readers_waiting.load(std::memory_order_relaxed) > 0;
         cv.notify_all();
     }
 };
@@ -147,6 +154,13 @@ bool tp_gate_contended(const std::vector<int>& cards) {
         }
         auto pit = g_tp_pause.find(c);
         if (pit != g_tp_pause.end() && pit->second > 0) return true;
+        auto git = g_tp_card_gate.find(c);
+        if (git != g_tp_card_gate.end() && git->second) {
+            if (multi && git->second->readers_waiting.load(std::memory_order_acquire) > 0)
+                return true;
+            std::lock_guard<std::mutex> gl(git->second->mu);
+            if (git->second->writers_waiting > 0) return true;
+        }
     }
     return false;
 }
@@ -453,8 +467,11 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
      * the arena lent keeps the arena copied. */
     /* Reclaim can itself submit copies. Any failure aborts the handoff before paging or
      * discarding memory, and leaves the engine owned and charged for a fenced retry. */
-    auto refuse = [&](int status, const char* operation) {
-        memory_fence_status_.store(status, std::memory_order_release);
+    auto refuse = [&](int status, const char* operation, bool fence_failed = false) {
+        /* Only a failed device fence leaves the step loop unable to trust stream ordering and
+         * forces a fenced retry. Recall/slab/loan errors abort before paging or discarding any
+         * memory and leave the resident model serving after reattach. */
+        if (fence_failed) memory_fence_status_.store(status, std::memory_order_release);
         (void)xflex_settle();
         *why = std::string(operation) + "; memory remains owned";
         hold_release();
@@ -469,6 +486,9 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
                 if (const int rc = r->mover.reclaim(lender, 0, &r->heat); rc < 0)
                     return refuse(rc, "recalling expert slots failed");
         }
+        /* A prompt chunk cut here left the next chunk's first layers staged in the arena's top,
+         * which is discarded below. */
+        r->stager.forget_ring();
         if (r->heat.enabled())
             if (const int rc = r->mover.drop_slab(&r->heat, &spare); rc < 0)
                 return refuse(rc, "emptying the expert slab failed");
@@ -476,7 +496,8 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
         if (r->ctx.arena_base() && top > fixed && r->mover.loan_held(Mover::kLendArena) == 0)
             spare.push_back({ (const char*)r->ctx.arena_base() + fixed, top - fixed });
     }
-    if (const int rc = drain_streams(); rc < 0) return refuse(rc, "post-recall device fence failed");
+    if (const int rc = drain_streams(); rc < 0)
+        return refuse(rc, "post-recall device fence failed", true);
     int unback_rc = RAD_OK;
     const char* unback_op = nullptr;
     {
@@ -718,7 +739,7 @@ int64_t Engine::xflex_give(int64_t bytes) {
  * left fewer pages on one rank than the fleet's conservative maximum reports. Never skip those
  * pages just because another rank still has them. A failed grow keeps its partial backing
  * charged and its old loans unchanged; rolling back the whole range could unmap live experts. */
-int Engine::xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory) {
+int Engine::xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory, const std::vector<int>& cards) {
     if (bytes <= 0 || memory.rank_count() != ranks_.size()) return RAD_E_INVAL;
     int64_t missing = 0;
     for (size_t rank = 0; rank < ranks_.size(); ++rank) {
@@ -727,12 +748,12 @@ int Engine::xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory) {
         missing = std::max(missing, bytes - range.committed_bytes(range.size() - bytes, bytes));
     }
     const bool granted = missing > 0;
-    if (granted && !broker_->flex_grow(rank_devices(), missing)) return RAD_E_FULL;
+    if (granted && !broker_->flex_grow(cards, missing)) return RAD_E_FULL;
     struct Reservation {
         VramBroker* broker;
         ~Reservation() { if (broker) broker->flex_done(); }
     } reservation{granted ? broker_ : nullptr};
-    TpCardPause pause(rank_devices());
+    TpCardPause pause(cards);
     for (size_t rank = 0; rank < ranks_.size(); ++rank) {
         int status = memory.select(rank);
         if (status >= 0) {
@@ -775,14 +796,13 @@ int Engine::xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory) {
 }
 
 /* Every tenth of a second on the step loop. While recently busy, or restoring backing a
- * peer's recall removed, the slab grows a GiB at a time into memory the fleet says no model
+ * peer's recall removed, the slab grows by up to a GiB into memory the fleet says no model
  * holds. Idle restoration stops at its previous watermark and never advertises eviction demand.
- * The slab grows
- * again only once the units fill what it already has, leaving no more than the turnover slots and
+ * The slab grows again only once the units fill what it already has, leaving no more than the turnover slots and
  * half a step empty (an empty slot is VRAM nothing uses). A refusal is remembered, so the fleet
  * can make room for it (expert_flex_wanted), and asked again a second later; a backing that fails
  * waits five seconds. */
-void Engine::xflex_tick(bool busy) {
+void Engine::xflex_tick(bool busy, const std::vector<int>& cards) {
     if (xflex_cap_ <= 0 || !broker_) return;
     const uint64_t now = rad_mono_ns();
     if (busy) xflex_busy_ns_ = now;
@@ -806,10 +826,22 @@ void Engine::xflex_tick(bool busy) {
     if (now < xflex_retry_ns_ || (idle_restore && !xflex_restore_.ready(now))) return;
     const Mover& m0 = ranks_[0]->mover;
     const int64_t g = std::max<int64_t>(VMem::granularity(), 1);
-    const int64_t step = std::min<int64_t>(((int64_t)1 << 30) / g * g, limit - usable);
-    /* Still filling: what the loans offer and no unit holds, past the slots kept free for swaps. */
-    const int64_t kept = m0.turnover_bytes();
-    if (usable == cur && m0.flex_offered_bytes() - m0.flex_used_bytes() > kept + step / 2) return;
+    int64_t step = std::min<int64_t>(((int64_t)1 << 30) / g * g, limit - usable);
+    if (usable == cur) {
+        const int64_t spare = m0.flex_offered_bytes() - m0.flex_used_bytes() - m0.turnover_bytes();
+        if (spare > step / 2) return;
+        /* Fit the tail of the tightest card without remapping for every spare page. Only
+         * size ordinary growth here: a repair can need fewer pages than its loan delta.
+         * Room is a hint; flex_grow still reserves the exact bytes across all ranks. */
+        const int64_t chunk = align_up(int64_t{128} << 20, g);
+        if (step > chunk) {
+            const int64_t room = broker_->flex_room(cards);
+            if (room < step) {
+                step = room / chunk * chunk;
+                if (step > 0 && spare > step / 2) return;
+            }
+        }
+    }
     struct RankMemory final : ExpertMemoryOps {
         std::vector<std::unique_ptr<Rank>>& ranks;
         explicit RankMemory(std::vector<std::unique_ptr<Rank>>& r) : ranks(r) {}
@@ -818,7 +850,7 @@ void Engine::xflex_tick(bool busy) {
         int select(size_t rank) override { return rad_dev_set(ranks[rank]->device); }
     } memory(ranks_);
     const int64_t to = usable + step;
-    const int status = xflex_grow_to(to, memory);
+    const int status = step > 0 ? xflex_grow_to(to, memory, cards) : RAD_E_FULL;
     (void)rad_dev_set(ranks_[0]->device);
     if (status < 0) {
         if (status == RAD_E_FULL) {
@@ -1890,7 +1922,7 @@ int Engine::step_loop() {
             }
             expire_tick(rad_mono_ns());
             loan_tick(/*idle=*/true);
-            xflex_tick(/*busy=*/false);
+            xflex_tick(/*busy=*/false, tp_cards);
             /* A request (or a cancel, a park, a quiet call) wakes the wait at once; otherwise it
              * lengthens, up to 20 ms, which the periodic idle work above tolerates. Polling at
              * 1 ms woke an idle engine a thousand times a second. */
@@ -2249,6 +2281,18 @@ int Engine::step_loop() {
             res.first_row = so.first_row.data();
         }
         res.path = so.path.empty() ? nullptr : so.path.data();
+        /* Snapshot the fields tgate_pid_probe_take reads from plan.e[].req before commit():
+         * commit may finish/cancel and release Requests, and the probe runs after it. */
+        tgate_pid_rows_.clear();
+        tgate_pid_rows_.reserve(plan.e.size());
+        for (const StepEntry& e : plan.e) {
+            TgatePidRow row{};
+            row.slot = e.card >= 0 ? e.card : (e.slot >= 0 ? e.slot : -1);
+            row.id = e.req ? e.req->id : 0;
+            row.use_control_vector = e.req && e.req->sp.use_control_vector;
+            row.is_prefill = e.is_prefill;
+            tgate_pid_rows_.push_back(row);
+        }
         st = sched_.commit(res);
         if (t_on) phase_mark(PH_COMMIT);
         if (st < 0) { RAD_ERR("commit: %s", rad_strerror(st)); return fail_loop(st); }
@@ -2313,7 +2357,7 @@ int Engine::step_loop() {
                 }
                 tp_lock.reset();
             }
-            xflex_tick(/*busy=*/true);
+            xflex_tick(/*busy=*/true, tp_cards);
         }
         const uint64_t now = rad_mono_ns();
         arena_tick(now);
@@ -2427,6 +2471,13 @@ int Engine::stream_probe_issue(const RadBatch* b) {
                     rad_dev_last_error());
             return RAD_E_STATE;
         }
+        /* The copy above already captured this step's overflow latch. Clear it right behind the
+         * copy, before issue_ahead() can enqueue the next resolve on the same stream; clearing it
+         * later in stream_probe_take() would erase an ahead step's overflow before its copy. */
+        if (rad_memset_async(sv->ctl + 3, 0, 4, st) < 0) {
+            RAD_ERR("kv streaming: could not clear the overflow latch: %s", rad_dev_last_error());
+            return RAD_E_STATE;
+        }
     }
     return RAD_OK;
 }
@@ -2439,7 +2490,6 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
     if (!b || !stream_ctl_p_ || b->n_kv_groups <= 0) return RAD_OK;
     const size_t n = (size_t)b->n_kv_groups;
     if (stream_prev_.size() < n) stream_prev_.assign(n, StreamRead{});
-    RadStream st = ranks_[0]->ctx.stream();
     bool       overflowed = false;
     std::string overflow_why;
     for (size_t i = 0; i < n; ++i) {
@@ -2486,7 +2536,11 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         (void)sched_.fail_prefilling(overflow_why.c_str());
         for (size_t i = 0; i < n; ++i) {
             const RadKVStream* sv = b->kv[i].stream;
-            if (sv && sv->ctl) (void)rad_memset_async(sv->ctl + 3, 0, 4, st);
+            if (sv && sv->ctl) {
+                /* The card latch was already cleared in stream_probe_issue() behind this step's
+                 * copy; clear the host edge detector with it so a later overflow is reported. */
+                stream_prev_[i].overflow = false;
+            }
         }
     }
     return RAD_OK;
@@ -2930,14 +2984,14 @@ void Engine::tgate_pid_probe_take(const StepPlan& plan, const StepOut& so) {
     const int64_t n_gates = std::min<int64_t>(cvec_.tgate_n_gates, RAD_CONTROL_VECTOR_MAX_TOKEN_GATES);
     if (cvec_.tgate_pid_cfg.size() < (size_t)(n_gates * 5)) return;
 
-    for (size_t i = 0; i < plan.e.size(); ++i) {
-        const StepEntry& e = plan.e[i];
-        const Request* r = e.req;
-        const int32_t slot = e.card >= 0 ? e.card : (e.slot >= 0 ? e.slot : -1);
+    const size_t n_rows = std::min(plan.e.size(), tgate_pid_rows_.size());
+    for (size_t i = 0; i < n_rows; ++i) {
+        const TgatePidRow& e = tgate_pid_rows_[i];
+        const int32_t slot = e.slot;
         if (slot < 0 || (int64_t)slot >= tgate_pid_max_slots_) continue;
         TgatePidSlot& ss = tgate_pid_slots_[(size_t)slot];
 
-        if (!r || !r->sp.use_control_vector) {
+        if (!e.use_control_vector || e.id == 0) {
             ss = TgatePidSlot{};
             continue;
         }
@@ -2946,9 +3000,9 @@ void Engine::tgate_pid_probe_take(const StepPlan& plan, const StepOut& so) {
             ss = TgatePidSlot{};
             continue;
         }
-        if (ss.req_id != r->id) {
+        if (ss.req_id != e.id) {
             ss = TgatePidSlot{};
-            ss.req_id = r->id;
+            ss.req_id = e.id;
         }
         if (e.is_prefill) {
             /* Prefill chunks reset PID history; wait for the first decode step to populate u. */
@@ -3793,10 +3847,19 @@ void Engine::tier_tick() {
 void Engine::expire_tick(uint64_t now_ns) {
     if (cfg_.prefix_cache_ttl <= 0 || now_ns - expire_last_ns_ < 1000000000ull) return;
     expire_last_ns_ = now_ns;
+    /* --prefix-cache-ttl-stop: normal expiry still discards older entries; only the last cached
+     * entry is kept, and the fleet stops the idle model gracefully so --prefix-cache-save keeps
+     * it. Without that switch the last entry expires like every other one. */
     PrefixCache& pc = ranks_[0]->prefix;
-    if (!pc.enabled()) return;
+    if (!pc.enabled()) {
+        prefix_ttl_stop_pending_.store(false, std::memory_order_release);
+        return;
+    }
     const auto lk = sched_.hold();
-    (void)pc.expire(now_ns, (uint64_t)cfg_.prefix_cache_ttl * 1000000000ull);
+    bool stopped = false;
+    (void)pc.expire(now_ns, (uint64_t)cfg_.prefix_cache_ttl * 1000000000ull,
+                    cfg_.prefix_cache_ttl_stop, &stopped);
+    prefix_ttl_stop_pending_.store(stopped, std::memory_order_release);
 }
 
 bool Engine::flush_copies() {

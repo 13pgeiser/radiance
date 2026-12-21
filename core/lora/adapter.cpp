@@ -255,6 +255,8 @@ const Suffix kSuffix[] = {
     { ".lora_B.default.weight", FileModule::LORA, 1, nullptr },
     { ".lora_A.weight", FileModule::LORA, 0, nullptr },
     { ".lora_B.weight", FileModule::LORA, 1, nullptr },
+    { ".lora_A", FileModule::LORA, 0, nullptr },
+    { ".lora_B", FileModule::LORA, 1, nullptr },
     { ".lora_linear_layer.down.weight", FileModule::LORA, 0, nullptr },
     { ".lora_linear_layer.up.weight", FileModule::LORA, 1, nullptr },
     { ".lora.down.weight", FileModule::LORA, 0, nullptr },

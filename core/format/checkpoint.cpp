@@ -200,6 +200,60 @@ static int meta_merge_generation_config(const std::string& dir, MetaOwn* out) {
     return RAD_OK;
 }
 
+/* ---------------------------------------------------------------- a GGUF's general.sampling.*
+ *
+ * The same defaults as a GGUF carries them: llama.cpp's converter copies generation_config.json
+ * into `general.sampling.*` (gguf-py's Metadata.load), and llama.cpp serves a request that sends
+ * none with them (common_init_sampler_from_model). The four a container's sampling states are
+ * written under their generation_config.json names, so the engine reads them in the same place
+ * and a sidecar or a flag still overrides them. llama.cpp's temp <= 0 is greedy and top_k <= 0 is
+ * off, which this sampler spells 0; any other range check is gen_sampling_parse's. The other keys
+ * (penalties, XTC, mirostat, the sampler order) have no generation.* field, so each is named as
+ * not applied rather than dropped unseen. */
+static void meta_gguf_sampling(const GgufFile& g, MetaOwn* out) {
+    static const std::string kPrefix = "general.sampling.";
+    static const struct { const char* gguf; const char* gen; } kFields[] = {
+        { "temp", "temperature" }, { "top_k", "top_k" }, { "top_p", "top_p" },
+        { "min_p", "min_p" } };
+    auto stated = [](const GgufKV& kv) {
+        return log_sanitize(!kv.s.empty() ? kv.s.front()
+                            : !kv.f.empty() ? fmt("%g", kv.f.front())
+                            : !kv.i.empty() ? fmt("%lld", (long long)kv.i.front()) : "");
+    };
+    std::string took;
+    for (const auto& f : kFields) {
+        const GgufKV* kv = g.find(kPrefix + f.gguf);
+        if (!kv) continue;
+        const bool is_k = !std::strcmp(f.gguf, "top_k");
+        if (kv->is_array || kv->type == GGUF_BOOL || kv->type == GGUF_STR ||
+            (is_k && kv->i.empty())) {
+            RAD_WARN("%s: %s = %s is not applied: not %s", g.path().c_str(), kv->key.c_str(),
+                     stated(*kv).c_str(), is_k ? "an integer" : "a number");
+            continue;
+        }
+        std::string v;
+        if (is_k) v = fmt("%lld", (long long)std::max<int64_t>(kv->i.front(), 0));
+        else {
+            const double x = !kv->f.empty() ? kv->f.front() : (double)kv->i.front();
+            v = fmt("%g", !std::strcmp(f.gguf, "temp") && x < 0.0 ? 0.0 : x);
+        }
+        out->kv(std::string("generation.") + f.gen, v);
+        took += fmt("%s%s %s", took.empty() ? "" : ", ", f.gen, v.c_str());
+    }
+    if (!took.empty())
+        RAD_INFO("%s: sampling defaults from its general.sampling.*: %s (carried as generation.*, "
+                 "as a checkpoint's generation_config.json is)", g.path().c_str(), took.c_str());
+    for (const GgufKV& kv : g.kv()) {
+        if (!kv.key.starts_with(kPrefix)) continue;
+        bool mapped = false;
+        for (const auto& f : kFields) mapped = mapped || kv.key == kPrefix + f.gguf;
+        if (!mapped)
+            RAD_WARN("%s: %s = %s is not applied: a container's sampling defaults are temperature, "
+                     "top_k, top_p and min_p (the server's sampler flags set the others)",
+                     g.path().c_str(), log_sanitize(kv.key).c_str(), stated(kv).c_str());
+    }
+}
+
 /* ---------------------------------------------------------------- the preprocessor configs
  *
  * How images and video become patches, carried into the container like the sampling defaults.
@@ -508,6 +562,22 @@ std::string quant_descriptor(const MetaOwn& m) {
     return q;
 }
 
+/* The divisor a qwen4exp n-gram table of `rows` rows was padded to. The reference pads the hashed
+ * vocabulary (the last head's offset plus its size) up to a multiple of
+ * make_ngram_vocab_size_divisible_by, 512 for Qwen4-35B-A3B, which llama.cpp's GGUF does not
+ * carry: the smallest power of two from 128 that pads the total to exactly `rows`. 0 when none
+ * does, or the file has no hash arrays. */
+static int64_t qwen4exp_table_divisor(const GgufFile& g, int64_t rows) {
+    std::vector<int64_t> vsz, off;
+    if (!g.get_i64s("qwen4exp.ple.head_vocab_sizes", &vsz) ||
+        !g.get_i64s("qwen4exp.ple.head_offsets", &off) || vsz.empty() || vsz.size() != off.size())
+        return 0;
+    const int64_t total = off.back() + vsz.back();
+    for (int64_t d = 128; d <= ((int64_t)1 << 20); d *= 2)
+        if (total > 0 && (total + d - 1) / d * d == rows) return d;
+    return 0;
+}
+
 int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>& parts) {
     if (!g.get_str("general.architecture", &out->arch)) {
         RAD_ERR("the GGUF has no general.architecture, so no architecture plugin can be chosen");
@@ -628,6 +698,18 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
          * names. */
         m.n_ff = gi("expert_feed_forward_length", m.n_ff);
         out->kv("gguf_source", "1");
+        /* llama.cpp's converter counts the MTP block in block_count: `nextn_predict_layers` blocks
+         * after the trunk (blk.40 of Qwen4-35B-A3B's 41). No mtp_num_hidden_layers is spelled
+         * here, so the trunk is the blocks before it; counted in, the MTP block would be read as
+         * one more trunk layer. Its tensors are named as unread. */
+        if (const int64_t nextn = gi("nextn_predict_layers", 0); nextn != 0) {
+            if (nextn < 0 || nextn >= m.n_layers) {
+                RAD_ERR("qwen4exp: nextn_predict_layers %lld leaves no trunk of block_count %lld",
+                        (long long)nextn, (long long)m.n_layers);
+                return RAD_E_FORMAT;
+            }
+            m.n_layers -= nextn;
+        }
 
         /* The plugin reads the checkpoint's Hugging Face config names; llama.cpp spells the same
          * facts under qwen4exp.*. Re-spell them here so one declaration serves both sources. */
@@ -700,8 +782,14 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
         alias_i("ple.conv_kernel", "qwen4exp.ple_conv_kernel_size");
         /* The hash's table is padded to the divisor the container states; the first head's
          * vocabulary size is the base the prime search starts from. The plugin derives the row
-         * count, so check the source table against the stated divisor here. */
-        const int64_t ngram_div = gi("make_ngram_vocab_size_divisible_by", 128);
+         * count, so check the source table against the stated divisor here. llama.cpp's file
+         * states none; its table's row count implies it (qwen4exp_table_divisor), and 128 stands
+         * where it does not. */
+        int64_t ngram_div = gi("make_ngram_vocab_size_divisible_by", 0);
+        if (const GgufTensor* table = tensor("per_layer_token_embd.weight");
+            ngram_div == 0 && table && table->n_dims >= 2)
+            ngram_div = qwen4exp_table_divisor(g, (int64_t)table->ne[1]);
+        if (ngram_div == 0) ngram_div = 128;
         int64_t ngram_base = gi("ngram_vocab_size_base", 0);
         if (ngram_base <= 0) {
             if (const GgufKV* vs = g.find("qwen4exp.ple.head_vocab_sizes"))
@@ -837,6 +925,7 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
         if (v.size() > 240) v.resize(240);
         out->kv(kv.key, v);
     }
+    meta_gguf_sampling(g, out);
 
     /* The descriptor a safetensors release would carry. A float file type (0 all F32, 1 mostly
      * F16, 32 mostly BF16) is unquantised and selects the bf16 plugin; any other names its
@@ -1229,7 +1318,43 @@ int Checkpoint::open_diffusers() {
     if (meta_.arch == "kandinskyimagesr") RAD_TRY(finish_kandinsky_sr());
     if (meta_.arch == "kandinsky6sr") RAD_TRY(finish_kandinsky6_sr());
     if (meta_.arch == "ideogram46") RAD_TRY(finish_ideogram46());
+    if (meta_.arch == "minimaxh3") RAD_TRY(finish_minimaxh3());
     meta_.finish();
+    return RAD_OK;
+}
+
+/* MiniMax-H3 ComfyUI single-file denoiser (e.g. Singularity V3, bf16 / int8 ConvRot / pruned
+ * curve-form int8), either merged with --add (`model.diffusion_model.*`) or placed in
+ * `transformer/`. Records the layout and prefix in metadata, and reads `adaln_t_table`'s grid
+ * and embedding width when a curve-form checkpoint replaces the timestep MLP. */
+int Checkpoint::finish_minimaxh3() {
+    static const char* const kPre[] = {
+        "model.diffusion_model.", "diffusion_model.", "",
+        "transformer.model.diffusion_model.", "transformer.diffusion_model.", "transformer."
+    };
+    for (const char* p : kPre) {
+        const std::string pre = p;
+        if (!find(pre + "condition_proj.weight") ||
+            !find(pre + "blocks.0.attn.qkv_proj.weight") ||
+            !find(pre + "video_patch_proj.weight"))
+            continue;
+        meta_.set("minimaxh3.transformer_layout", "comfy");
+        meta_.set("minimaxh3.transformer_prefix", pre);
+        if (const SrcTensor* tab = find(pre + "adaln_t_table")) {
+            if (tab->shape.size() != 2 || tab->shape[0] < 2 || tab->shape[1] <= 0) {
+                RAD_ERR("%s: '%s' is not a 2-D [grid, width] curve table", path_.c_str(),
+                        tab->name.c_str());
+                return RAD_E_SHAPE;
+            }
+            meta_.set("transformer.adaln_curve_grid", std::to_string(tab->shape[0]));
+            meta_.set("transformer.time_embed_dim", std::to_string(tab->shape[1]));
+            RAD_INFO("minimaxh3: ComfyUI denoiser under '%s' (curve table [%lld, %lld])",
+                     pre.c_str(), (long long)tab->shape[0], (long long)tab->shape[1]);
+        } else {
+            RAD_INFO("minimaxh3: ComfyUI denoiser under '%s'", pre.c_str());
+        }
+        return RAD_OK;
+    }
     return RAD_OK;
 }
 
@@ -1393,6 +1518,18 @@ int Checkpoint::finish_kandinsky_sr() {
                 "transformer of 1 x 2 x 2 patches without visual conditioning)", dir_.c_str());
         return RAD_E_UNSUPPORTED;
     }
+    const bool flash = meta_.get("transformer.flash_layout") != nullptr;
+    if (flash) {
+        SrcTensor* bw = find_t("transformer.bridge.weight");
+        SrcTensor* bb = find_t("transformer.bridge_bias");
+        if (!bw || !bb || bw->shape.size() != 2 || bw->shape[0] != D || bw->shape[1] != D ||
+            bb->numel() != D) {
+            RAD_ERR("%s: Kandinsky ImageSR Flash requires transformer.bridge.weight [%lld, %lld] "
+                    "and transformer.bridge_bias [%lld]", dir_.c_str(), (long long)D,
+                    (long long)D, (long long)D);
+            return RAD_E_FORMAT;
+        }
+    }
     const int64_t n_baked = te->shape[0];
     std::vector<SrcTensor> add;
     auto owned = [&](const std::string& name, std::vector<int64_t> shape, std::vector<float> d) {
@@ -1467,8 +1604,9 @@ int Checkpoint::finish_kandinsky_sr() {
         m.rope_theta = 10000.0f;
         m.rope_scale = 1.0f;
     }
-    RAD_INFO("%s: Kandinsky ImageSR, %lld blocks of %lld, %lld baked timesteps, tiles of %lld "
-             "latents", dir_.c_str(), (long long)geti("transformer.num_visual_blocks", 50),
+    RAD_INFO("%s: Kandinsky ImageSR%s, %lld blocks of %lld, %lld baked timesteps, tiles of %lld "
+             "latents", dir_.c_str(), flash ? " Flash" : "",
+             (long long)geti("transformer.num_visual_blocks", 50),
              (long long)D, (long long)n_baked, (long long)lat);
     return RAD_OK;
 }
@@ -5018,6 +5156,7 @@ int Checkpoint::add_file(const std::string& path) {
     } else {
         RAD_TRY(add_shard(path));
     }
+    if (meta_.arch == "minimaxh3") RAD_TRY(finish_minimaxh3());
     meta_.finish();
     return RAD_OK;
 }
@@ -5084,6 +5223,7 @@ const SrcTensor* Checkpoint::slice(const SrcTensor& st, int index, const char* d
     v.shape.assign(st.shape.begin() + 1, st.shape.end());
     v.bytes     = st.bytes / n;
     v.data      = (const uint8_t*)st.data + (size_t)index * (size_t)v.bytes;
+    v.convrot_group = st.convrot_group;
     if (!st.loras.empty()) {
         v.loras = st.loras;
         const int64_t stride =
@@ -5127,10 +5267,18 @@ const SrcTensor* Checkpoint::rows(const SrcTensor& st, int64_t r0, int64_t n, co
     v.shape[0]  = n;
     v.bytes     = rb * n;
     v.data      = (const uint8_t*)st.data + (size_t)(r0 * rb);
+    v.convrot_group = st.convrot_group;
     if (!st.loras.empty()) {
         v.loras = st.loras;
         for (LoraPatch& lp : v.loras) lp.b_row_off += r0;
     }
+    sliced_.push_back(std::move(v));
+    return &sliced_.back();
+}
+
+const SrcTensor* Checkpoint::with_convrot(const SrcTensor& st, int32_t group) {
+    SrcTensor v = st;
+    v.convrot_group = group;
     sliced_.push_back(std::move(v));
     return &sliced_.back();
 }
@@ -5695,6 +5843,67 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
                             [](char c) { return c >= '0' && c <= '9'; }))
                 if ((sc = ck.find(n.substr(0, at) + ".weight_scale"))) shard_scaled = true;
         }
+        /* ComfyUI comfy_quant companion (`X.comfy_quant` UTF-8 JSON U8 tensor beside `X.weight`
+         * and `X.weight_scale`): int8_tensorwise, optionally with ConvRot grouped regular
+         * Hadamard rotation along K. Decoded to f32 on read so a recipe rule can quantise or cast
+         * it; never served raw. */
+        if (!sc && st) {
+            std::string base;
+            if (weight_base(s1.name, &base)) {
+                if (const SrcTensor* cq = ck.find(base + ".comfy_quant")) {
+                    if (st->rad_dtype != RAD_I8)
+                        return refuse(RAD_E_FORMAT, "'" + st->name + "' has a comfy_quant "
+                                                    "descriptor beside non-int8 data");
+                    if (cq->rad_dtype != RAD_U8 || !cq->data || cq->bytes <= 0)
+                        return refuse(RAD_E_FORMAT, "'" + cq->name + "' is not a U8 JSON "
+                                                    "descriptor");
+                    bool over = false, deep = false;
+                    const std::string raw(static_cast<const char*>(cq->data), (size_t)cq->bytes);
+                    const Json j = Json::parse_container(raw, &over, &deep);
+                    if (over || deep || j.is_discarded() || !j.is_object())
+                        return refuse(RAD_E_FORMAT, "'" + cq->name + "' is not a valid JSON object");
+                    const auto fit = j.find("format");
+                    if (fit == j.end() || !fit->is_string())
+                        return refuse(RAD_E_FORMAT, "'" + cq->name + "' names no format");
+                    const std::string fmt = fit->get<std::string>();
+                    if (fmt != "int8_tensorwise")
+                        return refuse(RAD_E_UNSUPPORTED, "'" + cq->name + "' uses comfy_quant "
+                                                         "format '" + fmt + "', which this reader "
+                                                         "does not decode (int8_tensorwise is "
+                                                         "supported)");
+                    bool convrot = false;
+                    if (const auto cit = j.find("convrot"); cit != j.end()) {
+                        if (!cit->is_boolean())
+                            return refuse(RAD_E_FORMAT, "'" + cq->name + "': convrot is not a bool");
+                        convrot = cit->get<bool>();
+                    }
+                    int32_t cg = 0;
+                    if (convrot) {
+                        int64_t gs = 256;
+                        if (const auto git = j.find("convrot_groupsize"); git != j.end()) {
+                            if (!git->is_number_integer())
+                                return refuse(RAD_E_FORMAT, "'" + cq->name + "': convrot_groupsize "
+                                                            "is not an integer");
+                            gs = git->get<int64_t>();
+                        }
+                        int64_t p = 4;
+                        while (p < gs && p <= (int64_t)INT32_MAX / 4) p *= 4;
+                        if (gs < 4 || p != gs)
+                            return refuse(RAD_E_FORMAT, "'" + cq->name + "': convrot_groupsize " +
+                                                        std::to_string(gs) + " is not a power of 4");
+                        if (st->shape.size() != 2 || st->shape[1] <= 0 || st->shape[1] % gs != 0)
+                            return refuse(RAD_E_SHAPE, "'" + st->name + "' columns do not divide "
+                                                       "by convrot_groupsize " + std::to_string(gs));
+                        cg = (int32_t)gs;
+                    }
+                    sc = ck.find(base + ".weight_scale");
+                    if (!sc)
+                        return refuse(RAD_E_FORMAT, "'" + st->name + "' has comfy_quant but no '" +
+                                                    base + ".weight_scale'");
+                    if (cg > 0) st = ck.with_convrot(*st, cg);
+                }
+            }
+        }
         /* A weight shipped in an imported form is read through that form's views. A row piece
          * of an NVFP4 import (e2m1 codes beside an f32 scale plane with one row a weight row, as
          * import_piece makes ModelOpt's and compressed-tensors' NVFP4) takes those rows of both
@@ -5775,6 +5984,8 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
                     sc = ck.rows(*sc, r0 / br, (nrows + br - 1) / br, name.c_str());
                 } else if (srows == whole_rows) {
                     sc = ck.rows(*sc, r0, nrows, name.c_str());
+                } else if (per_tensor_scale(*sc, whole_rows)) {
+                    /* A single scale covers every row slice as-is. */
                 } else {
                     return refuse(RAD_E_SHAPE, "'" + sc->name + "' has " + std::to_string(srows) +
                                                " rows for the " + std::to_string(whole_rows) +
@@ -6088,6 +6299,44 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
             set_enc("affine", dt, sdt, n_row || n_rowblk ? 1 : br,
                     n_row ? 0 : bc);
         }
+    } else if (dt == RAD_I8 && scaled) {
+        /* ComfyUI int8_tensorwise (with or without ConvRot): signed int8 codes beside a per-row
+         * ([N] or [N, 1]) or per-tensor float scale. Never served raw; ckpt_rows_f32 dequantises
+         * and un-rotates it for a recipe rule to quantise or cast. */
+        const uint32_t sdt = out->scales[0]->rad_dtype;
+        bool bad = sdt != RAD_F32 && sdt != RAD_BF16 && sdt != RAD_F16;
+        if (bad) out->why = "its int8 scale plane is not f32, bf16 or f16";
+        bool any_rot = false;
+        for (size_t k = 0; k < out->pieces.size() && !bad; ++k) {
+            const SrcTensor& pk = *out->pieces[k];
+            const SrcTensor& sk = *out->scales[k];
+            if (pk.convrot_group > 0) any_rot = true;
+            int64_t r = 0, c = 0;
+            rad_enc_view((uint32_t)pk.shape.size(), pk.shape.data(), &r, &c);
+            int64_t sr = 0, scl = 0;
+            rad_enc_view((uint32_t)sk.shape.size(), sk.shape.data(), &sr, &scl);
+            const bool one = per_tensor_scale(sk, r);
+            const bool row1 = sk.shape.size() == 1 && sk.shape[0] == r;
+            const bool row2 = sk.shape.size() >= 2 && sr == r && scl == 1;
+            if (sk.rad_dtype != sdt) {
+                bad = true;
+                out->why = "its int8 pieces' scale planes differ in dtype";
+            } else if (!(one || row1 || row2)) {
+                bad = true;
+                out->why = "'" + sk.name + "' is neither a per-row nor per-tensor scale of '" +
+                           pk.name + "'";
+            }
+        }
+        if (!bad && d != 0 && out->pieces.size() > 1) {
+            bad = true;
+            out->why = "its int8 pieces are joined along a column, across their scale planes";
+        }
+        if (!bad) {
+            set_enc("affine", RAD_I8, sdt, 1, 0);
+            out->why = std::string("it is ComfyUI int8_tensorwise") +
+                       (any_rot ? " (convrot)" : "") +
+                       ", which no kernel serves as stored; a recipe rule re-quantises or casts it";
+        }
     } else if (p0.ct_group) {
         /* CT-INT4: one group throughout, joined only along rows, as GPTQ. A symmetric weight's
          * codes become signed i4 (the offset removed at relayout); an asymmetric one keeps its u4
@@ -6356,6 +6605,29 @@ int walk_padded(const CkptWeight& w, int64_t pos, int64_t end, OnValid&& on_vali
     return RAD_OK;
 }
 
+/* Inverse (and forward: H4 is symmetric and orthogonal) of ComfyUI's ConvRot regular Hadamard
+ * transform over one g-element group (g a power of 4): Kronecker product of
+ *   1/2 * [[ 1,  1,  1, -1],
+ *          [ 1,  1, -1,  1],
+ *          [ 1, -1,  1,  1],
+ *          [-1,  1,  1,  1]]. */
+void convrot_hadamard_inplace(float* v, int64_t g) {
+    for (int64_t s = 1; s < g; s *= 4) {
+        for (int64_t b = 0; b < g; b += 4 * s) {
+            for (int64_t i = 0; i < s; ++i) {
+                const double a0 = v[b + i];
+                const double a1 = v[b + s + i];
+                const double a2 = v[b + 2 * s + i];
+                const double a3 = v[b + 3 * s + i];
+                v[b + i]         = (float)(0.5 * ( a0 + a1 + a2 - a3));
+                v[b + s + i]     = (float)(0.5 * ( a0 + a1 - a2 + a3));
+                v[b + 2 * s + i] = (float)(0.5 * ( a0 - a1 + a2 + a3));
+                v[b + 3 * s + i] = (float)(0.5 * (-a0 + a1 + a2 + a3));
+            }
+        }
+    }
+}
+
 }  /* namespace */
 
 int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::string* why) {
@@ -6479,6 +6751,27 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
                                      one ? 0 : ((r - base) / br) * sc + c / bc);
                     out[(r - r0) * w.cols + c] *= lv;
                 }
+            base += pr;
+        }
+    }
+    /* Undo ComfyUI's ConvRot grouped regular Hadamard rotation along K per piece after scaling. */
+    {
+        int64_t base = 0;
+        for (size_t k = 0; k < w.pieces.size(); ++k) {
+            const SrcTensor& pk = *w.pieces[k];
+            int64_t pr = 0, pc = 0;
+            rad_enc_view((uint32_t)pk.shape.size(), pk.shape.data(), &pr, &pc);
+            if (pk.convrot_group > 0) {
+                const int64_t g = pk.convrot_group;
+                if (w.cols % g != 0)
+                    return refuse(RAD_E_SHAPE, "'" + pk.name + "' width does not divide by "
+                                               "convrot_groupsize " + std::to_string(g));
+                for (int64_t r = std::max(r0, base); r < std::min(r0 + nr, base + pr); ++r) {
+                    float* row = out + (r - r0) * w.cols;
+                    for (int64_t col = 0; col < w.cols; col += g)
+                        convrot_hadamard_inplace(row + col, g);
+                }
+            }
             base += pr;
         }
     }
@@ -6805,8 +7098,8 @@ int Checkpoint::qwen4exp_layouts() {
      * head k*R + r (R = Hv / Hk). The kernels pair value head hv with key head hv / R, the
      * release's grouped order, and nothing downstream reorders, so every value-indexed tensor is
      * regrouped here (before A_log is derived from ssm_a below): the value rows of attn_qkv and
-     * ssm_conv1d, the rows of attn_gate, ssm_alpha, ssm_beta, ssm_a and ssm_dt.bias, and the
-     * columns of ssm_out. A row is whole blocks in any ggml type, so the row moves are byte
+     * ssm_conv1d, the rows of attn_gate, ssm_alpha, ssm_beta, ssm_a and ssm_dt.bias (or the same
+     * rows of the fused attn_qkv_gate and ssm_beta_alpha), and the columns of ssm_out. A row is whole blocks in any ggml type, so the row moves are byte
      * moves; ssm_out's columns move only where a head's columns are whole blocks (Q8_0 and the
      * other 32-wide types at a 128-wide head), and a type whose block spans heads is refused
      * rather than re-quantised. */
@@ -6854,17 +7147,21 @@ int Checkpoint::qwen4exp_layouts() {
                 auto it = index_.find(name);
                 return it == index_.end() ? nullptr : &tensors_[it->second];
             };
-            /* The value rows: the last `inner` rows of a [rows, ...] tensor (all of them for the
-             * gate and the per-head vectors, where `inner` is hv rows of one value each). */
-            auto rows = [&](SrcTensor& t, int64_t vrows) -> int {
+            /* The value rows [first, first + vrows) of a [rows, ...] tensor; `rows` takes the last
+             * `vrows` (all of them for the gate and the per-head vectors, where `inner` is hv rows
+             * of one value each). */
+            auto rows_at = [&](SrcTensor& t, int64_t first, int64_t vrows) -> int {
                 const int64_t n = t.shape.empty() ? 0 : t.shape[0];
-                if (n < vrows || n <= 0 || t.bytes % n) {
-                    RAD_ERR("%s: %lld rows, but %lld value rows were expected", t.name.c_str(),
-                            (long long)n, (long long)vrows);
+                if (first < 0 || n < first + vrows || n <= 0 || t.bytes % n) {
+                    RAD_ERR("%s: %lld rows, but %lld value rows were expected from row %lld",
+                            t.name.c_str(), (long long)n, (long long)vrows, (long long)first);
                     return RAD_E_FORMAT;
                 }
                 const int64_t rb = t.bytes / n;
-                return regroup(t, 1, t.bytes, (n - vrows) * rb, vrows / hv * rb);
+                return regroup(t, 1, t.bytes, first * rb, vrows / hv * rb);
+            };
+            auto rows = [&](SrcTensor& t, int64_t vrows) -> int {
+                return rows_at(t, (t.shape.empty() ? 0 : t.shape[0]) - vrows, vrows);
             };
             for (int64_t l = 0; l < meta_.m.n_layers; ++l) {
                 const std::string p = fmt("blk.%lld.", (long long)l);
@@ -6874,12 +7171,62 @@ int Checkpoint::qwen4exp_layouts() {
                     if (SrcTensor* t = tensor(p + n)) RAD_TRY(rows(*t, inner));
                 for (const char* n : { "ssm_alpha.weight", "ssm_beta.weight", "ssm_a", "ssm_dt.bias" })
                     if (SrcTensor* t = tensor(p + n)) RAD_TRY(rows(*t, hv));
+                /* Newer files write the projections that read one input as one weight (llama.cpp's
+                 * conversion/qwen4exp.py, _SHARED_INPUT_MERGES), rows joined with each part tiled as
+                 * the separate tensor is: attn_qkv_gate is [q|k|v|z], so its value rows are the
+                 * inner before the last inner and the gate the last, and ssm_beta_alpha is
+                 * [beta|alpha], hv rows each. They are split into the separate tensors below. */
+                SrcTensor* qkvz = tensor(p + "attn_qkv_gate.weight");
+                SrcTensor* ba   = tensor(p + "ssm_beta_alpha.weight");
+                if (qkvz) {
+                    const int64_t n = qkvz->shape.empty() ? 0 : qkvz->shape[0];
+                    RAD_TRY(rows_at(*qkvz, n - 2 * inner, inner));
+                    RAD_TRY(rows_at(*qkvz, n - inner, inner));
+                }
+                if (ba) {
+                    if (ba->shape.empty() || ba->shape[0] != 2 * hv) {
+                        RAD_ERR("%s has %lld rows; [beta|alpha] is %lld", ba->name.c_str(),
+                                (long long)(ba->shape.empty() ? 0 : ba->shape[0]),
+                                (long long)(2 * hv));
+                        return RAD_E_FORMAT;
+                    }
+                    RAD_TRY(rows_at(*ba, 0, hv));
+                    RAD_TRY(rows_at(*ba, hv, hv));
+                }
                 /* ssm_out [n_embd, inner]: each row's head h is its columns [h*dv, (h+1)*dv). */
                 const GgufDtype* gd = out->rad_dtype != RAD_DT_INVALID ? nullptr
                                                                         : gguf_dtype(out->ggml);
                 const int64_t eb = out->rad_dtype != RAD_DT_INVALID
                                        ? (int64_t)rad_dtype_bits(out->rad_dtype) / 8 : 0;
                 const int64_t n = out->shape.size() == 2 ? out->shape[0] : 0;
+                if (n > 0 && out->shape[1] == inner && gd && gd->blck > 0 && dv % gd->blck != 0 &&
+                    inner % gd->blck == 0 && lq::ggml::dequant_of(out->ggml)) {
+                    /* A K-quant's 256-value block spans two 128-wide value heads, so a head's
+                     * columns cannot move as bytes. Decode each row exactly (llama.cpp's
+                     * dequantize_row, as a recipe reads the type), move the heads in f32, and let
+                     * the recipe's rule for the weight encode it, as for any f32 weight. */
+                    const int64_t rb = inner / gd->blck * (int64_t)gd->block_bytes;
+                    if (out->bytes != n * rb) {
+                        RAD_ERR("%s: %lld bytes are not %lld rows of %lld", out->name.c_str(),
+                                (long long)out->bytes, (long long)n, (long long)rb);
+                        return RAD_E_FORMAT;
+                    }
+                    std::vector<float> row((size_t)inner), grouped((size_t)(n * inner));
+                    for (int64_t r = 0; r < n; ++r) {
+                        RAD_TRY(ggml_rows_f32(out->ggml, (const uint8_t*)out->data + r * rb, inner,
+                                              row.data()));
+                        for (int64_t q = 0; q < hv; ++q)
+                            std::memcpy(grouped.data() + r * inner + P[(size_t)q] * dv,
+                                        row.data() + q * dv, (size_t)dv * sizeof(float));
+                    }
+                    out->owned     = std::move(grouped);
+                    out->data      = out->owned.data();
+                    out->bytes     = (int64_t)(out->owned.size() * sizeof(float));
+                    out->ggml      = 0;
+                    out->rad_dtype = RAD_F32;
+                    out->owned_raw.clear();
+                    continue;
+                }
                 if (n <= 0 || out->shape[1] != inner || (!gd && eb <= 0) ||
                     (gd && (gd->blck <= 0 || dv % gd->blck))) {
                     RAD_ERR("%s is %s; its value heads (%lld columns each) are not whole blocks, so "
@@ -6891,6 +7238,84 @@ int Checkpoint::qwen4exp_layouts() {
                 }
                 const int64_t head = gd ? dv / gd->blck * (int64_t)gd->block_bytes : dv * eb;
                 RAD_TRY(regroup(*out, n, out->bytes / n, 0, head));
+            }
+        }
+    }
+
+    /* Newer llama.cpp files fuse what reads one input into one weight: attn_qkv_gate (the delta
+     * net's [q|k|v] and its gate z), ssm_beta_alpha ([beta|alpha]) and each connection's
+     * hc_{attn,ffn}_down_inject ([down|inject], `low_rank` and `hc_count` rows). The plugin reads
+     * them under the separate names an older file spells, so each is cut at its row boundary into
+     * those: the first part keeps the fused tensor's place, the second is a copy of its rows. Rows
+     * are whole blocks in any ggml type, so the cut is a byte split and the type is unchanged. A
+     * layer that spells a part and the fused weight both is refused. */
+    {
+        int64_t lowrank = 0, hc = 0;
+        gguf_.get_i64("qwen4exp.hyper_connection.low_rank", &lowrank);
+        gguf_.get_i64("qwen4exp.hyper_connection.count", &hc);
+        int64_t hv = 0, inner = 0;
+        gguf_.get_i64("qwen4exp.ssm.time_step_rank", &hv);
+        gguf_.get_i64("qwen4exp.ssm.inner_size", &inner);
+        /* `fused` into `first`, its first `first_rows` rows, and `second`, the rest. */
+        auto split = [&](const std::string& fused, int64_t first_rows, const std::string& first,
+                         const std::string& second) -> int {
+            auto it = index_.find(fused);
+            if (it == index_.end()) return RAD_OK;
+            if (index_.count(first) || index_.count(second)) {
+                RAD_ERR("qwen4exp: %s is spelled beside %s or %s", fused.c_str(), first.c_str(),
+                        second.c_str());
+                return RAD_E_FORMAT;
+            }
+            const size_t at = it->second;
+            const int64_t n = tensors_[at].shape.empty() ? 0 : tensors_[at].shape[0];
+            if (first_rows <= 0 || first_rows >= n || tensors_[at].bytes % n) {
+                RAD_ERR("%s has %lld rows, which do not split at row %lld into %s and %s",
+                        fused.c_str(), (long long)n, (long long)first_rows, first.c_str(),
+                        second.c_str());
+                return RAD_E_FORMAT;
+            }
+            const int64_t rb = tensors_[at].bytes / n;
+            SrcTensor s;
+            s.name      = second;
+            s.ggml      = tensors_[at].ggml;
+            s.rad_dtype = tensors_[at].rad_dtype;
+            s.shape     = tensors_[at].shape;
+            s.shape[0]  = n - first_rows;
+            s.bytes     = (n - first_rows) * rb;
+            const uint8_t* from = (const uint8_t*)tensors_[at].data + first_rows * rb;
+            s.owned_raw.assign(from, from + s.bytes);
+            s.data      = s.owned_raw.data();
+            SrcTensor& f = tensors_[at];
+            f.name     = first;
+            f.shape[0] = first_rows;
+            f.bytes    = first_rows * rb;
+            index_.erase(fused);
+            index_.emplace(first, at);
+            index_.emplace(second, tensors_.size());
+            tensors_.push_back(std::move(s));
+            return RAD_OK;
+        };
+        for (int64_t l = 0; l < meta_.m.n_layers; ++l) {
+            const std::string p = fmt("blk.%lld.", (long long)l);
+            const std::string qkvz = p + "attn_qkv_gate.weight";
+            if (const auto it = index_.find(qkvz); it != index_.end() && inner > 0)
+                RAD_TRY(split(qkvz, tensors_[it->second].shape[0] - inner, p + "attn_qkv.weight",
+                              p + "attn_gate.weight"));
+            if (hv > 0)
+                RAD_TRY(split(p + "ssm_beta_alpha.weight", hv, p + "ssm_beta.weight",
+                              p + "ssm_alpha.weight"));
+            for (const char* c : { "attn", "ffn" }) {
+                const std::string f = p + "hc_" + c + "_down_inject.weight";
+                if (!index_.count(f)) continue;
+                const SrcTensor& t = tensors_[index_.at(f)];
+                if (lowrank <= 0 || hc <= 0 || t.shape.empty() || t.shape[0] != lowrank + hc) {
+                    RAD_ERR("%s has %lld rows; hyper_connection.low_rank %lld + count %lld is %lld",
+                            f.c_str(), (long long)(t.shape.empty() ? 0 : t.shape[0]),
+                            (long long)lowrank, (long long)hc, (long long)(lowrank + hc));
+                    return RAD_E_FORMAT;
+                }
+                RAD_TRY(split(f, lowrank, p + "hc_" + c + "_down.weight",
+                              p + "hc_" + c + "_inject.weight"));
             }
         }
     }

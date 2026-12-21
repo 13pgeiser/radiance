@@ -71,6 +71,15 @@ ffmpeg
   license: /usr/share/doc/ffmpeg/LICENSE.md, /usr/share/doc/ffmpeg/COPYING.LGPLv2.1
 EOF
   fi
+  if [ -f /opt/pdfium/VERSION ]; then
+    cat <<EOF
+
+pdfium (bblanchon/pdfium-binaries' build, unmodified; rad-pdf loads it)
+  source:  chromium/$(sed -n 's/^BUILD=//p' /opt/pdfium/VERSION), https://github.com/bblanchon/pdfium-binaries
+  files:   /opt/radiance/lib/libpdfium.so
+  license: /opt/radiance/share/doc/radiance/pdfium/
+EOF
+  fi
   for p in $(cut -d' ' -f1 "$W/owned" | sort -u); do
     files=$(grep "^$p " "$W/owned" | cut -d' ' -f2 | sort -u | tr '\n' ' ' | sed 's/ $//')
     lic=$(licfiles "$p")

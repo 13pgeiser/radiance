@@ -1504,6 +1504,96 @@ TEST(a_muse_clip_patchifies_and_is_stamped_as_the_reference_does) {
     CHECK_EQ(at, it->expand.size());
 }
 
+TEST(muse_15_video_compression_ratio_sizes_and_counts_tokens) {
+    const char* keys[] = { "vision_config.model_type", "vision_config.patch_size",
+                           "vision_config.patch_temporal", "vision_config.merge_size",
+                           "vision_config.video_compression_ratio",
+                           "image_token_id", "video_token_id",
+                           "processor.image_processor.max_image_tokens",
+                           "processor.video_processor.max_video_frame_tokens",
+                           "processor.video_processor.num_frames",
+                           "processor.video_processor.fps" };
+    const char* vals[] = { "muse_glimmer_vision", "14", "2", "2", "4", "200092", "200091",
+                           "4096", "256", "600", "2" };
+    RadModelMeta m = meta_kv(keys, vals);
+    VisionConfig c;
+    std::string why;
+    CHECK_OK(c.from_meta(m, &why));
+    CHECK(c.family == Family::MuseGlimmer);
+    CHECK_EQ(c.video_compression_ratio, 4);
+    CHECK_EQ(c.video_pool_factor(), 2);
+    CHECK_EQ(c.factor(), 28);
+    CHECK_EQ(c.video_factor(), 56);
+    CHECK_EQ(c.max_frame_rows, 256);
+    CHECK_EQ(c.max_frames, 600);
+
+    /* Invalid ratios are refused cleanly (including 64-bit values that wrap mod 2^32 to 4). */
+    vals[4] = "2";
+    VisionConfig bad_ns;
+    CHECK_EQ(bad_ns.from_meta(m, &why), RAD_E_INVAL);
+    vals[4] = "4294967300";
+    VisionConfig bad_wrap;
+    CHECK_EQ(bad_wrap.from_meta(m, &why), RAD_E_INVAL);
+    vals[4] = "9223372036854775807";
+    VisionConfig bad_max;
+    CHECK_EQ(bad_max.from_meta(m, &why), RAD_E_INVAL);
+    vals[4] = "9";
+    VisionConfig bad_us;
+    CHECK_EQ(bad_us.from_meta(m, &why), RAD_E_UNSUPPORTED);
+    vals[4] = "4";
+
+    /* Processor: images stay factor=28 (4 patches/row); video uses factor=56 (16 patches/row). */
+    c.tok_start = kGoldMuseTokStart;
+    c.tok_end = kGoldMuseTokEnd;
+    c.tok_video_start = kGoldMuseVidStart;
+    c.tok_video_end = kGoldMuseVidEnd;
+    c.tok_video_sep = kGoldMuseVidSep;
+    c.max_patches = 16384;
+    Processor p;
+    REQUIRE(p.init(c, [](const std::string& s) {
+                return std::vector<int32_t>((size_t)s.size(), 7);
+            }) >= 0);
+
+    std::shared_ptr<Item> img;
+    CHECK_OK(p.image_from(frame(0, 112, 168), &img, &why));
+    REQUIRE(img != nullptr);
+    CHECK_EQ(img->grid_h, 8);
+    CHECK_EQ(img->grid_w, 12);
+    CHECK_EQ(img->rows_h, 4);
+    CHECK_EQ(img->rows_w, 6);
+    CHECK_EQ(img->seg_rows, 24);
+    CHECK_EQ(img->n_rows(), (int64_t)24);
+
+    Video v;
+    v.info.n_frames = 4;
+    v.info.fps = 2.0;
+    v.info.h = 112;
+    v.info.w = 168;
+    v.index = { 0, 1, 2, 3 };
+    for (int i = 0; i < 4; ++i) v.frames.push_back(frame(i, 112, 168));
+    std::shared_ptr<Item> vid;
+    CHECK_OK(p.video_from(v, &vid, &why));
+    REQUIRE(vid != nullptr);
+    CHECK_EQ(vid->grid_t, 2);
+    CHECK_EQ(vid->grid_h, 8);
+    CHECK_EQ(vid->grid_w, 12);
+    CHECK_EQ(vid->rows_h, 2);
+    CHECK_EQ(vid->rows_w, 3);
+    CHECK_EQ(vid->seg_rows, 6);
+    CHECK_EQ(vid->n_rows(), (int64_t)12);
+    int64_t vid_toks = 0;
+    for (int32_t t : vid->expand) if (t == 200091) ++vid_toks;
+    CHECK_EQ(vid_toks, (int64_t)12);
+
+    /* VisionConfig::check refuses zero max_frame_rows or unsupported ratio after CLI overrides. */
+    VisionConfig bad_rows = c;
+    bad_rows.max_frame_rows = 0;
+    CHECK_EQ(bad_rows.check(&why), RAD_E_INVAL);
+    VisionConfig bad_ratio = c;
+    bad_ratio.video_compression_ratio = 2;
+    CHECK_EQ(bad_ratio.check(&why), RAD_E_INVAL);
+}
+
 /* ================================================================== Pillow's arithmetic
  *
  * imaging_golden.h: Image.resize(LANCZOS) of an RGBA splitmix picture at sizes that shrink, grow,
@@ -1714,6 +1804,53 @@ TEST(a_picture_over_the_pixel_limit_is_refused_from_its_header) {
     why.clear();
     CHECK_EQ(decode_image(huge.data(), huge.size(), int64_t(1) << 26, &f, &why), RAD_E_INVAL);
     CHECK(!why.empty());
+}
+
+/* A DQT-first JPEG (no JFIF/EXIF APP header) carrying 0x47 sync bytes every 188 bytes must not
+ * be misprobed as MPEG-TS during filename-less AVIO image decoding. */
+TEST(a_dqt_first_jpeg_with_mpegts_sync_bytes_decodes_as_jpeg) {
+    if (!decoder_available()) SKIP("no media decoder in this build");
+    const std::vector<uint8_t> px = pixels(2, 48, 64, 3);
+    std::vector<uint8_t> jpg;
+    std::string why;
+    REQUIRE_EQ(encode_image(px.data(), 64, 48, 3, "jpeg", 90, &jpg, &why), RAD_OK);
+    REQUIRE(jpg.size() > 4 && jpg[0] == 0xff && jpg[1] == 0xd8);
+
+    /* Strip leading APPn markers so DQT (FF DB) comes right after SOI, then append a COM (FF FE)
+     * segment filled with 20x 188-byte 0x47 MPEG-TS sync patterns. */
+    size_t pos = 2;
+    while (pos + 4 <= jpg.size() && jpg[pos] == 0xff && (jpg[pos + 1] & 0xf0) == 0xe0) {
+        const size_t seg_len = ((size_t)jpg[pos + 2] << 8) | jpg[pos + 3];
+        if (seg_len < 2 || pos + 2 + seg_len > jpg.size()) break;
+        pos += 2 + seg_len;
+    }
+    std::vector<uint8_t> crafted;
+    crafted.push_back(0xff);
+    crafted.push_back(0xd8);
+    /* Copy the first segment (DQT) if present before injecting COM, so FF D8 FF DB leads. */
+    if (pos + 4 <= jpg.size() && jpg[pos] == 0xff && jpg[pos + 1] == 0xdb) {
+        const size_t dqt_len = ((size_t)jpg[pos + 2] << 8) | jpg[pos + 3];
+        if (dqt_len >= 2 && pos + 2 + dqt_len <= jpg.size()) {
+            crafted.insert(crafted.end(), jpg.begin() + (ptrdiff_t)pos,
+                           jpg.begin() + (ptrdiff_t)(pos + 2 + dqt_len));
+            pos += 2 + dqt_len;
+        }
+    }
+    const size_t payload_len = 20 * 188;
+    const size_t com_len = payload_len + 2;
+    crafted.push_back(0xff);
+    crafted.push_back(0xfe);
+    crafted.push_back((uint8_t)(com_len >> 8));
+    crafted.push_back((uint8_t)(com_len & 0xff));
+    for (size_t i = 0; i < payload_len; ++i)
+        crafted.push_back((i % 188 == 0) ? 0x47 : 0x11);
+    crafted.insert(crafted.end(), jpg.begin() + (ptrdiff_t)pos, jpg.end());
+
+    Frame f;
+    why.clear();
+    CHECK_EQ(decode_image(crafted.data(), crafted.size(), 64 * 48, &f, &why), RAD_OK);
+    CHECK_EQ(f.w, 64);
+    CHECK_EQ(f.h, 48);
 }
 
 TEST(a_video_over_the_pixel_limit_is_refused_before_a_frame_is_decoded) {

@@ -71,10 +71,17 @@ struct ParkSpec {
      * Full, except that a one-step model (an embedding program) whose cards lack the room for all
      * of it serves at once with its weights read in place until free memory takes them (§7.5). */
     enum class Restore { Auto, Full, Live };
+    /* Its container-backed weights: left on the drive (Container, the default: the park unmaps
+     * them and the restore reads them again and lays them out), or copied to host memory while
+     * the host budget has room past the park's other copies (Ram: the park copies them over the
+     * link, the restore copies them back, and the copy is kept for the next park; copies that do
+     * not fit, or that host room is later wanted for, fall back to the container). */
+    enum class Weights { Container, Ram };
     Vram    vram     = Vram::None;
     int64_t vram_mib = 0;          /* with Vram::Mib: the head of the first-use order kept */
     Ram     ram      = Ram::Allowed;
     Restore restore  = Restore::Auto;
+    Weights weights  = Weights::Container;
 
     bool operator==(const ParkSpec&) const = default;
 };
@@ -159,9 +166,13 @@ struct FleetConfig {
      * host-headroom-mib and the floor plus what loads in flight will pin. */
     int64_t     host_floor_mib = kDefaultHostFloorMib;
     std::string disk_tier;
-    /* memory.pinned-numa-node: the NUMA node GPU-accessible pinned host memory prefers in place
-     * of the node nearest each card (dev_pinned_numa_node); -1, the default, names none. */
+    /* memory.pinned-numa-node: the NUMA node GPU-accessible pinned host memory prefers (or binds
+     * to when pinned-numa-policy is bind) in place of the node nearest each card
+     * (dev_pinned_numa_node); -1, the default, names none. */
     int         pinned_numa_node = -1;
+    /* memory.pinned-numa-policy: false = prefer (MPOL_PREFERRED, default), true = bind
+     * (MPOL_BIND, forces local page-cache reclaim instead of remote-socket spill). */
+    bool        pinned_numa_bind = false;
     /* memory.keep-sweep-buffers: whether to retain the ~1.5 GiB pinned weight-loader sweep
      * staging pool (`g_sweep_kept`) between model loads for faster hot-swapping. Unset
      * (`std::nullopt`, default): enabled when the fleet declares more than one model, disabled

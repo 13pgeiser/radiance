@@ -371,7 +371,7 @@ void r4d_ar_oneshot_4rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
                                 long inp, long out, long n_elem, long dtype, long rank,
                                 long stream, long nblocks, long nthreads, long drain, long acq,
-                                long pub, long gate, long gate_ctr);
+                                long pub, long gate, long gate_ctr, long chain = 0);
 // The two wide releases' extra pair at four ranks: `gate` is the engine's link word (0 when this
 // launch holds nothing -- the host mailbox, a recorded pass, or a width the row does not release),
 // `gate_ctr` the block counter beside the sequence counters (r4d_ar_seq.h). The 3- and 8-rank
@@ -399,7 +399,8 @@ void r4d_ar_oneshot_8rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long peer_flags5, long peer_flags6, long my_scratch,
                                 long my_flags, long seq_ctrs, long slot_stride16, long inp,
                                 long out, long n_elem, long dtype, long rank, long stream,
-                                long nblocks, long nthreads, long drain, long acq, long pub);
+                                long nblocks, long nthreads, long drain, long acq, long pub,
+                                long chain = 0);
 // r4d_ar_hc_write at four ranks: the 4-rank exact one-shot of `y` [M][n] bf16, in place, with
 // hc_write as its epilogue, byte-identical to that all-reduce then hc_write. Buffers, peer order,
 // flag values and slots match r4d_ar_oneshot_4rank_exact, so the two (and the two-shots) may share
@@ -845,6 +846,25 @@ int  r4d_ar_rmsnorm_had_quant_i8g_4rank(long peer_scratch0, long peer_scratch1, 
                                         int rank, long stream, int nblocks, int drain, int acq,
                                         int pub, long gate, long gate_ctr, int group = 256,
                                         int chain = 0);
+int  r4d_ar_rmsnorm_post_had_quant_i8g_2rank(long peer_scratch, long my_scratch, long peer_flags,
+                                             long my_flags, long seq_ctrs, long slot_stride16,
+                                             long x, long res, long w, long wp, long y, long q,
+                                             long s, int M, int n, float eps, float post_eps,
+                                             float wadd, int w_f32, int r_ld, int y_ld, int q_ld,
+                                             int s_ld, long stream, int nblocks, int nthreads,
+                                             int drain, int acq, long stage = 0, int group = 256,
+                                             int chain = 0);
+int  r4d_ar_rmsnorm_post_had_quant_i8g_4rank(long peer_scratch0, long peer_scratch1,
+                                             long peer_scratch2, long peer_flags0,
+                                             long peer_flags1, long peer_flags2, long my_scratch,
+                                             long my_flags, long seq_ctrs, long slot_stride16,
+                                             long x, long res, long w, long wp, long y, long q,
+                                             long s, int M, int n, float eps, float post_eps,
+                                             float wadd, int w_f32, int r_ld, int y_ld, int q_ld,
+                                             int s_ld, int rank, long stream, int nblocks,
+                                             int drain, int acq, int pub, long gate, long gate_ctr,
+                                             long tail_ctr, int tail_nbt, int group = 256,
+                                             int chain = 0, int sp = 0);
 // And with no quantiser (ar_rmsnorm): the reduction, the residual add and the norm into `y`
 // (required), bf16 only, the exact wire only, no post-norm. `chain`: the chained form at the decode
 // width (1024 threads), as r4d_ar_rmsnorm_had_quant_i8g's.
@@ -898,6 +918,13 @@ int  r4d_ar_mhc_pcn_4rank(long peer_scratch0, long peer_scratch1, long peer_scra
 // The same at three ranks (two peers): the fold is the three-rank one-shot's, ascending rank.
 int  r4d_ar_mhc_pcn_3rank(long peer_scratch0, long peer_scratch1, long peer_flags0,
                           long peer_flags1, long my_scratch, long my_flags, long seq_ctrs,
+                          long slot_stride16, long x, long h, long hp, long post, long ptp,
+                          long comb, long cbp, long out, long op, long pre, long pp, long pst,
+                          long xc, long xc_ld, long w, int w_f32, long y, long y_ld, int M, int n,
+                          int hc, float eps, float wadd, float mult, int rank, long stream,
+                          int nblocks, int drain, int acq, int pub, long gate, long gate_ctr,
+                          long tail_ctr, int tail_nbt, int chain);
+int r4d_ar_mhc_pcn_6rank(const long* ps, const long* pf, long my_scratch, long my_flags, long seq_ctrs,
                           long slot_stride16, long x, long h, long hp, long post, long ptp,
                           long comb, long cbp, long out, long op, long pre, long pp, long pst,
                           long xc, long xc_ld, long w, int w_f32, long y, long y_ld, int M, int n,

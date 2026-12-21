@@ -1,4 +1,5 @@
 #include "http.h"
+#include "transport_scope.h"
 #include "rad_internal.h"
 #include "text/tokenizer.h"
 
@@ -483,6 +484,7 @@ private:
             jobs_.pop_front();
             --free_;
             lk.unlock();
+            ds41vision::Connection socket_scope;
             fn();
             lk.lock();
             ++free_;

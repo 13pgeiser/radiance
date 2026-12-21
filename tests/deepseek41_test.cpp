@@ -435,6 +435,79 @@ TEST(ds41_split_index_preserves_run_ownership_and_gather_order) {
     }
 }
 
+TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
+    struct Env {
+        const char* key = "RADIANCE_DS41_EXPERT_RATES";
+        bool existed = std::getenv(key) != nullptr;
+        std::string old = existed ? std::getenv(key) : "";
+        ~Env() { if (existed) setenv(key, old.c_str(), 1); else unsetenv(key); }
+    } env;
+    /* Automatic detection from checkpoint metadata (env var unset). */
+    unsetenv(env.key);
+    auto trellis = [](int bits) {
+        RadEncoding e{};
+        rad_enc_copy_str(e.scheme, "trellis");
+        rad_enc_add_plane(&e, "codes", bits == 1 ? RAD_U1 : bits == 2 ? RAD_U2 : RAD_U3, 1, 1);
+        rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+        const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1 << (bits == 3 ? 16 : 15), 1);
+        e.plane[t].block[0] = 512;
+        rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+        rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+        rad_enc_copy_str(e.transform, "fwht128");
+        return e;
+    };
+    for (int world : { 2, 4, 6 })
+    for (bool mx : { false, true }) for (int rank = 0; rank < world; ++rank) {
+        Ds41Meta dm(2, false, true);
+        dm.meta.n_expert = 72;
+        for (size_t i = 0; i < dm.k.size(); ++i) {
+            if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "72";
+            if (dm.k[i] == "deepseek41.expert_feed_forward_length") dm.vp[i] = "2304";
+        }
+        RadBuildCtx c = ds41_ctx(RAD_F8E4M3, rank, world);
+        c.max_spec = 3;
+        RadBuilder b;
+        b.kv_block = 2;
+        if (mx) {
+            const auto e = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+            b.encs.emplace_back("blk.3.ffn_gate_up_exps", e);
+            b.encs.emplace_back("blk.3.ffn_down_exps", e);
+        }
+        for (int i = 0; i < 72; ++i)
+            b.encs.emplace_back("_exps." + std::to_string(i) + ".weight", trellis(1 + i % 3));
+        b.encs.emplace_back("shexp.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128));
+        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+        const auto& m = *deepseek41::models[rank];
+        REQUIRE(m.dsp.on);
+        for (const auto* layer : { &m.layers[0], &m.dsp.st[0] }) {
+            const auto& moe = layer->moe;
+            if (mx && layer == &m.dsp.st[0]) {
+                CHECK(layer->expert_order.empty());
+                CHECK(moe.op_hq != 0);
+                CHECK(moe.gq_exp.op_quant != 0);
+                CHECK_EQ(moe.gin_g, rad::arch::RAD_MX_GROUP);
+                continue;
+            }
+            REQUIRE_EQ(layer->expert_order.size(), (size_t)72);
+            for (rad_weight h : {moe.glm_router.projection, moe.glm_router.correction}) {
+                REQUIRE(h && h <= b.weights.size());
+                CHECK(b.weights[h - 1].row_order == layer->expert_order);
+            }
+            REQUIRE_EQ(moe.cohorts.size(), (size_t)3);
+            CHECK(moe.op_hq != 0);
+            CHECK(moe.gq_exp.op_quant != 0);
+            const int per = 72 / world;
+            const int per_rate = per / 3;
+            for (int i = 0; i < per; ++i) {
+                const int id = (layer == &m.dsp.st[0])
+                    ? per * rank + 3 * (i % per_rate) + i / per_rate
+                    : 3 * (rank * per_rate + (i % per_rate)) + i / per_rate;
+                CHECK_EQ(moe.gid(i), id);
+            }
+        }
+    }
+}
+
 /* The core compares a sizing declare's ops with the real declare's: the same op at every index, and
  * the same fixed parameters (a capacity -- qsa_work's work -- may only be no larger). At a deep
  * context the indexer scores a step in several runs, one index_score op each; a smaller max_tok must
@@ -579,6 +652,8 @@ TEST(ds41_dspark_fuses_only_resolved_chains_and_preserves_all_rows) {
                 RadBuilder b;
                 b.kv_block = 2;
                 ds41_encs(b);
+                /* Exercise the mhc_collapse_rmsnorm fallback when mhc_post_collapse_rmsnorm is absent. */
+                b.undeclared.insert("mhc_post_collapse_rmsnorm");
                 for (int i = 0; i < 3; ++i) {
                     if (mask == 8) b.refuse.insert(names[i]);
                     else if (!(mask & (1 << i))) b.undeclared.insert(names[i]);
@@ -641,6 +716,343 @@ TEST(ds41_dspark_fuses_only_resolved_chains_and_preserves_all_rows) {
                 }
             }
         }
+    }
+}
+
+TEST(ds41_quantised_heads_use_gemm_weight_planes_and_return_fp32_logits) {
+    Ds41Meta dm(2, false, true, 3, false, 3, 5);
+    dm.meta.n_vocab = 129280;
+    for (int group : { 128, 256 }) for (int rank = 0; rank < 6; ++rank) {
+        auto c = ds41_ctx(RAD_BF16, rank, 6);
+        c.max_spec = 5;
+        c.max_tok = 1024;
+        c.max_out_rows = 128;
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        const auto weight = group == 128 ? rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) : rad_enc_iq8r();
+        b.encs.emplace_back("output.weight", weight);
+        b.encs.emplace_back("dspark.fc.weight", weight);
+        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+        const auto& m = *deepseek41::models[rank];
+        const auto& d = m.dsp;
+        REQUIRE(d.on && d.head_cast && m.head_cast && m.wsc.count(m.head));
+        const auto& scale = b.weights[m.wsc.at(m.head) - 1];
+        const auto& codes = b.weights[m.head - 1];
+        CHECK_EQ(codes.d.dtype, (uint32_t)RAD_I8);
+        CHECK_EQ(scale.d.dtype, (uint32_t)(group == 128 ? RAD_BF16 : RAD_U8));
+        CHECK_EQ(scale.d.shape[1], group == 128 ? 2 : 256);
+        CHECK_EQ(std::string(scale.d.planes), group == 128 ? "scale" : "scale,scale.1");
+        CHECK_EQ(scale.span_lo, codes.span_lo);
+        CHECK_EQ(scale.span_hi, codes.span_hi);
+        CHECK_EQ(scale.span_lo, m.g.vocab_off);
+        CHECK_EQ(scale.span_hi, m.g.vocab_off + m.g.n_vocab);
+        CHECK_EQ(m.g.n_vocab, rank == 5 ? 21120 : 21632);
+        CHECK_EQ(b.bufs[m.head_bf16 - 1].d.shape[0], 128);
+        CHECK_EQ(b.bufs[d.head_bf16 - 1].d.shape[0], d.Q);
+        RadBuilder small;
+        small.kv_block = 2;
+        small.encs = b.encs;
+        c.max_tok = 64;
+        c.shape_probe = 1;
+        REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &c), RAD_OK);
+        CHECK_EQ(ops_differing(b, small, 64), 0);
+        REQUIRE_EQ(b.bufs.size(), small.bufs.size());
+        for (size_t j = 0; j < b.bufs.size(); ++j) {
+            CHECK_EQ(b.bufs[j].name, small.bufs[j].name);
+            CHECK(b.bufs[j].d.shape[0] >= small.bufs[j].d.shape[0]);
+        }
+        const auto trunk = kit(b, { 3 }, {});
+        const auto context = context_pass(b, *trunk);
+        const auto query = query_pass(b, 2, 5, 5);
+        const auto steps = run_passes(b, deepseek41::step, { trunk.get(), context.get(), query.get() }, rank, 6);
+        REQUIRE(steps_ok(steps));
+        for (int p : { 0, 1, 2 }) {
+            const auto& issues = steps[p]->issues;
+            const rad_op gemm = p == 0 ? m.head_op : p == 1 ? d.c_fc : d.head;
+            if (p == 1 && m.zero) { CHECK(issues.empty()); continue; }
+            const int64_t rows = p == 2 ? 10 : 3;
+            const int64_t k = p == 1 ? 512 : 256;
+            const auto w = p == 1 ? d.fc : m.head;
+            REQUIRE(m.qops.count(gemm));
+            const auto& wire = m.qops.at(gemm);
+            const auto* op = b.op_of(gemm);
+            REQUIRE(op && op->op == "gemm_nt_q");
+            CHECK_EQ(pint(op, "group"), group);
+            CHECK_EQ(pint(op, "K"), k);
+            CHECK_EQ(pint(op, "N"), p == 1 ? 256 : m.g.n_vocab);
+            CHECK_EQ(b.bufs[wire.codes - 1].d.shape[1], k);
+            CHECK_EQ(b.bufs[wire.scales - 1].d.shape[1], k / group);
+            CHECK(b.bufs[wire.codes - 1].d.shape[0] >= rows);
+            size_t i = 0;
+            while (i < issues.size() && issues[i].op != gemm) ++i;
+            REQUIRE(i > 0 && i < issues.size());
+            CHECK_EQ(issues[i - 1].op, wire.op);
+            CHECK_EQ(issues[i].n, rows);
+            const auto& args = issues[i].opd;
+            REQUIRE_EQ(args.size(), 7u);
+            CHECK_EQ(args[0].handle, wire.codes);
+            CHECK_EQ(args[1].handle, wire.scales);
+            CHECK_EQ(args[2].handle, w);
+            CHECK_EQ(args[3].handle, m.wsc.at(w));
+            CHECK_EQ(args[4].handle, p == 0 ? m.head_bf16 : p == 1 ? d.c : d.head_bf16);
+            if (p == 1) continue;
+            REQUIRE(i + 1 < issues.size());
+            const auto& cast = issues[i + 1];
+            CHECK_EQ(cast.op, p == 0 ? m.head_cast : d.head_cast);
+            CHECK_EQ(cast.n, rows);
+            CHECK_EQ(pstr(b.op_of(cast.op), "to"), "f32");
+            REQUIRE_EQ(cast.opd.size(), 2u);
+            CHECK_EQ(cast.opd[0].handle, args[4].handle);
+            CHECK_EQ(cast.opd[1].handle, p == 0 ? m.logits : d.logits);
+        }
+    }
+}
+
+TEST(ds41_quantised_grouped_output_writes_dense_tiles_then_copies_with_the_actual_stride) {
+    Ds41Meta dm(2, false, true);
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    b.encs.emplace_back("attn_output_a.", rad_enc_iq8r());
+    auto c = ds41_ctx(RAD_BF16, 0, 1);
+    c.max_spec = 3;
+    REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+    const auto& m = *deepseek41::models[0];
+    REQUIRE_EQ(m.gr, 2);
+    REQUIRE(m.oa_group && m.dsp.oa_group);
+    const auto trunk = kit(b, { 3 }, {});
+    const auto query = query_pass(b, 1, 3, 3);
+    auto steps = run_passes(b, deepseek41::step, { trunk.get(), query.get() });
+    REQUIRE(steps_ok(steps));
+    for (int pass : { 0, 1 }) {
+        const auto& ops = steps[pass]->issues;
+        const auto& layers = pass ? m.dsp.st : m.layers;
+        const auto group = pass ? m.dsp.oa_group : m.oa_group;
+        for (const auto& layer : layers) for (size_t j = 0; j < 2; ++j) {
+            size_t i = 0;
+            while (i < ops.size() && ops[i].op != layer.o_a[j]) ++i;
+            REQUIRE(i > 0 && i + 1 < ops.size());
+            CHECK_EQ(ops[i - 1].opd[0].offset, (int64_t)j * 1024);
+            CHECK_EQ(ops[i - 1].opd[0].cols, 1024);
+            CHECK_EQ(ops[i].opd[4].handle, group);
+            CHECK_EQ(ops[i].opd[4].cols, 0);
+            const auto& copy = ops[i + 1];
+            CHECK_EQ(copy.op, layer.o_a_copy[j]);
+            CHECK_EQ(copy.opd[0].handle, group);
+            CHECK_EQ(copy.opd[1].handle, pass ? m.dsp.oa : m.oa);
+            CHECK_EQ(copy.opd[1].offset, (int64_t)j * m.c.o_rank);
+            CHECK_EQ(copy.opd[1].cols, m.c.o_rank);
+        }
+    }
+}
+
+TEST(ds41_query_quantiser_reuse_obeys_input_rotation_group_and_intervening_writes) {
+    const auto plain = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    auto rot = plain;
+    rad_enc_copy_str(rot.transform, "fwht128");
+    for (int mode = 0; mode < 6; ++mode) {
+        /* Q-A and KV share a 256-wide input. A Q-B of the same width and group
+         * overwrites it in DSpark, where KV runs after Q-B. */
+        const bool same_width = mode == 1, indexed = mode == 2;
+        const bool unrotated = mode == 3, refused = mode == 4, wide = mode == 5;
+        Ds41Meta dm(2, false, true, 3, false, 3, 5);
+        for (size_t i = 0; i < dm.k.size(); ++i)
+            if (dm.k[i] == "deepseek41.attention.q_lora_rank")
+                dm.vp[i] = same_width || wide ? "256" : "128";
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        b.encs.emplace_back("attn_q_a.weight", rot);
+        b.encs.emplace_back("attn_kv.weight", unrotated ? plain : rot);
+        for (int l = 0; l < 6; ++l)
+            b.encs.emplace_back("blk." + std::to_string(l) + ".attn_q_b.weight", wide ? rad_enc_iq8r() : rot);
+        if (indexed) b.encs.emplace_back("indexer.attn_q_b.weight", rot);
+        if (refused) b.refuse.insert("rmsnorm_had_quant_i8g");
+        auto c = ds41_ctx(RAD_BF16, 0, 6);
+        c.max_spec = 5;
+        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+        const auto& m = *deepseek41::models[0];
+        const auto& d = m.dsp;
+        const auto trunk = kit(b, { 3 }, {});
+        const auto ctx = context_pass(b, *trunk);
+        const auto query = query_pass(b, 1, 5, 5);
+        const auto steps = run_passes(b, deepseek41::step, { trunk.get(), ctx.get(), query.get() }, 0, 6);
+        REQUIRE(steps_ok(steps));
+        const auto count = [&](int pass, rad_op op) {
+            int n = 0;
+            for (const auto& i : steps[pass]->issues) if (i.op == op) ++n;
+            return n;
+        };
+        REQUIRE(m.layers[1].i_score);
+        for (int pass : { 0, 2 }) {
+            const auto& layers = pass ? d.st : m.layers;
+            for (const auto& l : layers) {
+                const bool idx = indexed && l.i_score;
+                const bool fused = !idx && !refused;
+                CHECK_EQ(l.qb_f != 0, fused);
+                CHECK_EQ(l.reuse_kv, !unrotated && (!pass || !same_width));
+                CHECK_EQ(l.reuse_qb, idx);
+                CHECK_EQ(count(pass, l.q_an), fused ? 0 : 1);
+                CHECK_EQ(count(pass, m.qops.at(l.kv_g).op), l.reuse_kv ? 0 : 1);
+                CHECK_EQ(count(pass, m.qops.at(l.q_b).op), fused || idx ? 0 : 1);
+                if (fused) {
+                    CHECK_EQ(count(pass, l.qb_f), 1);
+                    CHECK_EQ(pint(b.op_of(l.qb_f), "group"), wide ? 256 : 128);
+                    for (const auto& issue : steps[pass]->issues) if (issue.op == l.qb_f) {
+                        REQUIRE_EQ(issue.opd.size(), 6u);
+                        CHECK_EQ(issue.opd[3].handle, m.qops.at(l.q_b).codes);
+                        CHECK_EQ(issue.opd[4].handle, m.qops.at(l.q_b).scales);
+                        CHECK_EQ(issue.opd[5].handle, pass ? d.qrn : m.qrn);
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; i < d.st.size(); ++i) {
+            CHECK_EQ(count(1, d.st[i].d_kv), 1);
+            CHECK_EQ(count(1, m.qops.at(d.st[i].d_kv).op), i == 0 ? 1 : 0);
+        }
+    }
+}
+
+namespace {
+struct Ds41Option {
+    const char* name;
+    bool set = std::getenv(name) != nullptr;
+    std::string old = set ? std::getenv(name) : "";
+    Ds41Option(const char* key, const char* value) : name(key) { setenv(name, value, 1); }
+    ~Ds41Option() { if (set) setenv(name, old.c_str(), 1); else unsetenv(name); }
+};
+}  /* namespace */
+
+TEST(ds41_dspark_couples_all_predictions_and_preserves_greedy_tokens) {
+    Ds41Option cand("RADIANCE_DS41_DSPARK_CAND", "32");
+    Ds41Option temp("RADIANCE_DS41_COUPLE_QTEMP", "0.7");
+    for (int world : { 1, 6 }) for (int rank = 0; rank < world; ++rank) {
+        Ds41Meta dm(2, false, true, 3, false, 3, 5);
+        auto c = ds41_ctx(RAD_F8E4M3, rank, world);
+        c.max_spec = 5;
+        c.draft_coupling = 1;
+        c.max_tok = 1024;
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+        const auto& d = deepseek41::models[rank]->dsp;
+        REQUIRE(d.propose && d.draws && d.state);
+        const auto& draw = b.bufs[d.draws - 1];
+        const auto& state = b.bufs[d.state - 1];
+        CHECK_EQ(draw.name, "mtp_couple_draws");
+        CHECK_EQ(state.name, "mtp_couple_state");
+        CHECK_EQ(draw.d.kind, RAD_BUF_PERSIST);
+        CHECK_EQ(state.d.kind, RAD_BUF_PERSIST);
+        CHECK_EQ(draw.d.dtype, (uint32_t)RAD_U32);
+        CHECK_EQ(state.d.dtype, (uint32_t)RAD_U32);
+        CHECK_EQ(draw.d.shape[0], c.max_seqs);
+        CHECK_EQ(draw.d.shape[1], (int64_t)RAD_MTP_COUPLE_DRAW_WORDS);
+        CHECK_EQ(state.d.shape[0], 5);
+        CHECK_EQ(state.d.shape[1], c.max_seqs);
+        CHECK_EQ(state.d.shape[2], (int64_t)RAD_MTP_COUPLE_STATE_WORDS);
+        CHECK_EQ(b.drafter.proposal_pitch, 5);
+        const auto* op = b.op_of(d.propose);
+        REQUIRE(op && op->op == "dflash_couple_propose");
+        CHECK_EQ(pint(op, "steps"), 5);
+        CHECK_EQ(pint(op, "anchor_stride"), 5);
+        CHECK_EQ(pint(op, "max_rounds"), 5);
+        CHECK_EQ(pint(op, "top_k"), 32);
+        CHECK_EQ(pint(op, "n_vocab"), dm.meta.n_vocab);
+        REQUIRE(param(op, "q_temp"));
+        CHECK_EQ(param(op, "q_temp")->dval, 0.7);
+
+        RadBuilder small;
+        small.kv_block = 2;
+        ds41_encs(small);
+        c.max_tok = 64;
+        c.shape_probe = 1;
+        REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &c), RAD_OK);
+        CHECK_EQ(ops_differing(b, small, 64), 0);
+        for (int rows : { 1, 2 }) {
+            auto query = query_pass(b, rows, 5, 5);
+            query->b.seq_ids = query->sidx.data();
+            const auto pass = run_passes(b, deepseek41::step, { query.get() }, rank, world);
+            REQUIRE(steps_ok(pass));
+            const auto& issued = pass[0]->issues;
+            REQUIRE(issued.size() >= 2);
+            CHECK_EQ(issued[issued.size() - 2].op, d.select);
+            const auto& proposal = issued.back();
+            CHECK_EQ(proposal.op, d.propose);
+            CHECK_EQ(proposal.n, rows);
+            REQUIRE_EQ(proposal.opd.size(), 10u);
+            const auto& args = proposal.opd;
+            CHECK_EQ(args[0].handle, d.cand_);
+            CHECK_EQ(args[0].rows, rows * 5);
+            CHECK_EQ(args[1].handle, d.unary);
+            CHECK_EQ(args[2].handle, 0u);
+            CHECK(args[3].raw == query->b.token_ids);
+            CHECK_EQ(args[4].handle, d.mk1);
+            CHECK_EQ(args[5].handle, d.mk2);
+            CHECK(args[6].raw == query->b.seq_ids);
+            CHECK_EQ(args[7].handle, d.draws);
+            CHECK_EQ(args[7].rows, rows);
+            CHECK_EQ(args[8].handle, d.tokens);
+            CHECK_EQ(args[8].rows, rows);
+            CHECK_EQ(args[9].handle, d.state);
+            for (const auto& layer : d.st) {
+                REQUIRE(layer.pcn_f && !layer.post_a && !layer.cn_f);
+                auto index = [&](rad_op h) {
+                    size_t n = 0;
+                    while (n < issued.size() && issued[n].op != h) ++n;
+                    return n;
+                };
+                const size_t post = index(layer.pcn_f), mix = index(layer.mix_f);
+                REQUIRE(post < mix && mix < index(layer.post_f));
+                CHECK_EQ(issued[post].n, 5 * rows);
+                CHECK_EQ(issued[mix].n, 5 * rows);
+                REQUIRE_EQ(issued[post].opd.size(), 9u);
+                CHECK_EQ(issued[post].opd[2].handle, d.post);
+                CHECK_EQ(issued[post].opd[3].handle, d.comb);
+                CHECK_EQ(issued[post].opd[4].handle, d.h1);
+                CHECK_EQ(issued[post].opd[5].handle, d.pre_a);
+                CHECK_EQ(issued[post].opd[8].handle, d.act.x);
+            }
+        }
+        auto short_query = query_pass(b, 1, 5, 3);
+        short_query->b.seq_ids = short_query->sidx.data();
+        const auto bad = run_passes(b, deepseek41::step, { short_query.get() }, rank, world);
+        CHECK(!bad[0]->step_fail.empty());
+        CHECK(bad[0]->issues.empty());
+    }
+}
+
+TEST(ds41_dspark_coupling_fails_closed_but_missing_post_fusion_is_optional) {
+    Ds41Meta dm(2, false, true);
+    auto c = ds41_ctx(RAD_BF16, 0, 3);
+    c.max_spec = 3;
+    c.draft_coupling = 1;
+    for (int mode = 0; mode < 4; ++mode) {
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        if (mode == 0) b.undeclared.insert("dflash_couple_propose");
+        if (mode == 1) b.refuse.insert("dflash_couple_propose");
+        if (mode == 2) b.refuse.insert("mhc_post_collapse_rmsnorm");
+        c.dspark_walk = mode == 3;
+        if (mode == 2) {
+            REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+            const auto& layer = deepseek41::models[0]->dsp.st.front();
+            CHECK(layer.post_a && (layer.cn_f || (layer.col_f && layer.norm_f)) && !layer.pcn_f);
+        } else CHECK_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_E_UNSUPPORTED);
+    }
+    c.dspark_walk = 0;
+    for (const auto& p : { std::make_pair("RADIANCE_DS41_COUPLE_QTEMP", "nan"),
+                           std::make_pair("RADIANCE_DS41_COUPLE_QTEMP", "0"),
+                           std::make_pair("RADIANCE_DS41_DSPARK_CAND", "17"),
+                           std::make_pair("RADIANCE_DS41_DSPARK_CAND", "34") }) {
+        Ds41Option bad(p.first, p.second);
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        CHECK_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_E_INVAL);
     }
 }
 
@@ -865,6 +1277,28 @@ TEST(ds41_moe_ar_out_rows_overrides_ar_wide_write_rows) {
             const int want_fused = inside ? (n_fused_a + n_fused_f) : 0;
             CHECK_EQ(count_issued(ops, fused), want_fused);
             CHECK_EQ(count_issued(ops, "all_reduce"), 9 - want_fused);
+        }
+    }
+}
+
+TEST(ds41_exact_tp6_fuses_both_reductions_on_every_rank_only_for_short_steps) {
+    for (int rank = 0; rank < 6; ++rank) {
+        for (bool exact : {false, true}) {
+            Ds41Meta dm(2, false, false, 4);
+            RadBuilder b;
+            b.kv_block = 2;
+            ds41_encs(b);
+            auto ctx = ds41_ctx(RAD_BF16, rank, 6);
+            ctx.tp_wire_lossy = !exact;
+            REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &ctx), RAD_OK);
+            for (int rows : {1, 32, 33}) {
+                auto batch = kit(b, {}, {rows}, 0);
+                auto passes = run_passes(b, deepseek41::step, {batch.get()}, rank, 6);
+                REQUIRE(steps_ok(passes));
+                auto ops = issued_ops(b, *passes[0]);
+                CHECK_EQ(count_issued(ops, "ar_mhc_post_collapse_rmsnorm"),
+                         exact && rows <= 32 ? 7 : 0);
+            }
         }
     }
 }
@@ -1125,4 +1559,219 @@ TEST(ds41_vision_patch_weight_declares_column_pad_to_multiple_of_eight) {
     CHECK_EQ(patch_w->d.rank, (uint32_t)2);
     CHECK_EQ(patch_w->d.shape[0], (int64_t)1024);
     CHECK_EQ(patch_w->d.shape[1], (int64_t)592);
+}
+
+namespace {
+struct RouteRun {
+    RadBuilder b;
+    rad::arch::GlmRouter router;
+    RadBatch batch{};
+    RadCtx ctx;
+    int rc;
+    RouteRun(int rank, int rows, int world = 4, int experts = 384, int top_k = 6,
+             int n_embd = 5120, const char* score = "sqrtsoftplus") {
+        using namespace rad::arch;
+        Names nm("");
+        Geom g{};
+        g.world = world;
+        g.rank = rank;
+        g.wire_exact = 1;
+        g.n_embd = n_embd;
+        g.max_tok = rows;
+        GlmRouter::Config cfg{};
+        cfg.score = score;
+        cfg.experts = experts;
+        cfg.top_k = top_k;
+        cfg.rows = rows;
+        GlmRouter::Wire w{};
+        w.input = decl_b(&b, "input", RAD_BF16, { rows, n_embd });
+        w.logits = decl_b(&b, "logits", RAD_F32, { rows, experts });
+        w.ids = decl_b(&b, "ids", RAD_I32, { rows, top_k });
+        w.weights = decl_b(&b, "weights", RAD_F32, { rows, top_k });
+        rc = router.declare(&b, nm, g, 3, "router", cfg, w,
+                            { "blk.3.ffn_gate_inp.weight", "blk.3.exp_probs_b.bias" });
+        batch.phase = RAD_PHASE_PREFILL;
+        batch.n_seq = 1;
+        batch.n_tok = rows;
+        ctx.b = &b;
+        ctx.batch = &batch;
+        ctx.world = world;
+        ctx.rank = rank;
+    }
+};
+} // namespace
+
+TEST(glm_router_row_split_declares_across_worlds_and_geometries) {
+    /* General across rank counts and router geometries: any world >= 2 with 2 * top_k < experts. */
+    for (const int world : { 2, 3, 4, 6, 8 }) {
+        for (int rows : { 1, 64, 256, 1024, 4096, 8192 }) {
+            RouteRun run(world - 1, rows, world, 384, 6, 5120, "sqrtsoftplus");
+            REQUIRE_EQ(run.rc, RAD_OK);
+            const auto& r = run.router;
+            REQUIRE(r.gather_ids && r.gather_weights);
+            const int pitch = std::min(rows, (int)rad::arch::GlmRouter::row_pitch(rows, world));
+            CHECK_EQ(run.b.bufs[r.row_ids - 1].d.shape[0], (int64_t)pitch * world);
+            CHECK_EQ(run.b.bufs[r.row_ids - 1].d.shape[1], (int64_t)6);
+            CHECK_EQ(run.b.bufs[r.row_weights - 1].d.shape[0], (int64_t)pitch * world);
+            CHECK_EQ(run.b.bufs[r.row_weights - 1].d.shape[1], (int64_t)6);
+            for (const auto op : { r.gather_ids, r.gather_weights }) {
+                const auto* p = param(run.b.op_of(op), "numel");
+                REQUIRE(p);
+                CHECK_EQ(p->ihi, (int64_t)pitch * 6);
+                const auto* wp = param(run.b.op_of(op), "world_size");
+                REQUIRE(wp);
+                CHECK_EQ(wp->ival, (int64_t)world);
+            }
+        }
+    }
+    /* Non-DeepSeek geometry (sigmoid router, 288 experts, top_k 8, hidden 4096) also declares. */
+    {
+        RouteRun glm(0, 4096, 4, 288, 8, 4096, nullptr);
+        REQUIRE_EQ(glm.rc, RAD_OK);
+        CHECK(glm.router.gather_ids && glm.router.gather_weights);
+    }
+    /* Single rank or tiny expert pool where gathering 2*top_k does not beat logits stays off. */
+    CHECK(!RouteRun(0, 8192, 1, 384, 6).router.gather_ids);
+    CHECK(!RouteRun(0, 8192, 4, 12, 6).router.gather_ids);
+}
+
+TEST(glm_router_row_split_joins_selected_rows_in_rank_order) {
+    using rad::arch::GlmRouter;
+    for (const int world : { 2, 3, 4, 6, 8 }) {
+        for (int n : { 1024, 1025, 1536, 4097, 8192 }) {
+            const int64_t pitch = GlmRouter::row_pitch(n, world);
+            REQUIRE(pitch % 8 == 0 && pitch * world >= n);
+            int64_t next = 0;
+            for (int rank = 0; rank < world; ++rank) {
+                RouteRun run(rank, 8192, world, 384, 6, 5120, "sqrtsoftplus");
+                REQUIRE_EQ(run.rc, RAD_OK);
+                run.batch.n_tok = n;
+                const auto& r = run.router;
+                r.step(&run.ctx, 0, n);
+                const auto& issued = run.ctx.issues;
+                const int64_t count = std::max<int64_t>(0, std::min(pitch, (int64_t)n - next));
+                REQUIRE(count > 0);
+                REQUIRE_EQ(issued.size(), count < pitch ? 8u : 6u);
+                size_t pos = 0;
+                if (count < pitch) {
+                    CHECK_EQ(issued[pos].op, r.zero_ids);
+                    CHECK_EQ(issued[pos].n, pitch);
+                    CHECK_EQ(issued[pos + 1].op, r.zero_weights);
+                    CHECK_EQ(issued[pos + 1].n, pitch);
+                    pos += 2;
+                }
+                CHECK_EQ(issued[pos].op, r.op_project);
+                CHECK_EQ(issued[pos].opd[0].offset, next * 5120);
+                CHECK_EQ(issued[pos].opd[0].rows, count);
+                CHECK_EQ(issued[pos + 1].op, r.op_select);
+                CHECK_EQ(issued[pos + 1].n, count);
+                CHECK_EQ(issued[pos + 2].op, r.gather_ids);
+                CHECK_EQ(issued[pos + 2].n, pitch * 6);
+                CHECK_EQ(issued[pos + 3].op, r.gather_weights);
+                CHECK_EQ(issued[pos + 3].n, pitch * 6);
+                CHECK_EQ(issued[pos + 4].op, r.copy_ids);
+                CHECK_EQ(issued[pos + 4].n, (int64_t)n);
+                CHECK_EQ(issued[pos + 5].op, r.copy_weights);
+                CHECK_EQ(issued[pos + 5].n, (int64_t)n);
+                next += count;
+            }
+            CHECK_EQ(next, (int64_t)n);
+        }
+    }
+    /* Below threshold (1023 rows) or non-zero offset falls back to column-split/replicated path. */
+    {
+        RouteRun run(0, 8192, 4);
+        REQUIRE_EQ(run.rc, RAD_OK);
+        run.router.step(&run.ctx, 0, 512);
+        for (const auto& is : run.ctx.issues) CHECK(is.op != run.router.gather_ids);
+    }
+    {
+        RouteRun run(0, 8192, 4);
+        REQUIRE_EQ(run.rc, RAD_OK);
+        run.router.step(&run.ctx, 16, 1024, 16);
+        for (const auto& is : run.ctx.issues) CHECK(is.op != run.router.gather_ids);
+    }
+}
+
+/* At four ranks with fewer output groups than ranks (o_groups = 2, so ranks 2 and 3 are
+ * attention-zero), every rank must declare ar_pcn_a and hand the MoE all-reduce to it identically
+ * so the collective stays symmetric across all four ranks. */
+TEST(ds41_tp4_attention_zero_ranks_declare_fused_ar_pcn_a) {
+    Ds41Meta dm(2);
+    /* Four ranks require an even count of whole experts per rank (16 / 4 = 4). */
+    for (size_t i = 0; i < dm.k.size(); ++i)
+        if (dm.k[i] == "deepseek41.expert_count") dm.v[i] = "16";
+    dm.vp.clear();
+    for (size_t i = 0; i < dm.v.size(); ++i) dm.vp.push_back(dm.v[i].c_str());
+    dm.meta.kv_val = dm.vp.data();
+    dm.meta.n_expert = 16;
+    int ar_pcn_count[4] = {};
+    for (int rank = 0; rank < 4; ++rank) {
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        const RadBuildCtx build = ds41_ctx(RAD_BF16, rank, 4);
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        const auto& m = *deepseek41::models[rank];
+        CHECK_EQ(m.zero, rank >= 2);
+        CHECK_EQ(m.layers[0].ar_pcn_a, (rad_op)0);
+        CHECK(m.layers[1].ar_pcn_a != 0);
+        CHECK(m.layers[2].ar_pcn_a != 0);
+        CHECK(m.layers[0].moe.ar_out);
+        CHECK(m.layers[1].moe.ar_out);
+        for (const auto& o : b.ops)
+            if (o.op == "ar_mhc_post_collapse_rmsnorm") ++ar_pcn_count[rank];
+    }
+    CHECK_EQ(ar_pcn_count[0], 2);
+    CHECK_EQ(ar_pcn_count[1], 2);
+    CHECK_EQ(ar_pcn_count[2], 2);
+    CHECK_EQ(ar_pcn_count[3], 2);
+}
+
+/* When DSpark and the vision tower are both present, the vision tower's layer movement groups
+ * must start after every language layer and every DSpark draft stage. */
+TEST(ds41_vision_groups_follow_dspark_stages) {
+    Ds41Meta dm(2, false, /*dspark=*/true, /*n_layer=*/3, /*engram=*/false, /*stages=*/2);
+    const std::pair<const char*, const char*> vkv[] = {
+        { "vision_config.hidden_size", "1024" },
+        { "vision_config.num_attention_heads", "16" },
+        { "vision_config.intermediate_size", "2816" },
+        { "vision_config.num_hidden_layers", "2" },
+        { "vision_config.patch_size", "14" },
+        { "vision_config.downsample_ratio", "3" },
+        { "vision_config.rope_theta", "10000" },
+    };
+    for (const auto& e : vkv) { dm.k.push_back(e.first); dm.v.push_back(e.second); }
+    dm.kp.clear();
+    dm.vp.clear();
+    for (size_t i = 0; i < dm.k.size(); ++i) {
+        dm.kp.push_back(dm.k[i].c_str());
+        dm.vp.push_back(dm.v[i].c_str());
+    }
+    dm.meta.n_kv = (int)dm.kp.size();
+    dm.meta.kv_key = dm.kp.data();
+    dm.meta.kv_val = dm.vp.data();
+
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+    build.max_spec = 3;
+    build.max_enc_patches = 81;
+    int rc = RAD_OK;
+    const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+    if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+    REQUIRE_EQ(rc, RAD_OK);
+
+    int vis_blk0_grp = -1;
+    int vis_blk1_grp = -1;
+    for (const auto& w : b.weights) {
+        if (w.name == "v.blk.0.qkv.weight") vis_blk0_grp = w.d.group.layer;
+        if (w.name == "v.blk.1.qkv.weight") vis_blk1_grp = w.d.group.layer;
+    }
+    CHECK_EQ(vis_blk0_grp, 5);
+    CHECK_EQ(vis_blk1_grp, 6);
 }

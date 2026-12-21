@@ -2094,7 +2094,7 @@ extern "C" int r4d_ar_wres_write_read_had_quant_i8g(
         const int nw_row = A.n >> 8;
         const bool ch_r = (chain != 0);
         int rpar_d = (nw_row > 12) ? 1
-                   : (nw_row >= 8) ? ((max_rpb >= 2 && (!ch_r || nb * nw_row * 2 <= 384)) ? 2 : 1)
+                   : (nw_row >= 8) ? (max_rpb >= 2 ? 2 : 1)
                                    : (8 / nw_row);
         if (rpar_d > max_rpb) rpar_d = max_rpb;
         if (rpar_d < 1) rpar_d = 1;

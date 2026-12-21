@@ -2115,6 +2115,22 @@ TEST(the_stage_ranges_leave_out_blocks_no_table_of_the_step_names) {
     CHECK_EQ(h[1].bytes, 600 * bb);
 }
 
+/* When the run count exceeds kStageMaxRuns with tied gap lengths at the threshold, only the exact
+ * number of tied gaps needed to reach kStageMaxRuns are closed rather than collapsing all ties. */
+TEST(kvstream_runs_tie_cut_closes_only_needed_gaps) {
+    const int64_t bb = 1024;
+    const int n = rad::kStageMaxRuns + 1;   /* 257 isolated blocks, 256 equal gaps of 17 */
+    std::vector<int32_t> ids;
+    ids.reserve((size_t)n);
+    for (int i = 0; i < n; ++i) ids.push_back(i * (int)(rad::kStageGapBlocks + 2));
+    std::vector<rad::KVStageRun> r;
+    rad::kvstream_runs({ &ids }, bb, &r);
+    REQUIRE_EQ((int)r.size(), rad::kStageMaxRuns);
+    int64_t total_blocks = 0;
+    for (const auto& x : r) total_blocks += x.bytes / bb;
+    CHECK_EQ(total_blocks, (int64_t)(n + rad::kStageGapBlocks + 1));
+}
+
 /* A streamed group's prefill pool is ONE layer deep and every layer of the group addresses it.
  *
  * Above `qsa_exact_to` one prefill launch selects 70-100% of the live history (docs/KV-STREAMING.md

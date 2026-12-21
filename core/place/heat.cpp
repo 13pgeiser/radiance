@@ -78,8 +78,10 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     std::vector<std::vector<int32_t>> by_expert((size_t)n_layer_);
     std::vector<std::vector<int32_t>> other((size_t)n_layer_ + 1);
     int64_t movable = 0;
+    has_ssd_ = false;
     for (size_t u = 0; u < n; ++u) {
         const MoveUnit& mu = plan.units[u];
+        if (mu.tier == Tier::SSD) has_ssd_ = true;
         tier_[u] = mu.tier;
         tier_pub_.set(u, (uint8_t)mu.tier);
         layer_of_[u] = mu.layer;
@@ -235,7 +237,7 @@ void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert,
      * earlier still. */
     prefetch(counts, n);
 
-    if (prefill) {
+    if (prefill && has_ssd_) {
         int32_t routed = 0, resident = 0;
         int64_t miss = 0;
         for (int32_t j = 0; j < n; ++j) {

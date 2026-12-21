@@ -13,6 +13,7 @@
  *
  * Exits non-zero on any difference, so it can gate a change.
  */
+#include "text/gguf.h"
 #include "text/tokenizer.h"
 #include "tokref.h"
 #include "iface.h"
@@ -33,7 +34,9 @@ void usage() {
     std::printf(
         "rad-tokcheck -- compare the tokeniser against its reference encoder and HuggingFace\n"
         "\n"
-        "usage: rad-tokcheck [options] <tokenizer.json> <corpus-file>...\n"
+        "usage: rad-tokcheck [options] <tokenizer.json | model.gguf> <corpus-file>...\n"
+        "\n"
+        "  A .gguf is read for its vocab alone (tokenizer.ggml.*), as rad-convert reads it.\n"
         "\n"
         "  --hf-dir DIR    compare against HuggingFace ids in DIR/<corpus basename>.ids\n"
         "                  (little-endian int32, encode(text, add_special_tokens=False))\n"
@@ -158,7 +161,13 @@ int main(int argc, char** argv) {
 
     log_set_level(Log::Warn);
     VocabBuild vb;
-    if (parse_tokenizer_json(args[0].c_str(), vb) < 0) return 1;
+    const bool gguf = args[0].size() > 5 && args[0].compare(args[0].size() - 5, 5, ".gguf") == 0;
+    if (gguf) {
+        GgufFile g;
+        if (g.open(args[0].c_str()) < 0 || vocab_from_gguf(g, vb) < 0) return 1;
+    } else if (parse_tokenizer_json(args[0].c_str(), vb) < 0) {
+        return 1;
+    }
     auto vocab = std::make_shared<Vocab>();
     const auto l0 = Clock::now();
     if (vocab->load(std::move(vb)) < 0) return 1;

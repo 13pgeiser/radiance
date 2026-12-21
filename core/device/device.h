@@ -533,10 +533,21 @@ extern std::atomic<int64_t> dev_stuck_exit_ms;
  * disarms: the phase the flag exempts is only the engine's first. */
 extern std::atomic<bool> dev_engine_ready;
 
-/* The NUMA node GPU-accessible pinned host memory prefers, -1 for the node nearest each card.
- * Set from `memory.pinned-numa-node` before serving (the fleet validates the number); the AQL
- * backend reads it wherever it pins. A reload moves only what it pins after. */
+/* The NUMA node GPU-accessible pinned host memory prefers or binds to, -1 for the node nearest
+ * each card. Set from `memory.pinned-numa-node` and `memory.pinned-numa-policy` before serving;
+ * the AQL backend reads them wherever it pins. A reload moves only what it pins after. */
 extern std::atomic<int> dev_pinned_numa_node;
+extern std::atomic<bool> dev_pinned_numa_bind;
+
+/* Residency summary of pinned host ranges recorded by the device backend (0/empty on host). */
+struct PinnedNumaStats {
+    int     target_node   = -1;
+    int     spilled_node  = -1;
+    int64_t total_bytes   = 0;
+    int64_t spilled_bytes = 0;
+    int     mbind_errno   = 0;
+};
+PinnedNumaStats dev_pinned_numa_stats();
 
 /* Longest run of dispatches a played tape leaves unordered. Of any kTapeOverlapRun + 1
  * consecutive packets on a queue one carries the barrier bit, so a launched packet still proves
@@ -728,6 +739,12 @@ struct PageOut {
     std::string dir;
     /* The elastic ranges (the KV cache) are dropped, not copied. */
     bool        discard_elastic = false;
+    /* Host memory, within host_budget, that sealed chunks of an allocation its owner refills
+     * (dev_page_refilled) may take as host copies instead of leaving with an unmap: the restore
+     * then copies them back over the link and hands nothing to the owner, and the copy is kept
+     * for the next park, which leaves by a swap. A chunk past it, or whose host memory cannot be
+     * had, leaves with an unmap as before. 0, the default, copies none of them. */
+    int64_t     refill_budget = 0;
 };
 struct PageResult {
     std::map<int, int64_t> freed;   /* bytes unmapped on each card */

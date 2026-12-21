@@ -283,8 +283,7 @@ static void gemm_w2a8_nt_emit(long a, long ascale, long wq, long ws, long asum, 
   const uint32_t wpb = (uint32_t)(WV * SK);
   const size_t smem = (SK > 1) ? (size_t)ncols * SK * 256 * sizeof(float) : 0u;
   if (smem > 64 * 1024) throw std::runtime_error("r4d gemm_w2a8_nt: WV*NPW*SK too large");
-  const bool do_chain = chain && (uint64_t)gx_raw * gy <= (smem > 32768u ? 64u : 128u) &&
-                        (uint64_t)gx_raw * gy * wpb <= 384u;
+  const bool do_chain = chain && r4d_chain_rows_ok(M);
   const uint32_t gx = do_chain ? gx_raw : r4d_cliff_rows(gx_raw, gy, wpb);
   dim3 grid(gx, gy), block(WV * SK * WAVE32);
   auto Ap = (const signed char*)a;

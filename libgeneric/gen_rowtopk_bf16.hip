@@ -705,7 +705,7 @@ __global__ __launch_bounds__(GEN_TOPK_WAVE) void r4dchain_rowtopk_merge(
 }
 
 
-enum { T_X = 0, T_IDX, T_VAL, T_PAIRS };
+enum { T_X = 0, T_IDX, T_VAL, T_PAIRS, T_IDS };
 
 static int topk_params(const RadArgs* a,
                        const RadTensor** x, const RadTensor** idx, const RadTensor** val,
@@ -792,6 +792,8 @@ extern "C" int gen_rad_rowtopk(const RadArgs* a, RadStream stream) {
     const RadTensor* pairs = gen_opt(a, T_PAIRS);
     const long long off = gen_geti_or(a, "vocab_off", 0);
     if (off < 0) return GEN_NO(RAD_E_SHAPE);
+    /* An `ids` table (a shortlist head) is the f32 form's: its heads write f32 logits. */
+    if (gen_opt(a, T_IDS)) return GEN_NO(RAD_E_UNSUPPORTED);
     if (pairs) {
         if (pairs->dtype != RAD_F32 || !gen_contig(pairs)) return GEN_NO(RAD_E_STRIDE);
         if (gen_numel(pairs) < M * R * 2) return GEN_NO(RAD_E_SHAPE);
@@ -808,6 +810,33 @@ extern "C" int gen_rad_rowtopk(const RadArgs* a, RadStream stream) {
  *
  * The R largest of the all-gathered per-rank candidate sets. No variants and no scratch: one wave
  * per row over world_size * R pairs, so its cost is its launch; it only has to be exact. */
+// Up to eight shards of eight candidates span at most two slots in each lane.
+// Keep the original wave rounds, including the simultaneous retirement
+// of identical winners held by multiple lanes on duplicate-id inputs.
+template <class CH>
+__global__ __launch_bounds__(32) void dsp8_merge(unsigned count, const float* __restrict__ G,
+                                                 float* __restrict__ OV, int* __restrict__ OI) {
+    if (CH::on) gen_chain_wait_vec();
+    const unsigned lane = threadIdx.x;
+    unsigned long long t[2] = {0ull, 0ull};
+    for (unsigned i = lane; i < count; i += 32) {
+        int id;
+        __builtin_memcpy(&id, G + 2 * i, sizeof(int));
+        if (id >= 0) tk_insert<2>(t, tk_key_f32(G[2 * i + 1], (unsigned)id));
+    }
+    unsigned long long out = 0ull;
+#pragma unroll
+    for (unsigned i = 0; i < 8; i++) {
+        const auto k = tk_round<2>(t);
+        if (i == lane) out = k;
+    }
+    if (lane < 8) {
+        OI[lane] = out ? tk_idx(out) : -1;
+        OV[lane] = out ? tk_val(out) : -INFINITY;
+    }
+    if (CH::on) gen_chain_done();
+}
+
 extern "C" int gen_rad_rowtopk_merge(const RadArgs* a, RadStream s) {
     const RadTensor* g   = gen_opt(a, 0);
     const RadTensor* idx = gen_opt(a, 1);
@@ -829,6 +858,9 @@ extern "C" int gen_rad_rowtopk_merge(const RadArgs* a, RadStream s) {
 
     /* R <= PT2 makes the merge exact for any candidates (one lane can hold the whole answer). */
     const bool ch = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
+    if (M == 1 && W <= 8 && R == 8 && idx->dtype == RAD_I32 && val->dtype == RAD_F32)
+        return GEN_EMIT(s, (ch ? dsp8_merge<r4dchain> : dsp8_merge<GenUnchained>), dim3(1), dim3(32), 0,
+                        unsigned(W * R), (const float*)g->data, (float*)val->data, (int*)idx->data);
     return GEN_EMIT(s, (ch ? r4dchain_rowtopk_merge : gen_rowtopk_merge_kernel), dim3((unsigned)M),
                     dim3(GEN_TOPK_WAVE), 0, (const float*)g->data, (float*)val->data,
                     (int*)idx->data, (int)R, (int)(W * R));
@@ -860,6 +892,99 @@ __device__ __forceinline__ unsigned long long tk_key_f32z(float v, unsigned idx)
   if ((u << 1) == 0u) u = 0u;                       // -0 orders as +0, as a float compare sees it
   u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
   return ((unsigned long long)u << 32) | (unsigned)(0xFFFFFFFFu - idx);
+}
+
+// Single-sequence Markov proposal top-8. The key, scratch, id,
+// padding, and signed-zero behavior are shared with gen_rowtopk_f32_*.
+using dsp8_key = unsigned long long;
+
+template <int MASK, int DIR> __device__ __forceinline__ dsp8_key dsp8_pair(dsp8_key x, unsigned lane) {
+    const auto other = gen_xor_lane_u64<MASK>(x);
+    return ((lane & DIR) == 0) == (x >= other) ? x : other;
+}
+
+__device__ __forceinline__ dsp8_key dsp8_halve(dsp8_key x, unsigned lane) {
+    x = dsp8_pair<4, 4>(x, lane);
+    x = dsp8_pair<2, 2>(x, lane);
+    return dsp8_pair<1, 1>(x, lane);
+}
+
+// Each 8-lane group is sorted descending. Compare to the reversed
+// neighboring group and keep the larger half. The survivors form a
+// bitonic sequence and the three compare-exchanges restore the order.
+// The second half holds the same eight winners after the bitonic merge.
+__device__ __forceinline__ dsp8_key dsp8_merge32(dsp8_key x, unsigned lane) {
+    x = dsp8_halve(tk_xor_max<15>(x), lane);
+    return dsp8_halve(tk_xor_max<23>(x), lane);
+}
+
+__device__ __forceinline__ dsp8_key dsp8_sort32(dsp8_key x, unsigned lane) {
+    x = dsp8_pair<1, 1>(x, lane);
+    x = dsp8_pair<3, 2>(x, lane);
+    x = dsp8_pair<1, 1>(x, lane);
+    x = dsp8_pair<7, 4>(x, lane);
+    x = dsp8_pair<2, 2>(x, lane);
+    x = dsp8_pair<1, 1>(x, lane);
+    return dsp8_merge32(x, lane);
+}
+
+// Eight waves each have eight sorted winners in lanes [0,7]. Return the
+// block's sorted top eight in wave zero. One barrier, 512 bytes of LDS.
+__device__ __forceinline__ dsp8_key dsp8_block(dsp8_key x, unsigned lane, dsp8_key* partial) {
+    if (lane < 8) partial[(threadIdx.x >> 5) * 8 + lane] = x;
+    __syncthreads();
+    if (threadIdx.x >= 32) return 0ull;
+    auto lo = dsp8_merge32(partial[lane], lane);
+    auto hi = dsp8_merge32(partial[lane + 32], lane);
+    return dsp8_halve(tk_xor_max<15>((lane & 8) ? hi : lo), lane);
+}
+
+__global__ __launch_bounds__(256) void dsp8_s1(const float* __restrict__ X, dsp8_key* __restrict__ P,
+                                               int n) {
+    __shared__ dsp8_key partial[64];
+    const unsigned lane = threadIdx.x & 31;
+    const unsigned base = blockIdx.x * 1024 + threadIdx.x;
+    dsp8_key keys[4];
+#pragma unroll
+    for (unsigned i = 0; i < 4; i++) {
+        unsigned col = base + i * 256;
+        keys[i] = col < (unsigned)n ? tk_key_f32z(X[col], col) : 0ull;
+    }
+#pragma unroll
+    for (unsigned i = 0; i < 4; i++)
+        keys[i] = dsp8_sort32(keys[i], lane);
+    auto x = (lane & 16) ? ((lane & 8) ? keys[3] : keys[2]) : ((lane & 8) ? keys[1] : keys[0]);
+    x = dsp8_block(dsp8_merge32(x, lane), lane, partial);
+    if (threadIdx.x < 8) P[blockIdx.x * 8 + lane] = x;
+}
+
+__global__ __launch_bounds__(256) void dsp8_s2(const dsp8_key* __restrict__ P,
+                                               const float* __restrict__ X, int count, int off,
+                                               int* __restrict__ OI, float* __restrict__ OV,
+                                               float* __restrict__ OP) {
+    __shared__ dsp8_key partial[64];
+    const unsigned lane = threadIdx.x & 31;
+    const auto key = threadIdx.x < (unsigned)count ? P[threadIdx.x] : 0ull;
+    auto winners = dsp8_merge32(key, lane);
+    // Wider shards have up to 512 tile winners. Both halves contain
+    // complete groups of eight, with empty groups padded by zero.
+    if (count > 256) {
+        unsigned i = threadIdx.x + 256;
+        auto other = dsp8_merge32(i < (unsigned)count ? P[i] : 0ull, lane);
+        winners = dsp8_halve(tk_xor_max<15>((lane & 8) ? other : winners), lane);
+    }
+    const auto w = dsp8_block(winners, lane, partial);
+    if (threadIdx.x < 8) {
+        // Eligible shards have >=8 columns. Read the original word,
+        // preserving the sign of zero and any NaN payload.
+        const int col = tk_idx(w);
+        const int id = col + off;
+        const float v = X[col];
+        OI[lane] = id;
+        OV[lane] = v;
+        __builtin_memcpy(OP + 2 * lane, &id, sizeof(int));
+        OP[2 * lane + 1] = v;
+    }
 }
 
 template <int PT>
@@ -924,7 +1049,7 @@ __global__ __launch_bounds__(GEN_TOPK_WAVE * GEN_TOPK_WPB) void gen_rowtopk_f32_
 __global__ __launch_bounds__(GEN_TOPK_WAVE) void gen_rowtopk_f32_stage2_kernel(
     const unsigned long long* __restrict__ P, const float* __restrict__ X, long long ld,
     float* __restrict__ OV, int* __restrict__ OI, float* __restrict__ OP, long long off, int R,
-    int n) {
+    int n, const int* __restrict__ IDS) {
   const int m = blockIdx.x;
   const int lane = threadIdx.x;
 
@@ -952,7 +1077,7 @@ __global__ __launch_bounds__(GEN_TOPK_WAVE) void gen_rowtopk_f32_stage2_kernel(
     // A zero key is an empty slot (the row has fewer than R columns), libref's id -1.
     const int   col = a ? tk_idx(a) : -1;
     const float v   = a ? X[(size_t)m * (size_t)ld + col] : -INFINITY;
-    const int   id  = a ? (int)((long long)col + off) : -1;
+    const int   id  = !a ? -1 : IDS ? IDS[col] : (int)((long long)col + off);
     OV[(size_t)m * R + lane] = v;
     OI[(size_t)m * R + lane] = id;
     if (OP) {
@@ -1011,11 +1136,25 @@ extern "C" int gen_rad_rowtopk_f32(const RadArgs* a, RadStream stream) {
     if (gen_numel(pairs) < M * R * 2) return GEN_NO(RAD_E_SHAPE);
   }
   const long long off = gen_geti_or(a, "vocab_off", 0);
+  /* `ids`: column c reports ids[c] (a shortlist head's token ids) in place of c + vocab_off. */
+  const RadTensor* ids = gen_opt(a, T_IDS);
+  if (ids && (ids->dtype != RAD_I32 || !gen_contig(ids) || gen_numel(ids) < N))
+    return GEN_NO(RAD_E_SHAPE);
 
   const int nch = (int)((N + GEN_TOPK_F32_CH - 1) / GEN_TOPK_F32_CH);
   const int64_t need = (int64_t)M * nch * R * (int64_t)sizeof(unsigned long long);
   if (!a->scratch || a->scratch_bytes < need) return GEN_NO(RAD_E_SCRATCH);
   unsigned long long* const part = (unsigned long long*)a->scratch;
+
+  if (M == 1 && R == 8 && pairs && N >= 8 && nch <= 64 && off >= 0 && off <= 0x7fffffffLL - (N - 1) &&
+      GEN_TOPK_F32_CH == 1024) {
+      rc = GEN_EMIT(stream, dsp8_s1, dim3((unsigned)nch), dim3(256), 0, (const float*)x->data, part,
+                    (int)N);
+      if (rc != RAD_OK) return rc;
+      return GEN_EMIT(stream, dsp8_s2, dim3(1), dim3(256), 0, (const unsigned long long*)part,
+                      (const float*)x->data, nch * 8, (int)off, (int*)idx->data, (float*)val->data,
+                      (float*)pairs->data);
+  }
 
   const int wpb = rowtopk_stage1_wpb((int)M, nch);
   const dim3 g1((unsigned)((nch + wpb - 1) / wpb), (unsigned)M);
@@ -1033,7 +1172,7 @@ extern "C" int gen_rad_rowtopk_f32(const RadArgs* a, RadStream stream) {
   return GEN_EMIT(stream, gen_rowtopk_f32_stage2_kernel, dim3((unsigned)M), dim3(GEN_TOPK_WAVE), 0,
                   (const unsigned long long*)part, (const float*)x->data, ld, (float*)val->data,
                   (int*)idx->data, pairs ? (float*)pairs->data : (float*)nullptr, off, (int)R,
-                  nch * (int)R);
+                  nch * (int)R, ids ? (const int*)ids->data : (const int*)nullptr);
 }
 
 // ============================================================== logit_rerank

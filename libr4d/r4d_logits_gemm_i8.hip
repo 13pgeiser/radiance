@@ -688,7 +688,7 @@ static int logits_gemm_8(long a, long wq, long c, int M, int K, int N, int a_ld,
                 while (fkb > 1u && (cols % (fkb * kBlock)) != 0u) fkb >>= 1;
                 const uint32_t per = kDenseWaves * 16u / 2u;
                 const uint32_t raw_b = std::min<uint32_t>(4096u, (rows + per - 1u) / per);
-                const bool ch_run = chain && raw_b * (uint32_t)kDenseWaves <= 384u && raw_b <= 128u;
+                const bool ch_run = chain && r4d_chain_rows_ok(Mc);
                 const uint32_t blocks = ch_run ? raw_b : r4d_cliff_rows(raw_b, 1u, (uint32_t)kDenseWaves);
                 const uint16_t* ac = (const uint16_t*)a + (size_t)m0 * a_ld;
                 float* cc = (float*)c + (size_t)m0 * c_ld;
@@ -709,7 +709,7 @@ static int logits_gemm_8(long a, long wq, long c, int M, int K, int N, int a_ld,
             while (fkb > 1u && (cols % (fkb * kBlock)) != 0u) fkb >>= 1;
             const uint32_t per = kDenseWaves * 16u;      /* weight rows a workgroup covers */
             const uint32_t raw_b = std::min<uint32_t>(4096u, (rows + per - 1u) / per);
-            const bool ch_run = chain && raw_b * (uint32_t)kDenseWaves <= 384u && raw_b <= 128u;
+            const bool ch_run = chain && r4d_chain_rows_ok(Mc);
             const uint32_t blocks = ch_run ? raw_b : r4d_cliff_rows(raw_b, 1u, (uint32_t)kDenseWaves);
             const uint16_t* ac = (const uint16_t*)a + (size_t)m0 * a_ld;
             float* cc = (float*)c + (size_t)m0 * c_ld;

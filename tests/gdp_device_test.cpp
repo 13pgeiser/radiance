@@ -10,7 +10,8 @@
  * decay logits past softplus's threshold and saturated betas. Both plugins are dlopen'd and rows
  * found by name, so the device answer is the one the engine would reach.
  *
- * Usage: gdp_device_test libr4d.so libref.so [--perf]. Exits 77 when no gfx12 card is visible.
+ * Usage: gdp_device_test libr4d.so libref.so [--perf]. Exits 77 when no gfx12 card is visible;
+ * libr3d.so in libr4d.so's place runs its rows of the same names on gfx110x.
  * --perf adds the timing table at NemoChonk's shapes (24 heads, TP1; 12, TP2; 40, Flash) and
  * libr4d's gdn_chunk_scan at the equivalent expanded-step count for comparison. */
 #include "rad_abi.h"
@@ -104,6 +105,7 @@ struct Case {
     int chunk_param = 64;
     bool perf = false;          /* a timing row, not a correctness one */
     bool anchor = false;        /* state_form anchor: columns 0..2 the anchor, 3..5 the records */
+    double lower_bound = 0.0;   /* < 0: Flash step-0 log-decay clamp */
 };
 
 struct Data {
@@ -203,6 +205,7 @@ int launch_gdp(const Case& c, const Data& d, const Bufs& b, Fn fn, RadStream str
     P.i("M", T); P.i("heads", H); P.i("head_k", K); P.i("head_v", V); P.i("householder", n);
     if (c.chunk) P.i("chunk", c.chunk_param);
     P.f("scale", 1.0 / std::sqrt((double)K)); P.f("l2_eps", 1e-6);
+    if (c.lower_bound < 0.0) P.f("lower_bound", c.lower_bound);
     if (!c.chunk) P.s("mode", "verify");
     if (c.anchor) P.s("state_form", "anchor");
     P.s("dtype", "bf16");
@@ -256,6 +259,7 @@ int launch_gdp_prefill(const Case& c, const Data& d, const Bufs& b, Fn fn) {
     Params P;
     P.i("M", T); P.i("heads", H); P.i("head_k", K); P.i("head_v", V); P.i("householder", n);
     P.f("scale", 1.0 / std::sqrt((double)K)); P.f("l2_eps", 1e-6);
+    if (c.lower_bound < 0.0) P.f("lower_bound", c.lower_bound);
     P.s("mode", "prefill"); P.s("dtype", "bf16");
     RadArgs a{};
     a.t = t; a.n_t = 13; a.p = P.p.data(); a.n_p = (int)P.p.size();
@@ -300,8 +304,9 @@ void check_case(const Case& c, const KernelPlugin& r4d, const KernelPlugin& ref,
         DevData dd(d);
         Scratch scr(c.chunk && f == 1 ? chunk_scratch_bytes(c, d, dk) : 0);
         if (c.chunk && f == 1 && !scr.p) {
-            std::printf("  %-70s the row asks for no scratch  FAIL\n", c.name);
-            ++g_fail;
+            /* A row without a split form (libcdna's walks the rows in one kernel) has nothing
+             * more to check here. */
+            std::printf("  %-70s the row asks for no scratch: one form only\n", c.name);
             continue;
         }
         const int drc = prefill_mode ? launch_gdp_prefill(c, d, dd.bufs(), dk->launch)
@@ -484,7 +489,13 @@ void check_fused_gate_norm_quant(const KernelPlugin& r4d, const KernelPlugin& re
             if (with_gate) P.f("norm_eps", norm_eps);
             RadArgs a{};
             a.t = t.data(); a.n_t = (int)t.size(); a.p = P.p.data(); a.n_p = (int)P.p.size();
-            return fn(&a, nullptr);
+            /* A row that asks for scratch gets it, as the engine would give it (libr3d's does). */
+            const int64_t sb = fn == dk->launch && dk->scratch ? dk->scratch(&a) : 0;
+            const Scratch scr(sb);
+            a.scratch = scr.p; a.scratch_bytes = sb;
+            const int rc = fn(&a, nullptr);
+            if (sb > 0) hipcheck(hipDeviceSynchronize(), "scratch sync");
+            return rc;
         };
 
         /* 1. Unfused device baseline: gdp_update(conv+ab) -> gdp_gate_norm_had_quant_i8g. */
@@ -600,7 +611,8 @@ void check_fused_gate_norm_quant(const KernelPlugin& r4d, const KernelPlugin& re
         }
         const double ey_ref = rel_l2_bf(r_y, fy1, nullptr);
         const double es_ref = rel_l2_f(r_st, fst1, nullptr);
-        const bool ok = u_rc1 == RAD_OK && u_rc2 == RAD_OK && f_rc1 == RAD_OK && f_rc2 == RAD_OK &&
+        const double ecs_ref = rel_l2_bf(r_cs, fcs1, nullptr);   /* raw inputs: bits move */
+        const bool ok = ecs_ref == 0.0 && u_rc1 == RAD_OK && u_rc2 == RAD_OK && f_rc1 == RAD_OK && f_rc2 == RAD_OK &&
                         r_rc == RAD_OK && es_dev == 0.0 && ecs_dev == 0.0 && max_bf_ulp <= 1 &&
                         max_q_diff <= 1 && max_s_rel < 1e-3 && repeat_exact && dead_ok &&
                         guards_ok && ey_ref < kOutTol && es_ref < kStateTol &&
@@ -835,6 +847,7 @@ int main(int argc, char** argv) {
     }
     { Case c{ "chunk: 12 heads (TP2), 3 sequences of 100, 64 and 333", true, { 100, 64, 333 } }; c.H = 12; cases.push_back(c); }
     { Case c{ "chunk: 40 heads (Flash), 200 tokens", true, { 200 } }; c.H = 40; cases.push_back(c); }
+    { Case c{ "chunk: 40 heads (Flash, lower_bound -20), 200 tokens", true, { 200 } }; c.H = 40; c.lower_bound = -20.0; cases.push_back(c); }
     { Case c{ "chunk: householder 2, head_v 32, 4 heads, 257 tokens", true, { 257 } }; c.H = 4; c.V = 32; c.n = 2; cases.push_back(c); }
     { Case c{ "chunk: householder 4, head_v 128, 3 heads, 130 tokens", true, { 130 } }; c.H = 3; c.V = 128; c.n = 4; cases.push_back(c); }
     { Case c{ "chunk: `chunk` 16 requested (blocks of 64 served), 150 tokens", true, { 150 } }; c.chunk_param = 16; cases.push_back(c); }
@@ -846,6 +859,8 @@ int main(int argc, char** argv) {
     { Case c{ "update: verify 4 candidates, num_accepted 1..4, 12 heads", false, { 4, 3, 4, 2 } };
       c.H = 12; c.width = 4; c.accepted = { 1, 2, 4, 3 }; cases.push_back(c); }
     { Case c{ "update: 40 heads (Flash), decode 8 sequences", false, std::vector<int>(8, 1) }; c.H = 40; cases.push_back(c); }
+    { Case c{ "update: 40 heads (Flash, lower_bound -20), verify 4 candidates", false, { 4, 3 } };
+      c.H = 40; c.width = 4; c.accepted = { 2, 1 }; c.lower_bound = -20.0; cases.push_back(c); }
     /* the anchor form (state_form anchor): one window, then cold, dead and ragged windows */
     { Case c{ "anchor: verify 4 candidates, num_accepted 1..4, 12 heads", false, { 4, 4, 4, 4 } };
       c.H = 12; c.width = 6; c.anchor = true; c.accepted = { 1, 2, 3, 4 }; cases.push_back(c); }
@@ -858,6 +873,8 @@ int main(int argc, char** argv) {
     { Case c{ "update: prefill mode, 2 sequences of 37 and 90 tokens", false, { 37, 90 } };
       check_case(c, r4d, ref, true); }
     { Case c{ "chunk vs update, 24 heads, 700 tokens", false, { 700 } }; check_chunk_vs_update(c, r4d); }
+    { Case c{ "chunk vs update, 40 heads (Flash, lower_bound -20), 257 tokens", false, { 257 } };
+      c.H = 40; c.lower_bound = -20.0; check_chunk_vs_update(c, r4d); }
     { Case c{ "anchor: two steps, windows of 4 then 2, 12 heads", false, { 4, 4, 4, 4 } };
       c.H = 12; c.width = 6; c.anchor = true; c.accepted = { 1, 2, 3, 4 }; check_anchor_two_steps(c, r4d, ref); }
     check_fused_gate_norm_quant(r4d, ref);

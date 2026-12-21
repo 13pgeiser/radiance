@@ -659,6 +659,8 @@ std::vector<Case> build_cases() {
         for (int kw : { 3, 4 })
             add("attn_na3d", { HI("M", 64), HI("head_dim", 64), HI("kt", 3), HI("kh", 3),
                                HI("kw", kw), HS("dtype", dt) });
+        add("attn_na3d", { HI("M", 64), HI("head_dim", 128), HI("kt", 1), HI("kh", 5),
+                           HI("kw", 5), HS("dtype", dt) });
     }
     /* Unlimited-OCR's SAM tower: windowed (padded, partial, exact, window 7) and global forms. */
     struct SamCase { int M, hd, nh, gh, gw, win, nseq; double sc; };
@@ -1659,7 +1661,7 @@ std::vector<Case> build_cases() {
         add("mhc_mix", { HI("M", 3), HI("n", 129), HI("hc", 4), HI("iterations", 20),
                          HF("eps", 1e-5), HF("hc_eps", 1e-6), HS("dtype", dt) });
         add("mhc_collapse", { HI("M", 3), HI("n", 129), HI("hc", 4), HS("dtype", dt) });
-        for (const char* score : { "sigmoid", "sqrtsoftplus", "softmax" })
+        for (const char* score : { "sigmoid", "sigmoid_logit", "sqrtsoftplus", "softmax" })
             add("router_scored_topk",
                 { HI("M", 5), HI("n_expert", 256), HI("top_k", 6), HI("norm", 1),
                   HF("route_scale", 1.5), HS("score", score), HS("dtype", dt) });

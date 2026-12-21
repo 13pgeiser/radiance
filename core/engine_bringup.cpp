@@ -1679,9 +1679,11 @@ int Engine::declare() {
         for (const KernelRow& row : reg_->rows())
             if (row.info && reg_->row_runs_on_device(row) && row.chain && !row.chain_fenced)
                 fenced = false;
-        rad_dev_chain_infer(pays ? (fenced ? 2 : 1) : 0);
+        /* Off means off: told that chains pay, the row resolver would still hand `chain` to every
+         * row that has a chained form, and those run slower than the plain ones for nothing. */
         const bool env_off = aql::chain_env_off();
         const char* blocked = aql::chain_blocked_why();
+        rad_dev_chain_infer(pays && !env_off && !blocked ? (fenced ? 2 : 1) : 0);
         const bool on = rad_dev_chain_enabled() != 0 && !env_off && !blocked;
         const char* why = on      ? (always ? "the model's plugin measured a gain with them"
                                             : "the model's plugin measured a gain with its "
@@ -1865,11 +1867,10 @@ int Engine::declare() {
                        : "the model carries no vision tower");
     }
 
-    /* --prefill-interleave not given: auto:1, decode-only steps for as long as a chunk step took,
-     * so decoders keep about half their rate while prompts prefill (measured on Flash-Next: 8
-     * decoders beside a 64K prefill, 12 -> 41 tokens/s each). Not where the schedule must not
-     * follow timing (--deterministic) or nothing decodes beside a prefill (a generator's passes,
-     * KL mode's scoring); an explicit N or auto[:SHARE] is kept as given. */
+    /* --prefill-interleave not given: auto:0.25, decode-only steps for a quarter of a chunk
+     * step's time while prompts prefill beside decoding sequences. Not where the schedule must
+     * not follow timing (--deterministic) or nothing decodes beside a prefill (a generator's
+     * passes, KL mode's scoring); an explicit N or auto[:SHARE] is kept as given. */
     if (!cfg_.prefill_interleave_set) {
         RadArchProbe pb{};
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
@@ -1880,9 +1881,9 @@ int Engine::declare() {
                    "timing-independent schedule (--prefill-interleave N or auto overrides it)");
         } else {
             cfg_.prefill_interleave = -1;
-            cfg_.prefill_interleave_share = 1.0;
-            decide("--prefill-interleave", "auto:1", "decode-only steps for as long as a chunk "
-                   "step took while prompts prefill beside decoding sequences");
+            cfg_.prefill_interleave_share = 0.25;
+            decide("--prefill-interleave", "auto:0.25", "decode-only steps for a quarter of a "
+                   "chunk step's time while prompts prefill beside decoding sequences");
         }
     }
 
@@ -2425,10 +2426,11 @@ int Engine::plan() {
             f.queue_scratch = rad_dev_resident_scratch_bytes(&props);
             f.capacity = props.vram_bytes;
             f.free     = props.vram_free;
-            /* Unified memory: the pinned host pool is the same RAM as the card, so the
-             * budget charges it against the one ledger. */
+            /* Unified memory: pinned host pools share the same RAM ledger as device allocations. */
             f.unified     = props.unified != 0;
-            f.host_pinned = f.unified ? cfg_.host_pool_mib * ((int64_t)1 << 20) : 0;
+            const bool need_kv_host = !cfg_.prefix_cache_save.empty() || cfg_.handoff_pool_mib > 0;
+            const int64_t kv_host_mib = need_kv_host ? cfg_.prefix_cache_mib : 0;
+            f.host_pinned = f.unified ? (cfg_.host_pool_mib + kv_host_mib) * ((int64_t)1 << 20) : 0;
             /* On integrated graphics an eighth of host memory stays the host's, on top of the free
              * figure's own bound (core/device/hip.cpp), so the OS is not driven to reclaim and
              * kill. */
@@ -3130,6 +3132,14 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
 
     int64_t still = cfg_.prefix_cache_mib * ((int64_t)1 << 20) + late_step_host_bytes_;
     for (const auto& r : ranks_) still += arena_host_bytes(r->program);
+    {
+        /* KV-stream mirrors and a prefill end's handoff pool are pinned after this store; count
+         * them now so choosing auto checkpoint slots cannot reserve away their headroom. */
+        KVStreamHostUse stream_host;
+        for (const auto& r : ranks_) kvstream_host_add(&stream_host, r->kv);
+        still += stream_host.sum.host_bytes;
+        if (cfg_.handoff_pool_mib > 0) still += (int64_t)cfg_.handoff_pool_mib << 20;
+    }
     /* The fewest snapshots the store means to hold, in bytes: the count below which prefix reuse
      * is not worth the pinning. It is what the reserve below must not decide away, and it scales
      * with the model's own state -- any hybrid's linear layers, any KV encoding's mirror -- since
@@ -3489,6 +3499,12 @@ int Engine::start() {
     RAD_TRY(plan());
     bringup.unlock();
     RAD_TRY(load_weights());
+    // The width of an all-gather must agree even on heterogeneous devices.
+    for (const auto& r : ranks_) {
+        if (r->sampler.has_compact_traversal()) continue;
+        for (auto& peer : ranks_) peer->sampler.disable_compact_traversal();
+        break;
+    }
     RAD_TRY(configure_kv());
 
     bool stage_logged = false;
@@ -3518,6 +3534,12 @@ int Engine::start() {
          * static plan, which may still stage file-tier weights on demand. */
         RAD_TRY(r->mover.bind_compute_stream(r->ctx.stream(), r->ctx.device()));
         r->mover.bind_lane1(r->ctx.lane1_slot());
+        // configure_kv cannot predict whether the DMA address checks in
+        // bind_compute_stream will succeed. When the mover retained its
+        // maintenance stream, KV can use it without opening another queue.
+        if (!r->mover.shares_compute_stream())
+            r->tierx.borrow_transfer_stream(r->mover.transfer_stream(), r->ctx.stream(),
+                                            *r->ctx.lane1_slot());
 
         /* Seed every resident movable unit's host copy from its slab, so its first demotion is a
          * copyless drop rather than a D2H (all movable experts have a pool slot). After load and
@@ -3994,6 +4016,12 @@ int Engine::dump() {
  * tokenizer.json beside a checkpoint. A missing one is refused here rather than at the first
  * request (spec §4.2, §12). */
 int Engine::load_vocab() {
+    RAD_TRY(read_vocab());
+    return build_vocab_view();
+}
+
+/* load_vocab without the sampler's view and the grammar index (prompt_server). */
+int Engine::read_vocab() {
     VocabBuild vb;
     if (file_) {
         VocabSection vs = file_->vocab();
@@ -4077,7 +4105,7 @@ int Engine::load_vocab() {
 
     RAD_INFO("vocab: %d tokens, bos=%d eos=%d%s", vocab_->n_tokens(), vocab_->bos(), vocab_->eos(),
              vocab_->chat_template().empty() ? ", no chat template" : "");
-    return build_vocab_view();
+    return RAD_OK;
 }
 
 /* The sampler's view of the vocabulary and the grammar engine's index over it. The index sorts

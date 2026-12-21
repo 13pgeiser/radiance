@@ -433,8 +433,9 @@ TEST(ernie_moe_declares_router_shared_latent_experts_norm_and_fc2_in_order) {
     const std::vector<std::string> want = {
         "rmsnorm", "had_quant_act_i8g",                                /* the plugin's input */
         "gemm_nt_f32", "router_ernie_topk",                            /* the router */
+        "gemm_nt_q",                                                   /* fc1 */
         "gemm_nt_q", "gated_had_quant_i8g", "gemm_nt_q",               /* the shared expert */
-        "gemm_nt_q", "quant_act_fp8",                                  /* fc1 and its MXFP8 codes */
+        "quant_act_fp8", "gemm_nt_q_multi",                            /* latent MXFP8 + fused 2-way */
         "moe_scatter", "moe_gemm_q", "gated_quant_fp8", "moe_gemm_q", "moe_gather",
         "router_ernie_topk_scatter",
         "rmsnorm_had_quant_i8g", "gemm_nt_q", "add" };
@@ -465,9 +466,9 @@ TEST(ernie_moe_declares_router_shared_latent_experts_norm_and_fc2_in_order) {
     for (const char* o : { "gemm_nt", "router_topk", "router_topk_scatter",
                            "router_gemm_topk_scatter", "router_sigmoid_topk", "all_reduce" })
         CHECK_EQ(count_op(b, o), 0);
-    const RecOp* sgu = nth_op(b, "gemm_nt_q", 0);
-    const RecOp* sdn = nth_op(b, "gemm_nt_q", 1);
-    const RecOp* fc1 = nth_op(b, "gemm_nt_q", 2);
+    const RecOp* fc1 = nth_op(b, "gemm_nt_q", 0);
+    const RecOp* sgu = nth_op(b, "gemm_nt_q", 1);
+    const RecOp* sdn = nth_op(b, "gemm_nt_q", 2);
     const RecOp* fc2 = nth_op(b, "gemm_nt_q", 3);
     CHECK_EQ(pint(sgu, "N"), 4096);
     CHECK_EQ(pint(sgu, "K"), 4096);
@@ -519,14 +520,18 @@ TEST(ernie_moe_steps_in_declaration_order_and_lint_clean) {
             const int64_t T = k->b.n_tok;
             const int64_t passes = rows > 0 ? (T + rows - 1) / rows : 1;
             const bool fused = T == 1 && rows >= 0;
-            CHECK_EQ((int64_t)got.size(), 2 + 2 * (2 + 3 + 2 + 5 * passes + 3) - (fused ? 2 : 0));
+            const bool multi = T <= ErnieMoe::multi_max_m();
+            CHECK_EQ((int64_t)got.size(),
+                     2 + 2 * (2 + 3 + 2 + 5 * passes + 3) - (fused ? 2 : 0) - (multi ? 2 : 0));
             CHECK_EQ(count_issued(got, "router_ernie_topk_scatter"), fused ? 2 : 0);
+            CHECK_EQ(count_issued(got, "gemm_nt_q_multi"), multi ? 2 : 0);
             CHECK_EQ(count_issued(got, "router_ernie_topk"), fused ? 0 : 2);
             CHECK_EQ(count_issued(got, "moe_scatter"), fused ? 0 : (int)(2 * passes));
-            if (rows == 0 && !fused) {
+            if (rows == 0 && !fused && !multi) {
                 std::vector<std::string> decl;
                 for (const std::string& n : op_names(b))
-                    if (n != "router_ernie_topk_scatter") decl.push_back(n);
+                    if (n != "router_ernie_topk_scatter" && n != "gemm_nt_q_multi")
+                        decl.push_back(n);
                 CHECK_EQ(join(got), join(decl));
             }
         }
@@ -770,8 +775,9 @@ TEST(ernie_moe_declares_and_steps_iqr_v4_experts) {
     const std::vector<std::string> want = {
         "rmsnorm", "had_quant_act_i8g",
         "gemm_nt_f32", "router_ernie_topk",
+        "gemm_nt_q",
         "gemm_nt_q", "gated_had_quant_i8g", "gemm_nt_q",
-        "gemm_nt_q", "had_quant_act_i8g",
+        "had_quant_act_i8g", "gemm_nt_q_multi",
         "moe_scatter", "moe_gemm_q", "gated_had_quant_i8g", "moe_gemm_q", "moe_gather",
         "router_ernie_topk_scatter",
         "rmsnorm_had_quant_i8g", "gemm_nt_q", "add" };

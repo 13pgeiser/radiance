@@ -412,6 +412,26 @@ TEST(router_scored_topk_names_its_score_function) {
     A d; d.t(lg).t(bias).t(ids).t(w).i("M", 2).i("n_expert", 5).i("top_k", 3).i("norm", 1)
         .d("route_scale", 1.5).s("score", "relu").s("dtype", "f32");
     CHECK_EQ(run("router_scored_topk", d), RAD_E_UNSUPPORTED);
+
+    /* "sigmoid_logit" (Mistral 5 Flash): ranks raw logit + bias in f32 while mixture weights use
+     * unbiased sigmoid(logit). Near-saturated logits (4.0 vs 5.0) differ by < 0.012 in sigmoid
+     * score, so a +1.5 bias flips selection in logit space (4.0 + 1.5 = 5.5 > 5.0) while score
+     * space would also flip differently at negative logits (-4.0 + 1.5 = -2.5 < 0.0, whereas in
+     * score space sigmoid(-4.0) + 1.5 = 1.518 > sigmoid(0.0) = 0.5!). */
+    T flg(RAD_F32, {1, 4}); flg.f({0.0f, -4.0f, -1.0f, -2.0f});
+    T fbias(RAD_F32, {4});  fbias.f({0.0f, 1.5f, 0.0f, 0.0f});
+    T fids(RAD_I32, {1, 2}), fw(RAD_F32, {1, 2});
+    REQUIRE_EQ(run("router_scored_topk",
+                   A().t(flg).t(fbias).t(fids).t(fw).i("M", 1).i("n_expert", 4).i("top_k", 2)
+                       .i("norm", 1).d("route_scale", 3.16).s("score", "sigmoid_logit")
+                       .s("dtype", "f32")),
+               RAD_OK);
+    /* Logit keys: [0.0, -2.5, -1.0, -2.0] -> top-2 are experts 0 and 2 (NOT expert 1!). */
+    CHECK_EQ(fids.iat(0), 0);
+    CHECK_EQ(fids.iat(1), 2);
+    const double p0 = 1.0 / (1.0 + std::exp(0.0)), p2 = 1.0 / (1.0 + std::exp(1.0));
+    CHECK(std::fabs(fw.at(0) - p0 / (p0 + p2) * 3.16) < 1e-5);
+    CHECK(std::fabs(fw.at(1) - p2 / (p0 + p2) * 3.16) < 1e-5);
 }
 
 /* stop_status (Ming-3.0-tts): a lane that stopped at its previous frame ends now; a stop counts
@@ -1729,6 +1749,40 @@ TEST(gdp_update_and_chunk_match_torch_small) {
  * and one whose decay underflows to 0 every token. */
 TEST(gdp_update_and_chunk_match_torch_release_heads) {
     gdp_check_case(kGdpFull, kGdpFullALog, kGdpFullDtBias, kGdpFullO, kGdpFullState, "full");
+}
+
+/* Flash's gdp.decay.lower_bound (-20.0): a head whose raw log-decay -exp(A_log)*softplus(a+dt_bias)
+ * would underflow to ~-1000 clamps to lower_bound on step 0, preserving exp(lower_bound) of the
+ * initial state, and gdp_update agrees with gdp_chunk; positive lower_bound is refused. */
+TEST(gdp_lower_bound_clamps_step0_log_decay) {
+    const GdpCase& c = kGdpFull;
+    GdpIn u(c, kGdpFullALog, kGdpFullDtBias), ch(c, kGdpFullALog, kGdpFullDtBias);
+    const int64_t no = u.tok * c.H * c.Dv, ns = (int64_t)c.S * c.H * c.Dv * c.Dk;
+    for (int s = 0; s < c.S; ++s) {
+        st_int(RAD_I32, u.init.t.data, s, 1);
+        st_int(RAD_I32, ch.init.t.data, s, 1);
+    }
+
+    A au = u.args("gdp_update", u.q, u.k, u.v, u.a, u.b);
+    au.d("lower_bound", -2.0);
+    REQUIRE_EQ(run("gdp_update", au), RAD_OK);
+
+    A ac = ch.args("gdp_chunk", ch.q, ch.k, ch.v, ch.a, ch.b, 7);
+    ac.d("lower_bound", -2.0);
+    REQUIRE_EQ(run("gdp_chunk", ac), RAD_OK);
+
+    CHECK(gdp_err(u.o, (const float*)ch.o.mem.data(), no) < 2e-5);
+    CHECK(gdp_err(u.state, (const float*)ch.state.mem.data(), ns) < 2e-5);
+
+    /* Unbounded vs bounded must differ on the fast-decay head in kGdpFull. */
+    GdpIn unb(c, kGdpFullALog, kGdpFullDtBias);
+    for (int s = 0; s < c.S; ++s) st_int(RAD_I32, unb.init.t.data, s, 1);
+    REQUIRE_EQ(run("gdp_update", unb.args("gdp_update", unb.q, unb.k, unb.v, unb.a, unb.b)), RAD_OK);
+    CHECK(gdp_err(u.state, (const float*)unb.state.mem.data(), ns) > 1e-3);
+
+    A bad = u.args("gdp_update", u.q, u.k, u.v, u.a, u.b);
+    bad.d("lower_bound", 0.5);
+    CHECK_EQ(run("gdp_update", bad), RAD_E_SHAPE);
 }
 
 /* The convolution's output is one row [q | k | v] and the gates one row [a | b]; the ops read
@@ -8442,6 +8496,45 @@ TEST(op_kv_store_streamed_bf16_writes_the_values_into_both_planes) {
     for (size_t i = 0; i < 8; ++i) CHECK_EQ((int)kv.mem[8 + i], (int)host.mem[24 + i]);
 }
 
+/* The FP8-DS core's streamed path is the standalone row in both planes. Rather than duplicate the
+ * power-of-two E4M3 quantiser, this calls the reference row itself for the expected mirror and
+ * ring: a block absent from the ring reaches the mirror only. */
+TEST(op_kv_store_streamed_fp8ds_writes_the_reference_rows_into_both_planes) {
+    constexpr int64_t HD = 128, ROW = 2 * HD + 4 * (2 * HD / 128);
+    T k(RAD_BF16, {2, 1, HD});
+    T v(RAD_BF16, {2, 1, HD});
+    std::vector<float> kf((size_t)(2 * HD)), vf((size_t)(2 * HD));
+    for (int64_t i = 0; i < 2 * HD; ++i) {
+        kf[(size_t)i] = std::sin(0.019f * (float)i) * (1.0f + (float)(i % 5));
+        vf[(size_t)i] = std::cos(0.023f * (float)i) * (1.0f + (float)((i + 1) % 7));
+    }
+    k.f(kf);
+    v.f(vf);
+    T sm(RAD_I32, {2});        sm.n({0, 1});
+    T res(RAD_I32, {2});       res.n({-1, 0});
+    T host(RAD_U8, {2, ROW});
+    T kv(RAD_U8, {1, 1, 1, ROW});
+    CHECK_OK(run("kv_store_streamed",
+                 A().t(k).t(v).t(sm).t(kv).t(res).t(host)
+                     .i("M", 2).i("head_dim", HD).i("n_head_kv", 1).i("block_size", 1)
+                     .s("kv_dtype", "fp8_ds")));
+
+    T expected_host(RAD_U8, {2, 1, 1, ROW});
+    T expected_host_sm(RAD_I32, {2});
+    expected_host_sm.n({0, 1});
+    CHECK_OK(run("kv_store_fp8ds",
+                 A().t(k).t(v).t(expected_host_sm).t(expected_host)
+                     .i("M", 2).i("head_dim", HD).i("block_size", 1)));
+    T expected_ring(RAD_U8, {1, 1, 1, ROW});
+    T expected_ring_sm(RAD_I32, {2});
+    expected_ring_sm.n({-1, 0});
+    CHECK_OK(run("kv_store_fp8ds",
+                 A().t(k).t(v).t(expected_ring_sm).t(expected_ring)
+                     .i("M", 2).i("head_dim", HD).i("block_size", 1)));
+    CHECK_EQ(std::memcmp(host.mem.data(), expected_host.mem.data(), expected_host.mem.size()), 0);
+    CHECK_EQ(std::memcmp(kv.mem.data(), expected_ring.mem.data(), expected_ring.mem.size()), 0);
+}
+
 /* A block absent from the ring is written to the mirror alone, whatever the map holds: this is the
  * state every token of a block's first step is in, and the resolve copies the whole block in. */
 TEST(op_kv_store_streamed_a_block_with_no_slot_reaches_only_the_mirror) {
@@ -9098,6 +9191,25 @@ int64_t run_window_case(const char* name, const WinCase& c, const std::vector<in
                     (long long)cuw.iat((int64_t)i), (long long)cuw_want[i]);
         }
     if (idx_out) for (int64_t i = 0; i < P; ++i) idx_out->push_back(idx.iat(i));
+    // Narrow a larger arena exactly as the encoder does. Padding must stay untouched.
+    const int64_t pitch = P + 17;
+    T view(RAD_I32, { 2, pitch });
+    view.t.shape[1] = P;
+    CHECK_OK(run("window_order", A().t(crd_t).t(cu_t).t(idx).t(inv).t(view).t(cuw)
+                                     .i("M", P).i("window", c.window)));
+    for (int64_t k = 0; k < 2; ++k)
+        for (int64_t p = 0; p < pitch; ++p)
+            if (view.iat(k * pitch + p) != (p < P ? pos.iat(k * P + p) : 0)) ++bad;
+    int64_t count = 1;
+    while (cuw_want.at(count - 1) != P) ++count;
+    T compact(RAD_I32, { count });
+    CHECK_OK(run("window_order", A().t(crd_t).t(cu_t).t(idx).t(inv).t(view).t(compact)
+                                     .i("M", pitch).i("window", c.window)));
+    for (int64_t i = 0; i < count; ++i)
+        if (compact.iat(i) != cuw_want[i]) ++bad;
+    compact.t.shape[0] = count - 1;
+    CHECK_EQ(run("window_order", A().t(crd_t).t(cu_t).t(idx).t(inv).t(view).t(compact)
+                                     .i("M", pitch).i("window", c.window)), RAD_E_SHAPE);
     return bad;
 }
 
@@ -14690,6 +14802,75 @@ TEST(attn_na3d_attends_the_inward_shifted_window) {
     }
 }
 
+/* Kandinsky ImageSR 2.0 Flash's attention geometry: 2-D 31 x 31 sliding neighborhood (kt = 1) at
+ * head_dim 128 over strided Q, K, V slices of a packed [M, 3 * nh * 128] bf16 QKV plane. Checks
+ * corner, edge and interior queries against exact shifted-edge neighborhood attention. */
+TEST(attn_na3d_h128_2d_31x31_strided_qkv) {
+    const int64_t Hn = 34, Wn = 35, V = Hn * Wn, hd = 128, nh = 2, D = nh * hd, Wqkv = 3 * D;
+    const int64_t win = 31;
+    std::vector<float> qkv_f((size_t)(V * Wqkv));
+    for (int64_t i = 0; i < V * Wqkv; ++i)
+        qkv_f[(size_t)i] = (float)(((i * 37 + 13) % 29) - 14) / 32.0f;
+    T qkv(RAD_BF16, {V, Wqkv});
+    qkv.f(qkv_f);
+    for (int64_t i = 0; i < V * Wqkv; ++i) qkv_f[(size_t)i] = qkv.at(i);
+
+    RadTensor qt = qkv.t, kt = qkv.t, vt = qkv.t;
+    qt.shape[1] = kt.shape[1] = vt.shape[1] = D;
+    kt.data = (uint8_t*)qkv.t.data + (size_t)D * 2;
+    vt.data = (uint8_t*)qkv.t.data + (size_t)(2 * D) * 2;
+    T g(RAD_I32, {3});
+    g.n({1, Hn, Wn});
+    T o(RAD_BF16, {V, D});
+    A a;
+    a.ts.push_back(qt);
+    a.ts.push_back(kt);
+    a.ts.push_back(vt);
+    a.t(g).t(o)
+     .i("M", V).i("head_dim", hd).i("kt", 1).i("kh", win).i("kw", win)
+     .s("dtype", "bf16").d("scale", 1.0 / std::sqrt((double)hd));
+    CHECK_OK(run("attn_na3d", a));
+
+    const double inv_root = 1.0 / std::sqrt((double)hd);
+    auto start = [](int64_t c, int64_t n, int64_t L) {
+        return std::min(std::max<int64_t>(c - n / 2, 0), L - n);
+    };
+    struct P { int64_t i, j; };
+    for (const P p : { P{ 0, 0 }, P{ 0, Wn - 1 }, P{ Hn - 1, 0 }, P{ Hn - 1, Wn - 1 },
+                       P{ 16, 17 }, P{ 2, 20 } }) {
+        const int64_t r = p.i * Wn + p.j;
+        const int64_t i0 = start(p.i, win, Hn), j0 = start(p.j, win, Wn);
+        for (int64_t h = 0; h < nh; ++h) {
+            std::vector<double> sc;
+            std::vector<int64_t> keys;
+            sc.reserve((size_t)(win * win));
+            keys.reserve((size_t)(win * win));
+            double mx = -1e300;
+            for (int64_t bi = i0; bi < i0 + win; ++bi)
+                for (int64_t bj = j0; bj < j0 + win; ++bj) {
+                    const int64_t key = bi * Wn + bj;
+                    double dot = 0.0;
+                    for (int64_t d = 0; d < hd; ++d)
+                        dot += (double)qkv_f[(size_t)(r * Wqkv + h * hd + d)] *
+                               (double)qkv_f[(size_t)(key * Wqkv + D + h * hd + d)];
+                    const double s = dot * inv_root;
+                    sc.push_back(s);
+                    keys.push_back(key);
+                    mx = std::max(mx, s);
+                }
+            double sum = 0.0;
+            for (double& s : sc) { s = std::exp(s - mx); sum += s; }
+            for (int64_t d = 0; d < hd; ++d) {
+                double acc = 0.0;
+                for (size_t u = 0; u < keys.size(); ++u)
+                    acc += (sc[u] / sum) *
+                           (double)qkv_f[(size_t)(keys[u] * Wqkv + 2 * D + h * hd + d)];
+                CHECK_NEAR(o.at(r * D + h * hd + d), acc, 2e-3);
+            }
+        }
+    }
+}
+
 /* attn_block_select: windows on a 2 x 2 grid, radius 0, so query block i's candidates are key
  * blocks i % 4 (keys 0) and i % 4 + 4 (keys 1) with probabilities 1 - sigmoid(c_i) and sigmoid(c_i).
  * With topk 7 the threshold is the eighth largest of the sixteen, row 0's larger: rows 1-7 keep
@@ -16282,6 +16463,9 @@ void fill_operand(const RadOpdDesc& d, int64_t rows, int64_t prev_lead, uint32_t
         }
     }
     for (int64_t i = 0; i < n; ++i) st_dt(t.dtype, t.data, i, v[(size_t)i]);
+    /* A cache's codes, then each row's two scales (RAD_FILL_KV_SCALES). */
+    if (d.fill == RAD_FILL_KV_SCALES && d.rank > 0 && rad_dtype_bits(t.dtype) == 8)
+        rad_fill_kv_scales((uint8_t*)t.data, n / d.shape[d.rank - 1], d.shape[d.rank - 1], seed);
 }
 
 /* Describes every operand of `op` with the parameters in `a`; RAD_E_UNSUPPORTED when the

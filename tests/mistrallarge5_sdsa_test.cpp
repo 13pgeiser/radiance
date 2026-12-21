@@ -122,19 +122,33 @@ std::unique_ptr<Built> build(const Geom& g, bool iq8r, Sdsa::Config cfg = {}) {
     return rc == RAD_OK ? std::move(x) : nullptr;
 }
 
+/* Each group's block table spans the same token range in its own page units (the engine's pitch
+ * math, core/sched/batch.cpp): the indexer at kKvBlock, the core at its resolved block size --
+ * one token on the streamed path, so its table is kKvBlock times as long. The tables live in
+ * `tables` (the caller keeps them); rad_kv_block_size reads back each group's first consumer op's
+ * declared block_size. */
+void set_group_pitches(Built& x, Kit* k, std::vector<std::vector<int32_t>>& tables) {
+    const int64_t need_pitch =
+        std::max<int64_t>(16, (k->b.max_ctx_len + Sdsa::kKvBlock - 1) / Sdsa::kKvBlock);
+    tables.assign(k->kv.size(), {});
+    for (size_t gi = 0; gi < k->kv.size(); ++gi) {
+        const int64_t bs = rad_kv_block_size(&x.b, k->kv[gi].group);
+        const int64_t pitch = bs > 0 && bs < Sdsa::kKvBlock
+            ? need_pitch * Sdsa::kKvBlock / bs : need_pitch;
+        tables[gi].assign((size_t)(k->b.n_seq * pitch), 0);
+        for (size_t i = 0; i < tables[gi].size(); ++i) tables[gi][i] = (int32_t)i;
+        k->kv[gi].block_table = tables[gi].data();
+        k->kv[gi].block_table_pitch = pitch;
+        k->kv[gi].max_blocks = pitch;
+        k->kv[gi].block_size = bs;
+    }
+}
+
 void run_step(Built& x, const std::vector<int>& dq, const std::vector<int>& pq, int64_t T,
               std::vector<std::string>* ops_out = nullptr, int32_t prefill_ctx = 0) {
     auto k = kit(x.b, dq, pq, prefill_ctx);
-    const int64_t need_pitch = std::max<int64_t>(16, (k->b.max_ctx_len + Sdsa::kKvBlock - 1) / Sdsa::kKvBlock);
-    if (need_pitch > 16) {
-        k->table.assign((size_t)(k->b.n_seq * need_pitch), 0);
-        for (size_t i = 0; i < k->table.size(); ++i) k->table[i] = (int32_t)i;
-        for (auto& gb : k->kv) {
-            gb.block_table = k->table.data();
-            gb.block_table_pitch = need_pitch;
-            gb.max_blocks = need_pitch;
-        }
-    }
+    std::vector<std::vector<int32_t>> tables;
+    set_group_pitches(x, k.get(), tables);
     RadCtx c;
     c.b = &x.b;
     c.batch = &k->b;
@@ -223,6 +237,13 @@ TEST(sdsa_declares_indexer_and_sparse_mqa_at_tp1) {
     CHECK_NEAR(pflt(attn, "scale"), 0.0625, 0.0);
     CHECK(pstr(attn, "kv_dtype") == "bf16");
     CHECK_EQ(count_op(B.b, "kv_store"), 2);
+    /* No ring requested (Geom::kv_resident is 0): the streamed rows are not declared, and the
+     * resident store, select, and attention keep the 16-token pages. */
+    CHECK_EQ(count_op(B.b, "kv_store_streamed"), 0);
+    CHECK_EQ(count_op(B.b, "kv_resolve"), 0);
+    CHECK_EQ(pint(find_op(B.b, "kv_store"), "block_size"), 16);
+    CHECK_EQ(pint(find_op(B.b, "dsa_token_select"), "block_size"), 16);
+    CHECK_EQ(pint(find_op(B.b, "mqa_attn_sparse"), "block_size"), 16);
     CHECK_EQ(count_op(B.b, "all_reduce"), 0);
 
     /* Short context (live_cols <= 2048): indexer keys are stored, scoring is bypassed. */
@@ -343,6 +364,303 @@ TEST(sdsa_refuses_uneven_heads) {
     Sdsa::Caches c{};
     CHECK_EQ(stderr_of_rc([&] { return s.declare(&b, nm, g, 5, w, "layers.5.attention", &c, {}); }),
              RAD_E_UNSUPPORTED);
+}
+
+/* Flash 422B SDSA geometry at TP4: 5632 hidden, 32 query heads (8 per rank), 8 indexer heads. */
+TEST(sdsa_flash_8_head_indexer_tp4) {
+    for (int rank = 0; rank < 4; ++rank) {
+        Geom g = sdsa_geom(true, 4, rank);
+        g.n_embd = 5632;
+        g.n_head = g.n_head_all = 32;
+        RadBuilder b;
+        sdsa_encs(b, true);
+        Names nm("");
+        Sdsa::Wire w{};
+        w.in.x = decl_b(&b, nm.f("in.x"), RAD_BF16, { g.max_tok, g.n_embd });
+        rad_op op_fill = rw(&b, RAD_OP(&b, "fill",
+                                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                  RAD_INT("n", g.n_embd),
+                                                  RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
+                                       RAD_NOWEIGHTS),
+                            {}, { w.in.x });
+        REQUIRE_EQ(w.in.declare_trunk(&b, nm, g, "in", g.n_embd), RAD_OK);
+        rad_op op_q = decl_trunk_quant(&b, g.max_tok, g.n_embd, w.in);
+        w.out = decl_b(&b, "out", RAD_BF16, { g.max_tok, g.n_embd });
+        REQUIRE_EQ(Sdsa::declare_wire(&b, nm, g, &w, 8), RAD_OK);
+        Sdsa::Config cfg{};
+        cfg.fp8_kv = true;
+        cfg.idx_heads = 8;
+        Sdsa blk{};
+        Sdsa::Caches caches{};
+        REQUIRE_EQ(blk.declare(&b, nm, g, 5, w, "layers.5.attention", &caches, cfg), RAD_OK);
+        const RecOp* score = find_op(b, "dsa_token_score");
+        REQUIRE(score);
+        CHECK_EQ(pint(score, "heads"), 8);
+        const RecOp* attn = find_op(b, "mqa_attn_sparse");
+        REQUIRE(attn);
+        CHECK_EQ(pint(attn, "heads"), 8);
+        auto k = kit(b, { 1 }, { 15 });
+        RadCtx c;
+        c.b = &b;
+        c.batch = &k->b;
+        RAD_ISSUE_N(&c, op_fill, 16, brows(w.in.x, 16));
+        RAD_ISSUE_N(&c, op_q, 16, brows(w.in.x, 16), brows(w.in.cq(), 16), brows(w.in.cs(), 16));
+        blk.step(&c, &k->b);
+        CHECK(c.step_fail.empty());
+        CHECK_LINT(b, &c);
+    }
+}
+
+/* The streamed BF16 core when a ring is asked for (Geom::kv_resident): the core pages at one
+ * token, the indexer stays resident at 16, and the streamed store and resolve are declared beside
+ * the resident rows (rad_block_ernie_dsa.h is the precedent). */
+TEST(sdsa_streams_bf16_core_at_one_token) {
+    Geom g = sdsa_geom(false);
+    g.kv_resident = 4096;
+    g.kv_host_tokens = 8192;
+    auto x = build(g, false);
+    REQUIRE(x);
+    Built& B = *x;
+
+    CHECK_EQ(rad_kv_block_size(&B.b, B.caches.core), 1);
+    CHECK_EQ(rad_kv_block_size(&B.b, B.caches.index), 16);
+    CHECK_EQ(count_op(B.b, "kv_store"), 2);
+    CHECK_EQ(count_op(B.b, "kv_store_streamed"), 2);
+    CHECK_EQ(count_op(B.b, "kv_resolve"), 2);
+    const RecOp* sst = find_op(B.b, "kv_store_streamed");
+    REQUIRE(sst);
+    CHECK(pstr(sst, "kv_dtype") == "bf16");
+    CHECK_EQ(pint(sst, "block_size"), 1);
+    CHECK_EQ(pint(sst, "head_dim"), 256);
+    CHECK_EQ(pint(sst, "n_head_kv"), 1);
+    const RecOp* res = find_op(B.b, "kv_resolve");
+    REQUIRE(res);
+    CHECK_EQ(pint(res, "sel_pitch"), 2048);
+    CHECK(pint(res, "blocks") > 0);
+    CHECK(pint(res, "slots") > 0);
+    CHECK_EQ(pint(res, "block_bytes"), rad_kv_layer_bytes(&B.b, B.caches.core));
+    CHECK_EQ(pint(find_op(B.b, "kv_store"), "block_size"), 1);
+    CHECK_EQ(pint(find_op(B.b, "dsa_token_select"), "block_size"), 1);
+    CHECK_EQ(pint(find_op(B.b, "mqa_attn_sparse"), "block_size"), 1);
+    CHECK_EQ(pint(find_op(B.b, "dsa_index_store"), "block_size"), 16);
+    CHECK_EQ(pint(find_op(B.b, "dsa_token_score"), "block_size"), 16);
+    run_step(B, { 1 }, { 30 }, 32);
+    run_step(B, { 1 }, { 30 }, 32, nullptr, 2500);
+}
+
+/* The FP8 core joins the same one-token paging when a ring is requested. The resident 528-byte
+ * store is declared at the streamed page size, while the row itself keeps the same quantization. */
+TEST(sdsa_streams_fp8ds_core_at_one_token) {
+    Geom g = sdsa_geom(true);
+    g.kv_resident = 4096;
+    g.kv_host_tokens = 8192;
+    Sdsa::Config cfg{};
+    cfg.fp8_kv = true;
+    auto x = build(g, true, cfg);
+    REQUIRE(x);
+    Built& B = *x;
+
+    CHECK_EQ(rad_kv_block_size(&B.b, B.caches.core), 1);
+    CHECK_EQ(rad_kv_block_size(&B.b, B.caches.index), 16);
+    CHECK_EQ(count_op(B.b, "kv_store_fp8ds"), 2);
+    CHECK_EQ(count_op(B.b, "kv_store"), 0);
+    CHECK_EQ(count_op(B.b, "kv_store_streamed"), 2);
+    CHECK_EQ(count_op(B.b, "kv_resolve"), 2);
+    const RecOp* sst = find_op(B.b, "kv_store_streamed");
+    REQUIRE(sst);
+    CHECK(pstr(sst, "kv_dtype") == "fp8_ds");
+    CHECK_EQ(pint(sst, "block_size"), 1);
+    CHECK_EQ(pint(sst, "head_dim"), 256);
+    CHECK_EQ(pint(sst, "n_head_kv"), 1);
+    CHECK_EQ(pint(find_op(B.b, "kv_store_fp8ds"), "block_size"), 1);
+    const RecOp* res = find_op(B.b, "kv_resolve");
+    REQUIRE(res);
+    CHECK_EQ(pint(res, "sel_pitch"), 2048);
+    CHECK(pint(res, "slots") > 0);
+    CHECK_EQ(pint(find_op(B.b, "dsa_token_select"), "block_size"), 1);
+    CHECK_EQ(pint(find_op(B.b, "mqa_attn_sparse"), "block_size"), 1);
+    run_step(B, { 1 }, { 30 }, 32);
+    run_step(B, { 1 }, { 30 }, 32, nullptr, 2500);
+}
+
+struct StreamRig {
+    std::vector<int32_t> res, slot_block, slot_state, ctl;
+    RadKVStream st{};
+    int64_t blocks = 0, slots = 0, bbytes = 0;
+    void size_for(const RecOp* resolve, int64_t rows) {
+        blocks = pint(resolve, "blocks");
+        slots  = pint(resolve, "slots");
+        bbytes = pint(resolve, "block_bytes");
+        res.assign((size_t)(rows * blocks), -1);
+        slot_block.assign((size_t)(rows * slots), -1);
+        slot_state.assign((size_t)(rows * slots * 2), 0);
+        ctl.assign(16, 0);
+        st.host              = (uint8_t*)res.data();
+        st.res               = res.data();
+        st.slot_block        = slot_block.data();
+        st.slot_state        = slot_state.data();
+        st.ctl               = ctl.data();
+        st.block_bytes       = bbytes;
+        st.host_layer_stride = blocks * bbytes;
+        st.slots             = slots;
+        st.host_bytes        = blocks * bbytes * 2;
+    }
+};
+
+std::unique_ptr<Kit> streamed_kit(Built& B, StreamRig& rig) {
+    auto k = kit(B.b, {}, { 32 }, 2500);
+    std::vector<std::vector<int32_t>> tables;
+    set_group_pitches(B, k.get(), tables);
+    k->kv[B.caches.core - 1].stream = &rig.st;
+    return k;
+}
+
+TEST(sdsa_streamed_step_ring_pass_order) {
+    Geom g = sdsa_geom(false);
+    g.kv_resident = 4096;
+    g.kv_host_tokens = 8192;
+    auto x = build(g, false);
+    REQUIRE(x);
+    Built& B = *x;
+    const RecOp* res = find_op(B.b, "kv_resolve");
+    REQUIRE(res);
+    StreamRig rig;
+    rig.size_for(res, 13);
+
+    auto k = streamed_kit(B, rig);
+    RadCtx c;
+    c.b = &B.b;
+    c.batch = &k->b;
+    B.in.issue(&c, k->b.n_tok);
+    B.blk[0].step(&c, &k->b);
+    B.blk[1].step(&c, &k->b);
+    CHECK(c.step_fail.empty());
+    CHECK_LINT(B.b, &c);
+
+    int stores = 0, resolves = 0, selects = 0, attns = 0, resident = 0, idx = 0;
+    size_t last_store = 0, last_select = 0, last_resolve = 0;
+    for (size_t i = 0; i < c.issues.size(); ++i) {
+        const RecOp* o = B.b.op_of(c.issues[i].op);
+        if (!o) continue;
+        const std::string& name = o->op;
+        if (name == "kv_store_streamed") {
+            ++stores; last_store = i;
+            CHECK_EQ(c.issues[i].opd[4].kind, (int)RAD_OPK_RAW);
+            CHECK_EQ(c.issues[i].opd[4].dtype, (uint32_t)RAD_I32);
+            CHECK_EQ(c.issues[i].opd[4].rows, rig.blocks);
+            CHECK_EQ(c.issues[i].opd[5].kind, (int)RAD_OPK_RAW);
+            CHECK_EQ(c.issues[i].opd[5].dtype, (uint32_t)RAD_U8);
+            CHECK_EQ(c.issues[i].opd[5].rows, rig.blocks);
+            CHECK_EQ(c.issues[i].opd[5].cols, rig.bbytes);
+            CHECK_EQ(c.issues[i].opd[6].kind, (int)RAD_OPK_RAW);
+            CHECK_EQ(c.issues[i].opd[6].rows, rig.slots);
+        } else if (name == "dsa_token_select") {
+            ++selects; last_select = i;
+        } else if (name == "kv_resolve") {
+            ++resolves; last_resolve = i;
+            CHECK(last_store < i);
+            CHECK(last_select < i);
+            CHECK_EQ(c.issues[i].opd[0].handle, c.issues[last_select].opd[4].handle);
+            CHECK_EQ(c.issues[i].opd[0].offset, c.issues[last_select].opd[4].offset);
+        } else if (name == "mqa_attn_sparse") {
+            ++attns;
+            CHECK(last_resolve < i);
+            CHECK_EQ(c.issues[i].opd[2].handle, c.issues[last_resolve].opd[0].handle);
+        } else if (name == "kv_store") ++resident;
+        else if (name == "dsa_index_store") ++idx;
+    }
+    CHECK_EQ(stores, 2);
+    CHECK_EQ(resolves, 2);
+    CHECK_EQ(selects, 2);
+    CHECK_EQ(attns, 2);
+    CHECK_EQ(resident, 0);
+    CHECK_EQ(idx, 2);
+}
+
+TEST(sdsa_streamed_step_staged_pass) {
+    Geom g = sdsa_geom(false);
+    g.kv_resident = 4096;
+    g.kv_host_tokens = 8192;
+    auto x = build(g, false);
+    REQUIRE(x);
+    Built& B = *x;
+    const RecOp* res = find_op(B.b, "kv_resolve");
+    REQUIRE(res);
+    StreamRig rig;
+    rig.size_for(res, 13);
+
+    auto k = streamed_kit(B, rig);
+    RadCtx c;
+    c.b = &B.b;
+    c.batch = &k->b;
+    c.stage_on = true;
+    B.in.issue(&c, k->b.n_tok);
+    B.blk[0].step(&c, &k->b);
+    B.blk[1].step(&c, &k->b);
+    CHECK(c.step_fail.empty());
+    CHECK_LINT(B.b, &c);
+    CHECK_EQ((int)c.stages.size(), 2);
+
+    int stores = 0, resolves = 0, resident = 0, attns = 0;
+    size_t last_store = 0;
+    for (size_t i = 0; i < c.issues.size(); ++i) {
+        const RecOp* o = B.b.op_of(c.issues[i].op);
+        if (!o) continue;
+        const std::string& name = o->op;
+        if (name == "kv_store_streamed") {
+            ++stores; last_store = i;
+            CHECK_EQ(c.issues[i].opd[6].kind, (int)RAD_OPK_NONE);
+        } else if (name == "kv_store") {
+            ++resident;
+            CHECK(last_store < i);
+        } else if (name == "kv_resolve") ++resolves;
+        else if (name == "mqa_attn_sparse") ++attns;
+    }
+    CHECK_EQ(stores, 2);
+    CHECK_EQ(resident, 2);
+    CHECK_EQ(resolves, 0);
+    CHECK_EQ(attns, 2);
+    CHECK_EQ((int)c.stages_next.size(), 2);
+}
+
+TEST(sdsa_streamed_cache_only_pass_writes_mirror_only) {
+    Geom g = sdsa_geom(false);
+    g.kv_resident = 4096;
+    g.kv_host_tokens = 8192;
+    auto x = build(g, false);
+    REQUIRE(x);
+    Built& B = *x;
+    const RecOp* res = find_op(B.b, "kv_resolve");
+    REQUIRE(res);
+    StreamRig rig;
+    rig.size_for(res, 13);
+
+    auto k = streamed_kit(B, rig);
+    RadCtx c;
+    c.b = &B.b;
+    c.batch = &k->b;
+    c.stage_on = true;
+    B.in.issue(&c, k->b.n_tok);
+    B.blk[0].step_kv_only(&c, &k->b);
+    CHECK(c.step_fail.empty());
+    CHECK_LINT(B.b, &c);
+
+    int stores = 0, resolves = 0, resident = 0, idx = 0;
+    for (size_t i = 0; i < c.issues.size(); ++i) {
+        const RecOp* o = B.b.op_of(c.issues[i].op);
+        if (!o) continue;
+        const std::string& name = o->op;
+        if (name == "kv_store_streamed") {
+            ++stores;
+            CHECK_EQ(c.issues[i].opd[6].kind, (int)RAD_OPK_NONE);
+        } else if (name == "kv_store") ++resident;
+        else if (name == "kv_resolve") ++resolves;
+        else if (name == "dsa_index_store") ++idx;
+    }
+    CHECK_EQ(stores, 1);
+    CHECK_EQ(resident, 0);
+    CHECK_EQ(resolves, 0);
+    CHECK_EQ(idx, 1);
 }
 
 RAD_TEST_MAIN()

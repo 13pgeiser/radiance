@@ -296,4 +296,9 @@ std::string dump_graph_str(const Program& p, const std::vector<std::string>* err
  * registry; the dump replays selections against its device facts. */
 std::string dump_graph_json(const Program& p, Registry* reg = nullptr);
 
+/* While `into` is set, every free-form metadata key a rad_meta_get* lookup finds is added to it:
+ * rad-convert names the GGUF keys neither the reader nor the plugin read. One caller at a time;
+ * null stops. */
+void meta_record_reads(std::set<std::string>* into);
+
 }  /* namespace rad */

@@ -760,6 +760,38 @@ TEST(heat_caps_what_one_histogram_credits) {
     CHECK(std::fabs(h.heat(a) - 400.0f * hp.decay) < 1e-3f);
 }
 
+TEST(copyless_copies_do_not_displace_expert_placement) {
+    /* VRAM + host pool hold every expert exactly, with a single spare slot left for one
+     * copy-on-demotion. Funding residents' host copies while the fill is still running used to
+     * spend that room on copies before the cold tail was placed, spilling experts the plan had
+     * room for (or refusing DID NOT FIT with the file tier off). Copies now come out of the
+     * room left after placement: the plan fits and funds what fits. */
+    Fixture f;
+    const rad_weight m = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {m}, false);
+    for (int l = 0; l < 4; ++l) {
+        std::vector<rad_weight> layer;
+        for (int e = 0; e < 8; ++e)
+            layer.push_back(f.weight(fmt("blk.%d.ffn_gate_exps.%d.weight", l, e), 1 * MiB,
+                                     RAD_ACCESS_CONDITIONAL, l, e));
+        f.op("moe_gemm", layer, false);
+    }
+    Config cfg = make_config("expert_tiered", 9, 28);
+    cfg.copyless_residents = true;
+    Plan p;
+    REQUIRE_EQ(run_plan(f.prog, cfg, &p), RAD_OK);
+    CHECK(p.fits());
+    CHECK_EQ(count_tier(f.prog, p, Tier::SSD), 0);
+    int funded = 0, residents = 0;
+    for (const MoveUnit& mu : p.units) {
+        if (mu.access != RAD_ACCESS_CONDITIONAL) continue;
+        if (mu.tier == Tier::VRAM) ++residents;
+        if (mu.copy) ++funded;
+    }
+    CHECK_EQ(residents, 5);
+    CHECK_EQ(funded, 1);
+}
+
 TEST(heat_respects_the_move_budget) {
     HeatFixture hf;
     HeatEngine h;
@@ -3481,6 +3513,82 @@ TEST(the_stager_stages_the_next_steps_first_layers_and_never_the_draft_head) {
     /* A trunk pass too small to arm returns everything home before resolving a table. */
     b.n_tok = 8;
     CHECK(!st.begin_pass(&b));
+    for (int l = 0; l < kL; ++l) CHECK(at_home(l));
+    CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+}
+
+/* A park between two chunks of a prompt. Engine::park discards the arena, the ring with it, so the
+ * layers staged early for the next chunk must not be read from it after the restore: they go home
+ * at the park, and the next armed pass stages them again and reads the pool's bytes. */
+TEST(a_park_between_prompt_chunks_returns_the_layers_staged_early) {
+    constexpr int kL = 6, kE = 8;
+    PrefillRig r;
+    r.init(kL, kE, 16, 128);
+    Mover& m = r.rig.m;
+    RadStream compute = r.rig.s;
+    const int64_t ring = r.most * 8 / (2 * RAD_ALIGN_UNIT) * (2 * RAD_ALIGN_UNIT);
+    std::vector<char> region((size_t)ring);
+    PrefillStager st;
+    CHECK_OK(st.init(r.f.prog, r.plan, &m, region.data(), nullptr, ring, 64));
+    REQUIRE(st.enabled());
+    const int lead = (int)PrefillStager::lead();
+    REQUIRE(lead >= 1 && lead < kL);
+    for (int l = 0; l < kL; ++l) {
+        REQUIRE(!r.pw[(size_t)l].empty());
+        for (rad_weight w : r.pw[(size_t)l])
+            std::memset(r.home[w], 1 + (int)(w % 100), (size_t)r.f.prog.weights[w].logical_bytes);
+    }
+
+    auto in_ring = [&](int l) { return r.in_span(r.pw[(size_t)l], region.data(), ring); };
+    auto at_home = [&](int l) { return r.at_home(r.pw[(size_t)l]); };
+    auto reads_the_pools_bytes = [&](int l) {
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        for (rad_weight w : r.pw[(size_t)l])
+            if (std::memcmp(m.residency()->lookup(w)->ptr, r.home[w],
+                            (size_t)r.f.prog.weights[w].logical_bytes) != 0) return false;
+        return true;
+    };
+    auto run_pass = [&]() {
+        for (int h = 0; h < 1 + 2 * kL; ++h) {
+            bool resync = false;
+            CHECK_OK(st.before_op(h, compute, &resync));
+            if (h >= 2 && h % 2 == 0) CHECK(reads_the_pools_bytes((h - 2) / 2));
+            CHECK_OK(st.after_op(h, compute));
+        }
+    };
+
+    RadBatch b{};
+    b.n_tok = 128;
+    st.set_ring(st.ring_full());
+    st.set_next_prefill(true);
+    CHECK(st.begin_pass(&b));
+    run_pass();
+    CHECK_OK(st.end_pass(compute));
+    for (int l = 0; l < lead; ++l) CHECK(in_ring(l));
+
+    /* The park: the copies land, then the memory goes and comes back holding something else. */
+    std::vector<std::pair<const void*, int64_t>> spare;
+    st.forget_ring();
+    CHECK_OK(m.drop_slab(nullptr, &spare));
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    CHECK_OK(rad_stream_sync(compute));
+    std::memset(region.data(), 0xEE, region.size());
+    for (int l = 0; l < kL; ++l) CHECK(at_home(l));
+
+    /* The retried prompt's first chunk, armed with the ring where it was. */
+    const uint64_t layers_before = m.stats().stage_layers;
+    CHECK(st.begin_pass(&b));
+    run_pass();
+    CHECK_EQ(m.stats().stage_layers, layers_before + (uint64_t)kL);
+    CHECK_OK(st.end_pass(compute));
+
+    /* Nothing staged early: nothing to forget. */
+    st.set_next_prefill(false);
+    CHECK(st.begin_pass(&b));
+    run_pass();
+    CHECK_OK(st.end_pass(compute));
+    st.forget_ring();
     for (int l = 0; l < kL; ++l) CHECK(at_home(l));
     CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
@@ -6572,6 +6680,28 @@ TEST(pure_prefill_preserves_decode_heat_and_skips_file_pool_eviction) {
     CHECK_EQ(h.heat(u21), 0.0f);
     CHECK_EQ(h.stats().dispatches, disp_before);
     CHECK(h.stats().routed > routed_before);
+
+    /* Without a file/SSD tier (host RAM experts only), pure prefill credits heat normally so long
+     * prompts promote their active experts into VRAM instead of repeatedly streaming them. */
+    {
+        Config cr = base_config();
+        cr.placement = "expert_tiered";
+        cr.vram_weights_mib = 12;
+        cr.host_pool_mib = 32;
+        cr.weights_disk_tier = false;
+        PlannerInput inr{&f.prog, &cr, 0, 1, prof.data(), (int64_t)prof.size()};
+        Plan pr;
+        CHECK_OK(Planner(inr).plan(&pr));
+        REQUIRE(pr.dynamic);
+        HeatEngine hr;
+        CHECK_OK(hr.init(pr, HeatParams{}));
+        REQUIRE(hr.enabled());
+        const int32_t r21 = unit_at(pr, 2, 1);
+        const uint64_t rdisp = hr.stats().dispatches;
+        hr.observe(2, pf_hist, 4, 1.0f, /*prefill=*/true);
+        CHECK(hr.heat(r21) > 0.0f);
+        CHECK_EQ(hr.stats().dispatches, rdisp + 1);
+    }
 
     /* A pure prefill pass (RAD_PHASE_PREFILL, n_tok > 0) must not evict pinned pool entries or
      * deposit file-tier units into the pool. */

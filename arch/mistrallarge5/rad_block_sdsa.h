@@ -74,10 +74,14 @@ struct Sdsa {
     static constexpr int64_t kIdxDim   = 128;
     static constexpr int64_t kIdxKW    = kIdxDim + kIdxHeads; /* merged [wk; weights_proj] rows */
     static constexpr int64_t kTopk     = 2048;
-    /* Both caches page at 16 tokens. The selection is token-granular and the attention reads slots,
-     * so the page only sizes the block tables (ERNIE pages its latent at 1 for KV streaming, which
-     * this block does not do). */
+    /* Both caches page at 16 tokens on the resident path. The selection is token-granular and the
+     * attention reads slots, so the page only sizes the block tables. On the streamed BF16/FP8-DS
+     * path the core pages at ONE token instead (kCoreBlockStream): a selected token's block IS its
+     * slot, so the token-granular dsa_token_select output matches the block-granular kv_resolve's
+     * ids (the same reason ERNIE pages its latent at 1, rad_block_ernie_dsa.h). The dense-read
+     * indexer keeps 16-token pages and stays resident either way. */
     static constexpr int64_t kKvBlock  = 16;
+    static constexpr int64_t kCoreBlockStream = 1;
     static constexpr int64_t kIdxBytes = kIdxDim + 4;      /* 128 E4M3 + one f32 scale (§5.2) */
     static constexpr int64_t kFp8Row   = 2 * kHeadDim + 4 * (2 * kHeadDim / 128); /* 528 (§5.1) */
     static constexpr double  kScale    = 0.0625;           /* head_dim ** -0.5 (§3) */
@@ -100,6 +104,8 @@ struct Sdsa {
          * pass with one proposal row per sequence runs scoring, selection, attention and wo on S
          * rows instead of T. Used by the MTP head's SDSA layer when max_seqs > 1. */
         bool prune_history = false;
+        /* Indexer head count (dsa.n_heads: 4 on Nano, 8 on Flash). */
+        int64_t idx_heads = kIdxHeads;
     };
 
     /* Scratch shared by the eight layers (declare_wire once, then each layer's declare). */
@@ -130,6 +136,7 @@ struct Sdsa {
     Config  cfg{};
     int     layer = 0;
     int64_t local_q = kQDim;
+    int64_t idx_heads = kIdxHeads;
     int64_t score_cols = 0, score_rows = 0;
     bool    multi_chunk = false;
     bool    fuse_attn_q = false;
@@ -140,6 +147,13 @@ struct Sdsa {
     rad_op op_kv_store = 0, op_qnorm = 0, op_iqq = 0, op_idx_store = 0;
     rad_op op_gate = 0, op_score = 0, op_select = 0, op_attn = 0, op_ar = 0;
     rad_op op_cu_fill = 0, op_cu_add0 = 0, op_cu_add = 0;
+    /* The streamed core path: the store into the host mirror and the ring, and the resolve that
+     * turns the selection's block ids into ring slots. Both are zero when no ring is asked for
+     * (kvstream_op_gated), and the step then runs the resident path unchanged. */
+    rad_op op_kv_store_stream = 0, op_resolve = 0;
+    /* The core group's page size: kKvBlock resident, kCoreBlockStream streamed. The indexer is
+     * always kKvBlock. */
+    int64_t core_bs = kKvBlock;
     rad_buf pos_pruned = 0, q_pruned = 0, kw_pruned = 0;
     rad_op op_cu_iota = 0, op_pos_sub = 0, op_sel_in = 0, op_sel_kw = 0, op_sel_q = 0;
 
@@ -154,6 +168,17 @@ struct Sdsa {
     static bool fp8_kv_default(const Geom& g) {
         return g.kv_dtype && (!std::strcmp(g.kv_dtype, "fp8_e4m3") || !std::strcmp(g.kv_dtype, "fp8_ds"));
     }
+    /* Prefer canonical single-scoped `nm.f("%s.weight", stem)` (v2.11.0+ containers and
+     * rad-convert). Fall back to the v2.10.1 doubled-scope name (`mtp.mtp.blk.*`) when only that
+     * encoding exists in the container so existing Nano 95B / Flash 422B .rad files keep loading. */
+    static const char* resolve_stem(RadBuilder* b, Names& nm, const char* stem) {
+        RadEncoding e{};
+        if (weight_enc(b, nm.f("%s.weight", stem), &e)) return stem;
+        const char* legacy = nm.f("%s", stem);
+        if (std::strcmp(legacy, stem) != 0 && weight_enc(b, nm.f("%s.weight", legacy), &e))
+            return legacy;
+        return stem;
+    }
 
     /* An activation the trunk's linears read: its bf16 plane, and the trunk's codes unless the
      * linears are bf16 (ActQ::declare_trunk: an IQ8R trunk's rotated int8 pair, or a block-FP8
@@ -166,21 +191,26 @@ struct Sdsa {
     }
 
     /* The shared scratch. `w->in` and `w->out` are the caller's and must be set first. */
-    static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, Wire* w) {
-        if (!b || !w || g.n_embd != kEmbd || g.max_tok < 1 || g.max_ctx < 1 || g.max_seqs < 1 ||
-            g.world < 1 || kHeads % g.world)
+    static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, Wire* w,
+                            int64_t idx_heads = kIdxHeads) {
+        const int64_t heads_all = g.n_head_all > 0 ? g.n_head_all : kHeads;
+        const int64_t hdim = g.head_dim > 0 ? g.head_dim : kHeadDim;
+        if (!b || !w || g.n_embd < 1 || g.n_embd % RAD_MX_GROUP || hdim != kHeadDim ||
+            heads_all < 1 || idx_heads < 1 || idx_heads > 64 || g.max_tok < 1 || g.max_ctx < 1 ||
+            g.max_seqs < 1 || g.world < 1 || heads_all % g.world)
             return RAD_E_INVAL;
         if (!w->in.x || !w->out) return RAD_E_INVAL;
-        const int64_t T = g.max_tok, lq = kQDim / g.world;
+        const int64_t T = g.max_tok, q_dim = heads_all * kHeadDim, lq = q_dim / g.world;
+        const int64_t idx_kw = kIdxDim + idx_heads;
         int64_t sc_cols = 0, sc_rows = 0;
         score_bounds(g, &sc_cols, &sc_rows);
         w->qkv    = decl_b(b, nm.f("sdsa.qkv"), RAD_BF16, { T, lq + 2 * kHeadDim });
-        RAD_ARCH_TRY(declare_act(b, nm, g, &w->qin, "sdsa.qin", kEmbd));
-        w->iq     = decl_b(b, nm.f("sdsa.iq"), RAD_BF16, { T, kIdxHeads * kIdxDim });
-        w->iqq    = decl_b(b, nm.f("sdsa.iqq"), RAD_F8E4M3, { T * kIdxHeads, kIdxDim });
-        w->iqs    = decl_b(b, nm.f("sdsa.iqs"), RAD_F32, { T * kIdxHeads, 1 });
-        w->kw     = decl_b(b, nm.f("sdsa.kw"), RAD_BF16, { T, kIdxKW });
-        w->gate   = decl_b(b, nm.f("sdsa.gate"), RAD_F32, { T, kIdxHeads });
+        RAD_ARCH_TRY(declare_act(b, nm, g, &w->qin, "sdsa.qin", g.n_embd));
+        w->iq     = decl_b(b, nm.f("sdsa.iq"), RAD_BF16, { T, idx_heads * kIdxDim });
+        w->iqq    = decl_b(b, nm.f("sdsa.iqq"), RAD_F8E4M3, { T * idx_heads, kIdxDim });
+        w->iqs    = decl_b(b, nm.f("sdsa.iqs"), RAD_F32, { T * idx_heads, 1 });
+        w->kw     = decl_b(b, nm.f("sdsa.kw"), RAD_BF16, { T, idx_kw });
+        w->gate   = decl_b(b, nm.f("sdsa.gate"), RAD_F32, { T, idx_heads });
         w->scores = decl_b(b, nm.f("sdsa.scores"), RAD_F32, { sc_rows * sc_cols });
         w->slots  = decl_b(b, nm.f("sdsa.slots"), RAD_I32, { T, kTopk });
         w->length = decl_b(b, nm.f("sdsa.length"), RAD_I32, { T });
@@ -207,21 +237,27 @@ struct Sdsa {
         w = wire;
         layer = l;
         cfg = config;
-        if (!b || !ckpt || !out_caches || g.n_embd != kEmbd || g.max_tok < 1 || g.max_ctx < 1 ||
-            g.max_seqs < 1)
+        idx_heads = cfg.idx_heads;
+        const int64_t heads_all = g.n_head_all > 0 ? g.n_head_all : kHeads;
+        const int64_t hdim = g.head_dim > 0 ? g.head_dim : kHeadDim;
+        if (!b || !ckpt || !out_caches || g.n_embd < 1 || g.n_embd % RAD_MX_GROUP ||
+            hdim != kHeadDim || heads_all < 1 || idx_heads < 1 || idx_heads > 64 ||
+            g.max_tok < 1 || g.max_ctx < 1 || g.max_seqs < 1)
             return RAD_E_INVAL;
-        if (kHeads % g.world || g.attn_world != g.world || g.attn_zero) {
-            fprintf(stderr, "radiance: mistrallarge5's sparse attention splits its 16 query heads "
+        if (heads_all % g.world || g.attn_world != g.world || g.attn_zero) {
+            fprintf(stderr, "radiance: mistrallarge5's sparse attention splits its %lld query heads "
                             "evenly and replicates its one K/V head; world_size %d (attention "
-                            "world %d) does not divide 16\n", g.world, g.attn_world);
+                            "world %d) does not divide %lld\n",
+                    (long long)heads_all, g.world, g.attn_world, (long long)heads_all);
             return RAD_E_UNSUPPORTED;
         }
         if (!w.in.x || !w.out || !w.qkv || !w.qin.x || !w.iq || !w.iqq || !w.iqs || !w.kw ||
             !w.gate || !w.scores || !w.slots || !w.length || !w.attn.x)
             return RAD_E_INVAL;
-        const int64_t T = g.max_tok;
+        const int64_t T = g.max_tok, embd = g.n_embd, q_dim = heads_all * kHeadDim;
+        const int64_t idx_kw = kIdxDim + idx_heads;
         const auto wg = grp_layer(l);
-        local_q = kQDim / g.world;
+        local_q = q_dim / g.world;
         score_bounds(g, &score_cols, &score_rows);
         multi_chunk = g.max_seqs > 1;
         if (multi_chunk && (!w.cu_step || !w.cu_part)) return RAD_E_INVAL;
@@ -234,26 +270,30 @@ struct Sdsa {
             q_pruned   = decl_b(b, nm.f("blk.%d.sdsa.q_pruned", l), RAD_BF16,
                                 { g.max_seqs, local_q });
             kw_pruned  = decl_b(b, nm.f("blk.%d.sdsa.kw_pruned", l), RAD_BF16,
-                                { g.max_seqs, kIdxHeads });
+                                { g.max_seqs, idx_heads });
             if (!pos_pruned || !q_pruned || !kw_pruned) return RAD_E_INVAL;
         }
 
         /* 1. q | k | v. A rank owns its query heads and the whole K and V head: a span per row part
          * (AttnQ's replicated-KV form). */
-        char qkv_stem[64], wqb_stem[64], wkw_stem[64], wo_stem[64];
-        std::snprintf(qkv_stem, sizeof qkv_stem, "blk.%d.attn_qkv", l);
-        std::snprintf(wqb_stem, sizeof wqb_stem, "blk.%d.attn_idx_wq_b", l);
-        std::snprintf(wkw_stem, sizeof wkw_stem, "blk.%d.attn_idx_wkw", l);
-        std::snprintf(wo_stem,  sizeof wo_stem,  "blk.%d.attn_output", l);
+        char qkv_buf[64], wqb_buf[64], wkw_buf[64], wo_buf[64];
+        std::snprintf(qkv_buf, sizeof qkv_buf, "blk.%d.attn_qkv", l);
+        std::snprintf(wqb_buf, sizeof wqb_buf, "blk.%d.attn_idx_wq_b", l);
+        std::snprintf(wkw_buf, sizeof wkw_buf, "blk.%d.attn_idx_wkw", l);
+        std::snprintf(wo_buf,  sizeof wo_buf,  "blk.%d.attn_output", l);
+        const char* qkv_stem = resolve_stem(b, nm, qkv_buf);
+        const char* wqb_stem = resolve_stem(b, nm, wqb_buf);
+        const char* wkw_stem = resolve_stem(b, nm, wkw_buf);
+        const char* wo_stem  = resolve_stem(b, nm, wo_buf);
         RAD_ARCH_TRY(qkv.declare(b, nm, g, qkv_stem, local_q + 2 * kHeadDim,
-                                 kEmbd, RAD_SHARD_ROW, wg,
+                                 embd, RAD_SHARD_ROW, wg,
                                  { nm.ckpt("%s.wq.weight", ckpt), nm.ckpt("%s.wk.weight", ckpt),
                                    nm.ckpt("%s.wv.weight", ckpt) },
                                  w.in, w.qkv, 0, { local_q, kHeadDim, kHeadDim }));
         if (g.world > 1) {
             const int64_t lo[3] = { (int64_t)g.rank * local_q, 0, 0 };
             const int64_t hi[3] = { lo[0] + local_q, kHeadDim, kHeadDim };
-            const int64_t tot[3] = { kQDim, kHeadDim, kHeadDim };
+            const int64_t tot[3] = { q_dim, kHeadDim, kHeadDim };
             RAD_ARCH_TRY(qkv.span_parts(b, lo, hi, tot, 3));
         }
 
@@ -276,49 +316,75 @@ struct Sdsa {
             if (rep) RAD_ARCH_TRY(rad_kv_group_replicated(b, out_caches->core));
         }
         RAD_ARCH_TRY(rad_bind_layer_kv(b, l, out_caches->core));
+        /* The streamed core path exists only when a ring was asked for (Geom::kv_resident, which
+         * kvstream_op_gated turns into the streamed rows' declaration) and the row resolved, so a
+         * resident build declares neither and stays byte-identical. Both core formats page at one
+         * token when streamed so the token-granular dsa_token_select output matches the
+         * block-granular kv_resolve's ids. */
+        const bool stream_core =
+            g.kv_resident > 0 && rad_op_declared(b, "kv_store_streamed") != 0;
+        core_bs = stream_core ? kCoreBlockStream : kKvBlock;
         op_kv_store = cfg.fp8_kv
             ? rw(b, RAD_OP(b, "kv_store_fp8ds",
                            RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", kHeadDim),
-                                      RAD_INT("block_size", kKvBlock)),
+                                      RAD_INT("block_size", core_bs)),
                            RAD_NOWEIGHTS),
                  { w.qkv }, {})
             : rw(b, RAD_OP(b, "kv_store",
                            RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", kHeadDim),
-                                      RAD_INT("n_head_kv", 1), RAD_INT("block_size", kKvBlock),
+                                      RAD_INT("n_head_kv", 1), RAD_INT("block_size", core_bs),
                                       RAD_STR("kv_dtype", "bf16")),
                            RAD_NOWEIGHTS),
                  { w.qkv }, {});
-        if (!op_kv_store || rad_kv_block_size(b, out_caches->core) != kKvBlock) return RAD_E_INVAL;
+        if (!op_kv_store || rad_kv_block_size(b, out_caches->core) != core_bs) return RAD_E_INVAL;
+        /* The streamed store and the resolve (rad_block_ernie_dsa.h is the precedent). The
+         * store's row format follows the cache: BF16 writes [K | V], while FP8-DS writes the exact
+         * 528-byte row consumed by mqa_attn_sparse_h256_fp8ds. The resolve's sel_pitch is the
+         * selection row pitch kTopk: with one-token pages a selected token's block IS its slot, so
+         * the resolve rewrites each entry as `ring_slot * 1 + 0`. */
+        if (stream_core) {
+            op_kv_store_stream = rw(b, RAD_OP(b, "kv_store_streamed",
+                                              RAD_PARAMS(RAD_RANGE("M", 1, T),
+                                                         RAD_INT("head_dim", kHeadDim),
+                                                         RAD_INT("n_head_kv", 1),
+                                                         RAD_INT("block_size", core_bs),
+                                                         RAD_STR("kv_dtype", cfg.fp8_kv ? "fp8_ds" : "bf16")),
+                                              RAD_NOWEIGHTS),
+                                    { w.qkv }, {});
+            if (!op_kv_store_stream) return RAD_E_INVAL;
+            op_resolve = kv_resolve_declare(b, g, out_caches->core, w.slots, w.length, kTopk);
+            if (!op_resolve) return RAD_E_INVAL;
+        }
 
         /* 3. Indexer query: LayerNorm(x; q_input_norm) -> wq_b -> FP8 per (token, head). */
         const char* qnw = nm.f("blk.%d.attn_idx_qnorm.weight", l);
         const char* qnb = nm.f("blk.%d.attn_idx_qnorm.bias", l);
         RAD_ARCH_TRY(map_copy(b, qnw, nm.ckpt("%s.indexer.q_input_norm.weight", ckpt)));
         RAD_ARCH_TRY(map_copy(b, qnb, nm.ckpt("%s.indexer.q_input_norm.bias", ckpt)));
-        w_qn_w = decl_w(b, qnw, RAD_F32, { kEmbd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, wg);
-        w_qn_b = decl_w(b, qnb, RAD_F32, { kEmbd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, wg);
+        w_qn_w = decl_w(b, qnw, RAD_F32, { embd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, wg);
+        w_qn_b = decl_w(b, qnb, RAD_F32, { embd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, wg);
         if (!w_qn_w || !w_qn_b) return RAD_E_INVAL;
         if (prune) {
             op_sel_in = rw(b, RAD_OP(b, "gather_rows",
-                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs), RAD_INT("n", kEmbd),
+                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs), RAD_INT("n", embd),
                                                 RAD_STR("dtype", "bf16")),
                                      RAD_NOWEIGHTS),
                            { w.in.x }, { w.out });
             if (!op_sel_in) return RAD_E_INVAL;
         }
         op_qnorm = rw(b, RAD_OP(b, "layernorm",
-                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kEmbd),
+                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", embd),
                                            RAD_F64("eps", kIdxEps), RAD_STR("dtype", "bf16")),
                                 RAD_WEIGHTS(w_qn_w, w_qn_b)),
                       { w.in.x }, { w.qin.x });
         if (!op_qnorm) return RAD_E_INVAL;
         if (prune) RAD_ARCH_TRY(rad_op_reads(b, op_qnorm, RAD_BUFS(w.out)));
-        if (w.qin.cq()) RAD_ARCH_TRY(qin_quant.declare(b, g, w.qin, kEmbd));
+        if (w.qin.cq()) RAD_ARCH_TRY(qin_quant.declare(b, g, w.qin, embd));
         RAD_ARCH_TRY(idx_wq_b.declare(b, nm, g, wqb_stem,
-                                      kIdxHeads * kIdxDim, kEmbd, RAD_SHARD_NONE, wg,
+                                      idx_heads * kIdxDim, embd, RAD_SHARD_NONE, wg,
                                       { nm.ckpt("%s.indexer.wq_b.weight", ckpt) }, w.qin, w.iq));
         op_iqq = rw(b, RAD_OP(b, "dsa_quant",
-                              RAD_PARAMS(RAD_RANGE("M", 1, T * kIdxHeads), RAD_INT("n", kIdxDim),
+                              RAD_PARAMS(RAD_RANGE("M", 1, T * idx_heads), RAD_INT("n", kIdxDim),
                                          RAD_STR("dtype", "bf16")),
                               RAD_NOWEIGHTS),
                     { w.iq }, { w.iqq, w.iqs });
@@ -328,11 +394,11 @@ struct Sdsa {
          * in the checkpoint; §2), k_norm, FP8 per token, into the index cache. */
         Geom bg = g;
         bg.w_bf16 = true;
-        RAD_ARCH_TRY(idx_wkw.declare(b, nm, bg, wkw_stem, kIdxKW, kEmbd,
+        RAD_ARCH_TRY(idx_wkw.declare(b, nm, bg, wkw_stem, idx_kw, embd,
                                      RAD_SHARD_NONE, wg,
                                      { nm.ckpt("%s.indexer.wk.weight", ckpt),
                                        nm.ckpt("%s.indexer.weights_proj.weight", ckpt) },
-                                     w.in, w.kw, 0, { kIdxDim, kIdxHeads }));
+                                     w.in, w.kw, 0, { kIdxDim, idx_heads }));
         const char* knw = nm.f("blk.%d.attn_idx_knorm.weight", l);
         const char* knb = nm.f("blk.%d.attn_idx_knorm.bias", l);
         RAD_ARCH_TRY(map_copy(b, knw, nm.ckpt("%s.indexer.k_norm.weight", ckpt)));
@@ -364,12 +430,12 @@ struct Sdsa {
         if (prune) {
             op_sel_kw = rw(b, RAD_OP(b, "gather_rows",
                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
-                                                RAD_INT("n", kIdxHeads), RAD_STR("dtype", "bf16")),
+                                                RAD_INT("n", idx_heads), RAD_STR("dtype", "bf16")),
                                      RAD_NOWEIGHTS),
                            { w.kw }, { kw_pruned });
             if (!op_sel_kw) return RAD_E_INVAL;
         }
-        op_gate = cast_op(b, T, kIdxHeads, "bf16", "f32", w.kw, w.gate);
+        op_gate = cast_op(b, T, idx_heads, "bf16", "f32", w.kw, w.gate);
         if (!op_gate) return RAD_E_INVAL;
         if (prune) RAD_ARCH_TRY(rad_op_reads(b, op_gate, RAD_BUFS(kw_pruned)));
 
@@ -409,14 +475,14 @@ struct Sdsa {
         }
         op_score = rw(b, RAD_OP(b, "dsa_token_score",
                                 RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kIdxDim),
-                                           RAD_INT("heads", kIdxHeads), RAD_INT("window", 0),
+                                           RAD_INT("heads", idx_heads), RAD_INT("window", 0),
                                            RAD_INT("block_size", kKvBlock),
                                            RAD_INT("seqs", g.max_seqs), RAD_STR("dtype", "fp8_e4m3")),
                                 RAD_NOWEIGHTS),
                       { w.iqq, w.iqs, w.gate }, { w.scores });
         op_select = rw(b, RAD_OP(b, "dsa_token_select",
                                  RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("topk", kTopk),
-                                            RAD_INT("window", 0), RAD_INT("block_size", kKvBlock),
+                                            RAD_INT("window", 0), RAD_INT("block_size", core_bs),
                                             RAD_INT("seqs", g.max_seqs)),
                                  RAD_NOWEIGHTS),
                        { w.scores }, { w.slots, w.length });
@@ -444,9 +510,9 @@ struct Sdsa {
                       w.attn.cq() && w.attn.cs() &&
                       (w.attn.cg() == RAD_SCALE_GROUP || w.attn.cg() == RAD_I8_GROUP_WIDE);
         op_attn = rw(b, RAD_OP(b, "mqa_attn_sparse",
-                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("heads", kHeads / g.world),
+                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("heads", heads_all / g.world),
                                           RAD_INT("head_dim", kHeadDim),
-                                          RAD_INT("block_size", kKvBlock), RAD_F64("scale", kScale),
+                                          RAD_INT("block_size", core_bs), RAD_F64("scale", kScale),
                                           RAD_STR("dtype", "bf16"),
                                           RAD_STR("kv_dtype", cfg.fp8_kv ? "fp8_ds" : "bf16")),
                                RAD_NOWEIGHTS),
@@ -458,7 +524,7 @@ struct Sdsa {
         RAD_ARCH_TRY(rad_op_reads(b, op_attn, RAD_BUFS(w.iqq, w.iqs, w.gate)));
         if (multi_chunk) RAD_ARCH_TRY(rad_op_reads(b, op_attn, RAD_BUFS(w.cu_step, w.cu_part)));
         if (!fuse_attn_q && w.attn.cq()) RAD_ARCH_TRY(attn_quant.declare(b, g, w.attn, local_q));
-        RAD_ARCH_TRY(wo.declare(b, nm, g, wo_stem, kEmbd, local_q,
+        RAD_ARCH_TRY(wo.declare(b, nm, g, wo_stem, embd, local_q,
                                 RAD_SHARD_COL, wg, { nm.ckpt("%s.wo.weight", ckpt) }, w.attn,
                                 w.out));
         if (g.world > 1 && cfg.reduce_out) {
@@ -467,6 +533,66 @@ struct Sdsa {
         }
         caches = *out_caches;
         return RAD_OK;
+    }
+
+    /* The core store under the streaming ordering (core/kvstream/stage.h; the precedent is
+     * AttnGatedQ::store_cache / ::store_kv and rad_block_ernie_dsa.h). A streamed group writes its
+     * host mirror always and the ring slot only where the residency map names one; the stage wait
+     * goes immediately before the store, and a staged pass also stores at block-id identity, which
+     * is how the stage view is read. A cache-only pass (no attention) on a staged pass must not
+     * touch VRAM at all, so it writes the new chunk into the host mirror only. */
+    bool store_core(RadCtx* ctx, const RadKVGroupBatch* cb, int64_t T, bool cache_only) const {
+        if (!cb->stream) {
+            RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
+                        bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
+                        praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
+            return true;
+        }
+        const KVStreamLayer L = kv_stream_layer(ctx, caches.core, layer, cb);
+        if (!op_kv_store_stream || !L.host || L.blocks <= 0) {
+            rad_step_fail(ctx, "mistrallarge5 sdsa: the core KV group streams but this build "
+                               "declared no kv_store_streamed row to write its host mirror with");
+            return false;
+        }
+        if (cache_only && rad_kv_stage_layer(ctx, caches.core, cb, -1) != 0) {
+            RAD_ISSUE_N(ctx, op_kv_store_stream, T,
+                        bcol(w.qkv, local_q, kHeadDim, T),
+                        bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
+                        praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer),
+                        praw(L.res, RAD_I32, L.blocks),
+                        praw2(L.host, RAD_U8, L.blocks, L.bbytes), RAD_NONE);
+            return true;
+        }
+        const bool staged = kv_stage_wait(ctx, caches.core, cb, layer);
+        RAD_ISSUE_N(ctx, op_kv_store_stream, T,
+                    bcol(w.qkv, local_q, kHeadDim, T),
+                    bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
+                    praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer),
+                    praw(L.res, RAD_I32, L.blocks),
+                    praw2(L.host, RAD_U8, L.blocks, L.bbytes),
+                    staged ? RAD_NONE : praw(L.slot_block, RAD_I32, L.slots));
+        if (staged)
+            RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
+                        bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
+                        praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
+        return true;
+    }
+
+    /* The resolve between this layer's select and its attention, for ring passes only: a staged
+     * pass reads block ids directly and never resolves, and a covered pass's ids ARE its slots.
+     * `rows` is the selection's row count, which the pruned and tail variants narrow. */
+    bool resolve_core(RadCtx* ctx, const RadKVGroupBatch* cb, int64_t rows) const {
+        if (!cb->stream || rows <= 0 || cb->stream->covered) return true;
+        if (kv_stage_layer(ctx, caches.core, cb, layer)) return true;
+        const KVStreamLayer L = kv_stream_layer(ctx, caches.core, layer, cb);
+        if (!op_resolve || !L.host || L.blocks <= 0 || L.slots <= 0) {
+            rad_step_fail(ctx, "mistrallarge5 sdsa: the core KV group streams but this build "
+                               "declared no kv_resolve for its selection");
+            return false;
+        }
+        kv_resolve_issue(ctx, op_resolve, L, brow_slice(w.slots, 0, rows, kTopk),
+                         brow_slice(w.length, 0, rows, 1), caches.core, layer, rows);
+        return true;
     }
 
     void step(RadCtx* ctx, const RadBatch* batch) const {
@@ -480,9 +606,9 @@ struct Sdsa {
             rad_step_fail(ctx, "mistrallarge5 sdsa: missing core/index KV batch or sequence bounds");
             return;
         }
-        if (cb->stream || ib->stream) {
-            rad_step_fail(ctx, "mistrallarge5 sdsa: KV streaming of the sparse-attention caches is not "
-                               "implemented");
+        /* The indexer group is dense_read and stays resident; only the core group streams. */
+        if (ib->stream) {
+            rad_step_fail(ctx, "mistrallarge5 sdsa: the indexer KV group does not stream");
             return;
         }
         if (T > score_rows && S > 1 && (!op_cu_fill || !op_cu_add0 || !op_cu_add || S > g.max_seqs)) {
@@ -490,8 +616,10 @@ struct Sdsa {
             return;
         }
 
+        /* Both block tables span the same token range in their own page units: the indexer at
+         * kKvBlock, the core at core_bs (one token on the streamed path). */
         const int64_t live_cols = ib->block_table_pitch * kKvBlock;
-        if (live_cols != cb->block_table_pitch * kKvBlock || live_cols > score_cols) {
+        if (live_cols != cb->block_table_pitch * core_bs || live_cols > score_cols) {
             rad_step_fail(ctx, "mistrallarge5 sdsa: block table pitch mismatch or exceeds max_ctx");
             return;
         }
@@ -499,9 +627,7 @@ struct Sdsa {
 
         /* 1-2. q | k | v, and K, V into the core cache before anything reads it. */
         qkv.step(ctx, w.in, w.qkv, T);
-        RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
-                    bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
-                    praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
+        if (!store_core(ctx, cb, T, false)) return;
 
         /* 3. Indexer query (skipped when live_cols <= kTopk: every causal key fits in top-k). */
         if (!take_all) {
@@ -509,8 +635,8 @@ struct Sdsa {
                         brows(w.qin.x, T));
             qin_quant.step(ctx, T);
             idx_wq_b.step(ctx, w.qin, w.iq, T);
-            RAD_ISSUE_N(ctx, op_iqq, T * kIdxHeads, brows(w.iq, T), brows(w.iqq, T * kIdxHeads),
-                        brows(w.iqs, T * kIdxHeads));
+            RAD_ISSUE_N(ctx, op_iqq, T * idx_heads, brows(w.iq, T), brows(w.iqq, T * idx_heads),
+                        brows(w.iqs, T * idx_heads));
         }
 
         /* 4. Indexer key into its cache (always populated for future longer steps), and gate. */
@@ -518,7 +644,7 @@ struct Sdsa {
         RAD_ISSUE_N(ctx, op_idx_store, T, bcol(w.kw, 0, kIdxDim, T), RAD_NONE,
                     praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer),
                     RAD_W(w_kn_w), RAD_W(w_kn_b),
-                    take_all ? RAD_NONE : bcol(w.kw, kIdxDim, kIdxHeads, T),
+                    take_all ? RAD_NONE : bcol(w.kw, kIdxDim, idx_heads, T),
                     take_all ? RAD_NONE : brows(w.gate, T));
 
         /* 5. Score and select: when live_cols <= kTopk, select emits all causal slots directly
@@ -540,7 +666,7 @@ struct Sdsa {
             const int64_t single_lim = S > 1 ? std::max<int64_t>(score_rows, pack_rows) : pack_rows;
             if (T <= single_lim) {
                 const RadOperand sc = brows(w.scores, T * live_cols);
-                RAD_ISSUE_N(ctx, op_score, T, brows(w.iqq, T * kIdxHeads), brows(w.iqs, T * kIdxHeads),
+                RAD_ISSUE_N(ctx, op_score, T, brows(w.iqq, T * idx_heads), brows(w.iqs, T * idx_heads),
                             brows(w.gate, T), kv_cache(caches.index, layer),
                             praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch),
                             praw(batch->positions, RAD_I32, T),
@@ -567,9 +693,9 @@ struct Sdsa {
                         : praw(batch->cu_seqlens, RAD_I32, S + 1);
                     const RadOperand sc = brows(w.scores, rn * live_cols);
                     RAD_ISSUE_N(ctx, op_score, rn,
-                                brow_slice(w.iqq, r0 * kIdxHeads, rn * kIdxHeads, kIdxDim),
-                                brow_slice(w.iqs, r0 * kIdxHeads, rn * kIdxHeads, 1),
-                                brow_slice(w.gate, r0, rn, kIdxHeads), kv_cache(caches.index, layer),
+                                brow_slice(w.iqq, r0 * idx_heads, rn * idx_heads, kIdxDim),
+                                brow_slice(w.iqs, r0 * idx_heads, rn * idx_heads, 1),
+                                brow_slice(w.gate, r0, rn, idx_heads), kv_cache(caches.index, layer),
                                 praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch),
                                 praw(batch->positions + r0, RAD_I32, rn), cu_opd, sc, RAD_NONE);
                     RAD_ISSUE_N(ctx, op_select, rn, sc,
@@ -579,6 +705,10 @@ struct Sdsa {
                 }
             }
         }
+
+        /* 5b. Ring passes resolve the selection's block ids to ring slots between select and
+         * attention; a staged pass reads block ids directly and a covered pass's ids are slots. */
+        if (!resolve_core(ctx, cb, T)) return;
 
         /* 6. Attention, wo, and the reduction. */
         if (fuse_attn_q) {
@@ -590,8 +720,9 @@ struct Sdsa {
                         brows(w.slots, T), brows(w.length, T), brows(w.attn.x, T));
             attn_quant.step(ctx, T);
         }
+        if (cb->stream) kv_stage_next(ctx, caches.core, layer);
         wo.step(ctx, w.attn, w.out, T);
-        if (op_ar) RAD_ISSUE_N(ctx, op_ar, T * kEmbd, brows(w.out, T), RAD_NONE);
+        if (op_ar) RAD_ISSUE_N(ctx, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
     }
 
     /* Cache-only pass for MTP history chunks with no proposal rows (n_draft_out == 0): populates
@@ -606,15 +737,14 @@ struct Sdsa {
             rad_step_fail(ctx, "mistrallarge5 sdsa: missing core/index KV batch");
             return;
         }
-        if (cb->stream || ib->stream) {
-            rad_step_fail(ctx, "mistrallarge5 sdsa: KV streaming of the sparse-attention caches is not "
-                               "implemented");
+        if (ib->stream) {
+            rad_step_fail(ctx, "mistrallarge5 sdsa: the indexer KV group does not stream");
             return;
         }
         qkv.step(ctx, w.in, w.qkv, T);
-        RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
-                    bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
-                    praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
+        /* No attention launch on this pass, so no resolve and no stage-next: on a staged pass
+         * store_core writes the new chunk into the host mirror only. */
+        if (!store_core(ctx, cb, T, true)) return;
         idx_wkw.step(ctx, w.in, w.kw, T);
         RAD_ISSUE_N(ctx, op_idx_store, T, bcol(w.kw, 0, kIdxDim, T), RAD_NONE,
                     praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer),
@@ -636,13 +766,12 @@ struct Sdsa {
             return;
         }
         const int64_t live_cols = ib->block_table_pitch * kKvBlock;
-        if (live_cols != cb->block_table_pitch * kKvBlock || live_cols > score_cols) {
+        if (live_cols != cb->block_table_pitch * core_bs || live_cols > score_cols) {
             rad_step_fail(ctx, "mistrallarge5 sdsa: block table pitch mismatch or exceeds max_ctx");
             return;
         }
-        if (cb->stream || ib->stream) {
-            rad_step_fail(ctx, "mistrallarge5 sdsa: KV streaming of the sparse-attention caches is not "
-                               "implemented");
+        if (ib->stream) {
+            rad_step_fail(ctx, "mistrallarge5 sdsa: the indexer KV group does not stream");
             return;
         }
         const bool take_all = (live_cols <= kTopk);
@@ -650,16 +779,14 @@ struct Sdsa {
         /* Follow declaration order (qkv -> q-indexer -> kw/index-store -> gate -> score/select ->
          * attn) so transient scratch buffers (qin, iq, kw) never violate arena liveness. */
         qkv.step(ctx, w.in, w.qkv, T);
-        RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
-                    bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
-                    praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
+        if (!store_core(ctx, cb, T, false)) return;
         if (!take_all) {
-            RAD_ISSUE_N(ctx, op_qnorm, 1, brow_slice(w.in.x, last, 1, kEmbd), RAD_W(w_qn_w),
+            RAD_ISSUE_N(ctx, op_qnorm, 1, brow_slice(w.in.x, last, 1, g.n_embd), RAD_W(w_qn_w),
                         RAD_W(w_qn_b), brows(w.qin.x, 1));
             qin_quant.step(ctx, 1);
             idx_wq_b.step(ctx, w.qin, w.iq, 1);
-            RAD_ISSUE_N(ctx, op_iqq, kIdxHeads, brows(w.iq, 1), brows(w.iqq, kIdxHeads),
-                        brows(w.iqs, kIdxHeads));
+            RAD_ISSUE_N(ctx, op_iqq, idx_heads, brows(w.iq, 1), brows(w.iqq, idx_heads),
+                        brows(w.iqs, idx_heads));
         }
         idx_wkw.step(ctx, w.in, w.kw, T);
         RAD_ISSUE_N(ctx, op_idx_store, T, bcol(w.kw, 0, kIdxDim, T), RAD_NONE,
@@ -672,10 +799,10 @@ struct Sdsa {
                         praw2(cb->block_table, RAD_I32, 1, cb->block_table_pitch),
                         pos1, cu1, brows(w.slots, 1), brows(w.length, 1));
         } else {
-            RAD_ISSUE_N(ctx, op_gate, 1, bcol_at(w.kw, last, kIdxKW, kIdxDim, kIdxHeads, 1),
+            RAD_ISSUE_N(ctx, op_gate, 1, bcol_at(w.kw, last, kIdxDim + idx_heads, kIdxDim, idx_heads, 1),
                         brows(w.gate, 1));
             const RadOperand sc = brows(w.scores, live_cols);
-            RAD_ISSUE_N(ctx, op_score, 1, brows(w.iqq, kIdxHeads), brows(w.iqs, kIdxHeads),
+            RAD_ISSUE_N(ctx, op_score, 1, brows(w.iqq, idx_heads), brows(w.iqs, idx_heads),
                         brows(w.gate, 1), kv_cache(caches.index, layer),
                         praw2(ib->block_table, RAD_I32, 1, ib->block_table_pitch),
                         pos1, cu1, sc, RAD_NONE);
@@ -683,6 +810,7 @@ struct Sdsa {
                         praw2(cb->block_table, RAD_I32, 1, cb->block_table_pitch),
                         pos1, cu1, brows(w.slots, 1), brows(w.length, 1));
         }
+        if (!resolve_core(ctx, cb, 1)) return;
         if (fuse_attn_q) {
             RAD_ISSUE_N(ctx, op_attn, 1,
                         bcol_at(w.qkv, last, local_q + 2 * kHeadDim, 0, local_q, 1),
@@ -695,8 +823,9 @@ struct Sdsa {
                         brows(w.attn.x, 1));
             attn_quant.step(ctx, 1);
         }
+        if (cb->stream) kv_stage_next(ctx, caches.core, layer);
         wo.step(ctx, w.attn, w.out, 1);
-        if (op_ar) RAD_ISSUE_N(ctx, op_ar, kEmbd, brows(w.out, 1), RAD_NONE);
+        if (op_ar) RAD_ISSUE_N(ctx, op_ar, g.n_embd, brows(w.out, 1), RAD_NONE);
     }
 
     /* Whether a multi-sequence history pass can prune scoring, selection, attention and wo from T
@@ -715,7 +844,7 @@ struct Sdsa {
             cb->block_table_pitch < 1 || ib->block_table_pitch < 1)
             return false;
         const int64_t live_cols = ib->block_table_pitch * kKvBlock;
-        if (live_cols != cb->block_table_pitch * kKvBlock || live_cols > score_cols) return false;
+        if (live_cols != cb->block_table_pitch * core_bs || live_cols > score_cols) return false;
         if (live_cols > kTopk) {
             const int64_t score_floats = score_rows * score_cols;
             const int64_t pack_rows = std::min<int64_t>(
@@ -740,13 +869,12 @@ struct Sdsa {
             return;
         }
         const int64_t live_cols = ib->block_table_pitch * kKvBlock;
-        if (live_cols != cb->block_table_pitch * kKvBlock || live_cols > score_cols) {
+        if (live_cols != cb->block_table_pitch * core_bs || live_cols > score_cols) {
             rad_step_fail(ctx, "mistrallarge5 sdsa: block table pitch mismatch or exceeds max_ctx");
             return;
         }
-        if (cb->stream || ib->stream) {
-            rad_step_fail(ctx, "mistrallarge5 sdsa: KV streaming of the sparse-attention caches is not "
-                               "implemented");
+        if (ib->stream) {
+            rad_step_fail(ctx, "mistrallarge5 sdsa: the indexer KV group does not stream");
             return;
         }
         const bool take_all = (live_cols <= kTopk);
@@ -754,24 +882,22 @@ struct Sdsa {
         /* Follow declaration order (qkv -> q-indexer -> kw/index-store -> gate -> cu/pos ->
          * score/select -> attn) so every transient buffer stays within its planned live range. */
         qkv.step(ctx, w.in, w.qkv, T);
-        RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
-                    bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
-                    praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
+        if (!store_core(ctx, cb, T, false)) return;
         if (!take_all) {
             RAD_ISSUE_N(ctx, op_sel_in, S, brows(w.in.x, T), ids, brows(w.out, S));
             RAD_ISSUE_N(ctx, op_qnorm, S, brows(w.out, S), RAD_W(w_qn_w), RAD_W(w_qn_b),
                         brows(w.qin.x, S));
             qin_quant.step(ctx, S);
             idx_wq_b.step(ctx, w.qin, w.iq, S);
-            RAD_ISSUE_N(ctx, op_iqq, S * kIdxHeads, brows(w.iq, S), brows(w.iqq, S * kIdxHeads),
-                        brows(w.iqs, S * kIdxHeads));
+            RAD_ISSUE_N(ctx, op_iqq, S * idx_heads, brows(w.iq, S), brows(w.iqq, S * idx_heads),
+                        brows(w.iqs, S * idx_heads));
         }
         idx_wkw.step(ctx, w.in, w.kw, T);
         RAD_ISSUE_N(ctx, op_idx_store, T, bcol(w.kw, 0, kIdxDim, T), RAD_NONE,
                     praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer),
                     RAD_W(w_kn_w), RAD_W(w_kn_b), RAD_NONE, RAD_NONE);
         if (!take_all) {
-            RAD_ISSUE_N(ctx, op_sel_kw, S, bcol(w.kw, kIdxDim, kIdxHeads, T), ids,
+            RAD_ISSUE_N(ctx, op_sel_kw, S, bcol(w.kw, kIdxDim, idx_heads, T), ids,
                         brows(kw_pruned, S));
             RAD_ISSUE_N(ctx, op_gate, S, brows(kw_pruned, S), brows(w.gate, S));
         }
@@ -788,7 +914,7 @@ struct Sdsa {
                         pos_s, cu_s, brows(w.slots, S), brows(w.length, S));
         } else {
             const RadOperand sc = brows(w.scores, S * live_cols);
-            RAD_ISSUE_N(ctx, op_score, S, brows(w.iqq, S * kIdxHeads), brows(w.iqs, S * kIdxHeads),
+            RAD_ISSUE_N(ctx, op_score, S, brows(w.iqq, S * idx_heads), brows(w.iqs, S * idx_heads),
                         brows(w.gate, S), kv_cache(caches.index, layer),
                         praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch),
                         pos_s, cu_s, sc, RAD_NONE);
@@ -796,6 +922,7 @@ struct Sdsa {
                         praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
                         pos_s, cu_s, brows(w.slots, S), brows(w.length, S));
         }
+        if (!resolve_core(ctx, cb, S)) return;
         RAD_ISSUE_N(ctx, op_sel_q, S, bcol(w.qkv, 0, local_q, T), ids, brows(q_pruned, S));
         if (fuse_attn_q) {
             RAD_ISSUE_N(ctx, op_attn, S, brows(q_pruned, S), kv_cache(caches.core, layer),
@@ -806,8 +933,9 @@ struct Sdsa {
                         brows(w.slots, S), brows(w.length, S), brows(w.attn.x, S));
             attn_quant.step(ctx, S);
         }
+        if (cb->stream) kv_stage_next(ctx, caches.core, layer);
         wo.step(ctx, w.attn, w.out, S);
-        if (op_ar) RAD_ISSUE_N(ctx, op_ar, S * kEmbd, brows(w.out, S), RAD_NONE);
+        if (op_ar) RAD_ISSUE_N(ctx, op_ar, S * g.n_embd, brows(w.out, S), RAD_NONE);
     }
 };
 

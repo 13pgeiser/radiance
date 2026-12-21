@@ -373,6 +373,11 @@ extern "C" int rad_ct_wall_clock_khz(int device) {
     return 100000;
 }
 
+extern "C" int rad_ct_pci_bus_id(int device, char* buf, int n) {
+    buf[0] = 0;
+    return hipDeviceGetPCIBusId(buf, n, device) == hipSuccess && buf[0] ? 0 : -1;
+}
+
 extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T, int ne, void* const* map,
                                   rad::CtPools pools, const int8_t* aq, const float* as, int rows,
                                   int n_embd, int n_as, int top_k, int cap, int check,

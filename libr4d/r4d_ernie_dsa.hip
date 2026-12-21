@@ -4293,7 +4293,7 @@ extern "C" int r4d_rad_dsa_index_store(const RadArgs* a, RadStream s) {
     const unsigned gx_u = (unsigned)gx;
     const unsigned blk_thr = (M <= 4) ? (unsigned)(M * 32) : 128u;
     const unsigned blk_w = blk_thr / 32u;
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && gx * (long)blk_w <= 384 && gx <= 128;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
     const unsigned gx_launch = (chain || M <= 4) ? gx_u : r4d_cliff_rows(gx_u, 1u, blk_w);
 
     if (!fused) {
@@ -4380,7 +4380,186 @@ extern "C" int r4d_rad_dsa_index_store(const RadArgs* a, RadStream s) {
                     (long)sm->stride[0], (long)cache->stride[0], (long)cache->stride[2], gip, gop);
 }
 
+namespace tscore {
+constexpr int kWaves = 4, kRT = 2, kRows = kWaves * kRT * 16, kNK = 64, kCT = kNK / 16;
+}
+
+template <int H>
+__global__ __launch_bounds__(tscore::kWaves * 32) void dsa_token_score_tiled_kernel(
+    const uint8_t* __restrict__ q, const float* __restrict__ qs,
+    const float* __restrict__ gate, const uint8_t* __restrict__ cache,
+    const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu, float* __restrict__ out, TokenScoreMeta m) {
+    using namespace tscore;
+    static_assert(H == 4 || H == 8 || H == 16, "tiled indexer score: 4, 8 or 16 heads");
+    constexpr int TOK = kRows / H;
+    constexpr int kThreads = kWaves * 32;
+
+    __shared__ __align__(16) uint8_t kb[kNK * 136];
+    __shared__ int   row_seq[TOK], row_rem[TOK], pages[kNK];
+    __shared__ float scales[kNK], coeffs[kRows];
+    __shared__ int   sh_lo, sh_hi;
+
+    const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int r0 = (int)blockIdx.y * TOK;
+    const int kb0 = (int)blockIdx.x * m.kiter * kNK;
+    const int kend = min(m.cols, kb0 + m.kiter * kNK);
+    if (kb0 >= m.cols) return;
+
+    /* -2: no row (past the chunk); -1: a row in no sequence, scored -inf like the per-row form */
+    if (tid < TOK) {
+        const int r = r0 + tid;
+        int sq = -2, rem = 0;
+        if (r < m.rows) {
+            sq = -1;
+            const int sr = m.row0 + r;
+            for (int i = 0; i < m.seqs; ++i)
+                if (sr >= cu[(long)i * m.cur] && sr < cu[(long)(i + 1) * m.cur]) { sq = i; break; }
+            const int p = sq >= 0 ? pos[(long)sr * m.pos_s] : -1;
+            rem = (sq >= 0 && p >= 0) ? max(0, p - m.window + 1) : 0;
+            if (rem == 0) sq = -1;          /* nothing to score: the row is -inf throughout */
+        }
+        row_seq[tid] = sq;
+        row_rem[tid] = rem;
+    }
+    for (int i = tid; i < kRows; i += kThreads) {
+        const int r = r0 + i / H, h = i % H;
+        coeffs[i] = r < m.rows ? qs[(long)r * m.qsr + (long)h * m.qsc] *
+                                     gate[(long)r * m.gr + (long)h * m.gc]
+                               : 0.0f;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int lo = INT_MAX, hi = -1;
+        for (int t = 0; t < TOK; ++t)
+            if (row_seq[t] >= 0) { lo = min(lo, row_seq[t]); hi = max(hi, row_seq[t]); }
+        sh_lo = lo;
+        sh_hi = hi;
+    }
+    for (int i = tid; i < TOK * (kend - kb0); i += kThreads) {
+        const int t = i / (kend - kb0), col = kb0 + i % (kend - kb0);
+        if (row_seq[t] == -1) out[(long)(r0 + t) * m.op + col] = -INFINITY;
+    }
+    __syncthreads();
+    const int s_lo = sh_lo, s_hi = sh_hi;
+    if (s_hi < 0) return;
+
+    /* The wave's operand rows, in registers for the whole key range: row = token * H + head. */
+    r4d_fp8::i2v af[kRT][8];
+    float cf[kRT][8];
+#pragma unroll
+    for (int rt = 0; rt < kRT; ++rt) {
+        const int arow = (wave * kRT + rt) * 16 + (lane & 15);
+        const int r = r0 + arow / H, h = arow % H;
+        const uint8_t* src = q + (long)r * m.qr + (long)h * m.qh + (lane >> 4) * 8;
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            af[rt][ks][0] = r < m.rows ? (int)bytes4(src + ks * 16) : 0;
+            af[rt][ks][1] = r < m.rows ? (int)bytes4(src + ks * 16 + 4) : 0;
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) cf[rt][j] = coeffs[(wave * kRT + rt) * 16 + (lane >> 4) * 8 + j];
+    }
+
+    for (int sq = s_lo; sq <= s_hi; ++sq) {
+        int remmax = 0;
+        for (int t = 0; t < TOK; ++t) if (row_seq[t] == sq) remmax = max(remmax, row_rem[t]);
+        if (remmax == 0) continue;          /* a sequence between two of the block's, absent */
+
+        for (int t0 = kb0; t0 < kend; t0 += kNK) {
+            if (t0 >= remmax) {
+                for (int i = tid; i < TOK * (kend - t0); i += kThreads) {
+                    const int t = i / (kend - t0), col = t0 + i % (kend - t0);
+                    if (row_seq[t] == sq) out[(long)(r0 + t) * m.op + col] = -INFINITY;
+                }
+                break;
+            }
+            for (int i = tid; i < kNK; i += kThreads) {
+                const int tok = t0 + i;
+                int p = (tok < remmax && tok < m.cols)
+                    ? bt[(long)sq * m.btr + (long)(tok / m.bs) * m.btc] : -1;
+                if (p < 0 || p >= m.pages) p = -1;
+                pages[i]  = p;
+                scales[i] = p >= 0
+                    ? *(const float*)(cache + (long)p * m.kp + (long)(tok % m.bs) * m.kt + 128)
+                    : 0.0f;
+            }
+            __syncthreads();
+            for (int j = tid; j < kNK * 32; j += kThreads) {
+                const int b = j >> 5, d = (j & 31) * 4, p = pages[b], tok = t0 + b;
+                *(uint32_t*)(kb + b * 136 + d) = p >= 0
+                    ? bytes4(cache + (long)p * m.kp + (long)(tok % m.bs) * m.kt + d) : 0u;
+            }
+            __syncthreads();
+
+            r4d_fp8::f8v acc[kRT][kCT];
+#pragma unroll
+            for (int rt = 0; rt < kRT; ++rt)
+#pragma unroll
+                for (int ct = 0; ct < kCT; ++ct) acc[rt][ct] = r4d_fp8::acc_zero();
+#pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+#pragma unroll
+                for (int ct = 0; ct < kCT; ++ct) {
+                    const auto b = r4d_fp8::frag<128>(kb, ct * 16, ks * 16, lane);
+#pragma unroll
+                    for (int rt = 0; rt < kRT; ++rt)
+                        acc[rt][ct] = r4d_fp8::mma(af[rt][ks], b, acc[rt][ct]);
+                }
+            }
+            /* Keep every wave-wide WMMA above the divergent causal-mask epilogue: at H == 8 each
+             * acc[rt][ct] has one consumer, and ROCm 7.2 LLVM otherwise sinks v_wmma inside
+             * `col < row_rem[t]`, clobbering masked lanes' -inf register and zeroing fragments. */
+#pragma unroll
+            for (int rt = 0; rt < kRT; ++rt)
+#pragma unroll
+                for (int ct = 0; ct < kCT; ++ct)
+                    asm volatile("" : "+v"(acc[rt][ct]));
+
+#pragma unroll
+            for (int rt = 0; rt < kRT; ++rt) {
+#pragma unroll
+                for (int ct = 0; ct < kCT; ++ct) {
+                    const int kc = ct * 16 + (lane & 15), col = t0 + kc;
+                    const int abase = (wave * kRT + rt) * 16 + (lane >> 4) * 8;
+                    if constexpr (H == 16) {
+                        float val = 0.0f;
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) val += fmaxf(acc[rt][ct][j], 0.0f) * cf[rt][j];
+                        val += __shfl_xor(val, 16, 32);
+                        const int t = abase / H;
+                        if (lane < 16 && col < kend && row_seq[t] == sq) {
+                            const float total = 0.0f + val;
+                            out[(long)(r0 + t) * m.op + col] =
+                                (pages[kc] >= 0 && col < row_rem[t])
+                                    ? total * scales[kc] * m.norm : -INFINITY;
+                        }
+                    } else {
+#pragma unroll
+                        for (int g = 0; g < 8 / H; ++g) {
+                            float val = 0.0f;
+#pragma unroll
+                            for (int hh = 0; hh < H; ++hh)
+                                val += fmaxf(acc[rt][ct][g * H + hh], 0.0f) * cf[rt][g * H + hh];
+                            const int t = (abase + g * H) / H;
+                            if (col < kend && row_seq[t] == sq) {
+                                const float total = 0.0f + val;
+                                out[(long)(r0 + t) * m.op + col] =
+                                    (pages[kc] >= 0 && col < row_rem[t])
+                                        ? total * scales[kc] * m.norm : -INFINITY;
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();                /* the tile is consumed */
+        }
+    }
+}
+
+
 static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
+
     if (!a || !a->t || a->n_t < 8) return R4D_NO(RAD_E_INVAL);
     RadTensor q = a->t[0], qs = a->t[1], gate = a->t[2];
     const RadTensor &cache = a->t[3], &bt = a->t[4], &pos = a->t[5],
@@ -4503,7 +4682,7 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
         const int kiter  = (int)std::min<long>(kP4Iter, std::max(1L, (nt + want - 1) / want));
         const unsigned gx = (unsigned)((nt + kiter - 1) / kiter);
         const unsigned gy_u = (unsigned)gy;
-        const bool chain_p4 = r4d_geti_or(a, "chain", 0) != 0 && (long)gx * gy * 4 <= 384 && (long)gx * gy <= 128;
+        const bool chain_p4 = r4d_geti_or(a, "chain", 0) != 0 && rows <= 64;
         const unsigned gy_launch = chain_p4
             ? gy_u
             : r4d_cliff_rows(gy_u, gx, (uint32_t)(kP4Threads / 32));
@@ -4547,6 +4726,22 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
         if (rc != RAD_OK) return rc;
     }
 
+    /* A prefill chunk at 4, 8 or 16 heads: the tiled form, 1024 keys a block. */
+    if (!packed && rows >= 64 && (h == 4 || h == 8 || h == 16)) {
+        m.kiter = 16;
+        const int tok = tscore::kRows / (int)h;
+        const dim3 grid((unsigned)((m.cols + tscore::kNK * m.kiter - 1) / (tscore::kNK * m.kiter)),
+                        (unsigned)((rows + tok - 1) / tok));
+#define TILED_EMIT(HH)                                                                           \
+    R4D_EMIT(s, dsa_token_score_tiled_kernel<HH>, grid, dim3(tscore::kWaves * 32), 0,             \
+             (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,             \
+             (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,      \
+             (const int32_t*)cu.data, (float*)out.data, m)
+        if (h == 4) return TILED_EMIT(4);
+        if (h == 8) return TILED_EMIT(8);
+        return TILED_EMIT(16);
+#undef TILED_EMIT
+    }
 #define TOKEN_SCORE_LAUNCH(HH, TT)                                                               \
     ([&]() -> int {                                                                              \
         const unsigned tgx =                                                                     \
@@ -4742,9 +4937,11 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_choose_kernel(
     uint32_t s = 0;
     for (int c = 0; c < nch; ++c) s += ws[(long)m * stride + kSpState + (long)c * 256 + t];
     tot[t] = s;
+    /* Read this pass's state before sel_bin_suffix's barriers: the winning thread below rewrites
+     * st[2] / st[3], and a wave reading them after that write would act on the next pass's state. */
+    const uint32_t want = st[3], fixed = st[2];
     lds_barrier();
     sel_bin_suffix(tot, suf, wsum);
-    const uint32_t want = st[3], fixed = st[2];
     if (sh == 24 && suf[0] <= want) {   /* every nonzero key is taken */
         if (t == 0) { st[2] = 0u; st[6] = 1u; }
         return;
@@ -5136,7 +5333,7 @@ static int token_select_impl(const RadArgs* a, RadStream s, bool batched) {
             (int)M, (int)bt->shape[1], (int)bs, (int)topk, (int)win, (int)bt->shape[0],
             (int)s_cols
         };
-        const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M * (kSelThreads / 32) <= 384 && M <= 128;
+        const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
         if (chain)
             return R4D_EMIT(s, dsa_token_select_batched_kernel<r4dchain>, dim3((unsigned)M),
                             dim3(kSelThreads), 0, sargs);
