@@ -574,7 +574,9 @@ private:
     static constexpr size_t kMaxVisits    = 65536;
     static constexpr size_t kMaxRules     = 16384;
     static constexpr size_t kMaxRuleBytes = 16 * 1024 * 1024;
+    static constexpr size_t kMaxSchemaRecursion = 128;
     size_t _visit_count = 0;
+    size_t _visit_depth = 0;
     size_t _rule_bytes  = 0;
     bool   _budget_exceeded = false;
 
@@ -1427,6 +1429,15 @@ public:
             _fail_budget("exceeded schema visit limit");
             return "";
         }
+        if (_visit_depth >= kMaxSchemaRecursion) {
+            _fail_budget("exceeded schema recursion limit");
+            return "";
+        }
+        struct DepthGuard {
+            size_t & d;
+            DepthGuard(size_t & d_) : d(d_) { ++d; }
+            ~DepthGuard() { --d; }
+        } depth_guard(_visit_depth);
         json schema_type = schema.contains("type") ? schema["type"] : json();
         std::string schema_format = schema.contains("format") ? schema["format"].get<std::string>() : "";
         std::string rule_name = is_reserved_name(name) ? name + "-" : name.empty() ? "root" : name;
@@ -1477,7 +1488,11 @@ public:
             std::vector<json> schema_types;
             std::unordered_set<std::string> seen_types;
             for (const auto & t : schema_type) {
-                std::string tk = t.dump();
+                if (!t.is_string() || type_of_name(t.get_ref<const std::string &>()) == COMMON_SCHEMA_TYPE_NONE) {
+                    _errors.push_back("Invalid type in schema \"type\" array: " + t.dump());
+                    return "";
+                }
+                const std::string & tk = t.get_ref<const std::string &>();
                 if (!seen_types.insert(tk).second) continue;
                 json schema_copy(schema);
                 schema_copy["type"] = t;
@@ -1523,7 +1538,15 @@ public:
             std::map<std::string, size_t> enum_values;
             const std::string& hybrid_name = name;
             std::unordered_set<std::string> active_refs;
-            std::function<void(const json &, bool)> add_component = [&](const json & comp_schema, bool is_required) {
+            std::function<void(const json &, bool, size_t)> add_component = [&](const json & comp_schema, bool is_required, size_t depth) {
+                if (_budget_exceeded || ++_visit_count > kMaxVisits) {
+                    _fail_budget("exceeded schema visit limit");
+                    return;
+                }
+                if (depth >= kMaxSchemaRecursion) {
+                    _fail_budget("exceeded schema recursion limit in allOf");
+                    return;
+                }
                 if (comp_schema.contains("$ref")) {
                     if (!comp_schema["$ref"].is_string()) {
                         _errors.push_back("allOf $ref must be a string");
@@ -1536,7 +1559,7 @@ public:
                     }
                     auto it = _refs.find(ref_key);
                     if (it != _refs.end()) {
-                        add_component(it->second, is_required);
+                        add_component(it->second, is_required, depth + 1);
                     } else {
                         _errors.push_back("Unresolved $ref in allOf: " + ref_key);
                     }
@@ -1563,10 +1586,10 @@ public:
             for (const auto & t : schema["allOf"]) {
                 if (t.contains("anyOf")) {
                     for (const auto & tt : t["anyOf"]) {
-                        add_component(tt, false);
+                        add_component(tt, false, 0);
                     }
                 } else {
-                    add_component(t, true);
+                    add_component(t, true, 0);
                 }
             }
             if (!enum_values.empty()) {
@@ -1793,8 +1816,9 @@ uint8_t common_schema_info::allowed_types(const rad::Json & schema) const {
     std::unordered_set<std::string> visited_refs;
     size_t visits = 0;
     constexpr size_t kMaxTypeVisits = 4096;
-    std::function<type_res(const json &)> check = [&](const json & s) -> type_res {
-        if (++visits > kMaxTypeVisits) {
+    constexpr size_t kMaxTypeDepth = 128;
+    std::function<type_res(const json &, size_t)> check = [&](const json & s, size_t depth) -> type_res {
+        if (++visits > kMaxTypeVisits || depth >= kMaxTypeDepth) {
             return { COMMON_SCHEMA_TYPE_ALL, COMMON_SCHEMA_TYPE_NONE, true };
         }
         if (s.is_boolean()) {
@@ -1823,7 +1847,7 @@ uint8_t common_schema_info::allowed_types(const rad::Json & schema) const {
                 return { COMMON_SCHEMA_TYPE_NONE, COMMON_SCHEMA_TYPE_NONE, true };
             }
             visited_refs.insert(ref);
-            const type_res r = check(it->second);
+            const type_res r = check(it->second, depth + 1);
             visited_refs.erase(ref);
             mask &= r.mask;
             hint |= r.hint;
@@ -1850,7 +1874,7 @@ uint8_t common_schema_info::allowed_types(const rad::Json & schema) const {
         if (s.contains("oneOf") && s["oneOf"].is_array()) {
             uint8_t um = COMMON_SCHEMA_TYPE_NONE;
             for (const auto & alt : s["oneOf"]) {
-                um |= resolve(check(alt));
+                um |= resolve(check(alt, depth + 1));
             }
             mask &= um;
             explicit_type = true;
@@ -1859,7 +1883,7 @@ uint8_t common_schema_info::allowed_types(const rad::Json & schema) const {
         if (s.contains("anyOf") && s["anyOf"].is_array()) {
             uint8_t um = COMMON_SCHEMA_TYPE_NONE;
             for (const auto & alt : s["anyOf"]) {
-                um |= resolve(check(alt));
+                um |= resolve(check(alt, depth + 1));
             }
             mask &= um;
             explicit_type = true;
@@ -1871,7 +1895,7 @@ uint8_t common_schema_info::allowed_types(const rad::Json & schema) const {
         // type when nothing sets an explicit one.
         if (s.contains("allOf") && s["allOf"].is_array()) {
             for (const auto & comp : s["allOf"]) {
-                const type_res r = check(comp);
+                const type_res r = check(comp, depth + 1);
                 mask &= r.mask;
                 hint |= r.hint;
                 explicit_type |= r.explicit_type;
@@ -1918,7 +1942,7 @@ uint8_t common_schema_info::allowed_types(const rad::Json & schema) const {
         return { mask, hint, explicit_type };
     };
 
-    return resolve(check(schema));
+    return resolve(check(schema, 0));
 }
 
 // RADIANCE: unused, kept for upstream ports -- use allowed_types() instead.

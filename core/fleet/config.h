@@ -220,8 +220,10 @@ struct FleetConfig {
  * line and the key. Nothing is half-applied: on failure *out is left as it was. */
 int load(const std::string& path, FleetConfig* out);
 
-/* The same from text already in memory; `origin` names it in messages. */
-int parse(const std::string& text, const std::string& origin, FleetConfig* out);
+/* The same from text already in memory; `origin` names it in messages. With `dry_run`, host
+ * side effects (@FILE reads, lora-dir stat, api-key-env getenv) are skipped. */
+int parse(const std::string& text, const std::string& origin, FleetConfig* out,
+          bool dry_run = false);
 
 /* The YAML equivalent of a command line, for the message that refuses the removed flags: the
  * flags as one model named after the container, server and memory keys at their levels. A word

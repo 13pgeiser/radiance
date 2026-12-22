@@ -2345,8 +2345,26 @@ int Mover::promote_to(int32_t unit, int64_t slot) {
      * free/clear when it is >= 0), exactly as the lent-slot case. An UNFUNDED resident recalled
      * over its host copy is released like the classic model: it stays unfunded, and its next
      * demotion is a classic D2H. */
-    const bool keep_copy = cfg_.copyless_residents && (plan_->units[(size_t)unit].copy ||
-                                                       plan_->units[(size_t)unit].tier != Tier::VRAM);
+    bool keep_copy = cfg_.copyless_residents && (plan_->units[(size_t)unit].copy ||
+                                                 plan_->units[(size_t)unit].tier != Tier::VRAM);
+    if (keep_copy && !cp.is_flex(slot)) {
+        /* Keeping a unit's host copy when it promotes into a fixed VRAM slot turns a 1-slot
+         * HostPinned unit into a 2-slot holder (fixed VRAM + pinned pool). Never let that spend
+         * the budgeted free slots owed to lent-slot donors (cp.n_donated), or reclaim() will
+         * find neither a free fixed slot nor a free pool slot and strand them. */
+        int64_t pending_budget = 0;
+        for (const Move& pm : moves_) {
+            if (pm.state == Move::State::Free || pm.unit < 0) continue;
+            if (unit_[(size_t)pm.unit].klass != us.klass) continue;
+            if ((pm.kind == Move::Kind::Promote || pm.kind == Move::Kind::HostMigrate ||
+                 pm.kind == Move::Kind::Evict) && pm.pool_slot >= 0)
+                ++pending_budget;
+            else if (pm.frees_slab() && pm.slab_slot >= 0 && !cp.is_flex(pm.slab_slot))
+                ++pending_budget;
+        }
+        const int64_t avail_budget = cp.slab.seg_free(0) + cp.pool.n_free() + pending_budget;
+        if (avail_budget < cp.n_donated) keep_copy = false;
+    }
     m.pool_slot = (keep_copy || cp.is_flex(slot)) ? -1 : us.pool_slot;
     m.state = Move::State::Copying;
     m.unit = unit;
@@ -2447,6 +2465,7 @@ void Mover::frontier_retreat(ClassPools& cp) {
     const int64_t keep = std::max(cp.n_floor, cp.slab.top_held(0) + 1);
     bool moved = false;
     while (cp.n_own > keep) {
+        if (cp.n_donated > 0 && cp.slab.seg_free(0) + cp.pool.n_free() <= cp.n_donated) break;
         --cp.n_own;
         cp.slab.set_target(0, cp.n_own);
         cp.arena->used[cp.arena_side] -= cp.stride;
@@ -2637,6 +2656,7 @@ void Mover::host_frontier_retreat(ClassPools& cp) {
     const int64_t keep = cp.pool.top_held(0) + 1;
     bool moved = false;
     while (cp.p_own > keep) {
+        if (cp.n_donated > 0 && cp.slab.seg_free(0) + cp.pool.n_free() <= cp.n_donated) break;
         --cp.p_own;
         cp.pool.set_target(0, cp.p_own);
         cp.host_arena->used[cp.arena_side] -= cp.stride;

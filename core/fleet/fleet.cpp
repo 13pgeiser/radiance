@@ -39,6 +39,7 @@
 #include <optional>
 #include <thread>
 
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #ifdef __linux__
 #include <sys/statfs.h>
@@ -710,7 +711,8 @@ private:
     /* Why reload would refuse `text` as the fleet's file, or empty with it parsed into *out;
      * `origin` names the text in messages. Changes nothing: reload acts on it and
      * POST /admin/reload/check answers with it. */
-    std::string check(const std::string& text, const std::string& origin, FleetConfig* out);
+    std::string check(const std::string& text, const std::string& origin, FleetConfig* out,
+                      bool dry_run = false);
     std::string reload();
     void   stop_all();
     void   add_routes();
@@ -2076,9 +2078,11 @@ void Fleet::start_promote(Model& m) {
     Engine* const eng = m.engine.get();   /* park and unload join this thread first */
     /* Weights read in place move on only into free memory, never into room another model is
      * owed; unbounded otherwise (the restore's room holds them). */
+    std::vector<int> promote_cards;
     std::function<int64_t()> cap = [] { return INT64_MAX; };
     {
         std::lock_guard<std::mutex> lk(mu_);
+        promote_cards = m.cards;
         if (m.in_place) cap = [this, cards = m.cards] { return free_room(cards); };
     }
     const bool capped = cap() != INT64_MAX;
@@ -2088,7 +2092,7 @@ void Fleet::start_promote(Model& m) {
         m.spill.join();
     }
     m.new_spill_flags();
-    m.spill = std::thread([this, owner, name, eng, cap, capped, abort = m.spill_abort, done = m.spill_done,
+    m.spill = std::thread([this, owner, name, eng, promote_cards, cap, capped, abort = m.spill_abort, done = m.spill_done,
                            end = m.spill_end] {
         const SetOnExit ended{ *end };
         /* A GiB at a time, each batch swapped in between two steps. One that finds no device
@@ -2116,8 +2120,11 @@ void Fleet::start_promote(Model& m) {
             if (room < kPromoteChunk) break;
             const int64_t batch = room == INT64_MAX ? kPromoteBatch
                                                     : std::min(room - kPromoteChunk, kPromoteBatch);
-            const int64_t n = dev_page_promote(owner, batch,
-                                               [eng](const std::function<int()>& fn) { return eng->run_quiet(fn); });
+            const int64_t n = dev_page_promote(
+                owner, batch,
+                [eng](const std::function<int()>& fn) { return eng->run_quiet(fn); },
+                [promote_cards](const std::function<int()>& fn) { return run_with_card_pause(promote_cards, fn); },
+                [promote_cards](const std::function<int()>& fn) { return run_with_step_lock(promote_cards, fn); });
             if (n == 0) break;
             if (n < 0) {
                 if (++fails > 50) break;
@@ -2340,13 +2347,20 @@ bool Fleet::make_host_room(int64_t need, const Model* keep, bool force, bool unl
     };
     if (fits()) return true;
     /* Idle staging pools (sweep rings/windows, paging scratch) and glibc arenas first: they belong
-     * to no model and returning them costs no eviction (#718). */
-    trim_host_caches(/*drop_pinned_pools=*/true);
+     * to no model and returning them costs no eviction (#718). Pause active GPU steps around the
+     * pinned-pool unlocks so KFD never evicts running kernels mid-flight. */
+    (void)run_with_all_cards_pause([&] {
+        trim_host_caches(/*drop_pinned_pools=*/true);
+        return RAD_OK;
+    });
     if (fits()) return true;
     /* Kept copies first: they cost the next park a copy, nothing more. */
     for (auto& m : models_) {
         if (m.get() == keep || m->op.load() != kIdle || !m->engine || m->parked) continue;
-        dev_page_drop_copies(m->engine->owner());
+        (void)run_with_card_pause(m->cards, [&] {
+            dev_page_drop_copies(m->engine->owner());
+            return RAD_OK;
+        });
         if (fits()) return true;
     }
     std::vector<Model*> parked;
@@ -2373,7 +2387,10 @@ bool Fleet::make_host_room(int64_t need, const Model* keep, bool force, bool unl
         if (!m->op.compare_exchange_strong(expect, kEvict)) continue;
         if (m->engine && m->parked) {
             join_spill(*m);
-            dev_page_drop_host(m->engine->owner());
+            (void)run_with_card_pause(m->cards, [&] {
+                dev_page_drop_host(m->engine->owner());
+                return RAD_OK;
+            });
         }
         m->op.store(kIdle);
         if (fits()) return true;
@@ -2392,7 +2409,10 @@ bool Fleet::make_host_room(int64_t need, const Model* keep, bool force, bool unl
                 const auto t0 = std::chrono::steady_clock::now();
                 const int64_t n = dev_page_spill(m->engine->owner(), fc_.disk_tier);
                 if (n >= 0) {
-                    dev_page_drop_host(m->engine->owner());
+                    (void)run_with_card_pause(m->cards, [&] {
+                        dev_page_drop_host(m->engine->owner());
+                        return RAD_OK;
+                    });
                     if (n > 0)
                         RAD_INFO("model %s: %s of its parked copies written to disk in %.1f s for host room",
                                  m->entry.name.c_str(), humanb(n).c_str(), secs_since(t0));
@@ -3015,19 +3035,33 @@ void Fleet::restore_op(Model& m) {
      * unpark() / unpark_live(). */
     join_spill(m);
     std::string w;
-    /* Its snapshot store, if a squeeze on host memory released it, is pinned again first. */
-    if (const int64_t pin = m.engine->host_spare_released(); pin > 0) (void)make_host_room(pin, &m);
+    /* Its snapshot store (if a squeeze on host memory released it) and the refill staging buffer
+     * both pin host memory inside unpark(). Make room aggressively (spilling parked copies to
+     * disk and unloading idle models if needed) and reserve the combined amount; if the host
+     * still cannot stay above host_floor_, unload and hand off to load_op() rather than pinning
+     * straight into the kernel OOM killer. */
+    const int64_t pin = m.engine->host_spare_released();
+    const int64_t need_host = pin + Engine::kRefillHost;
+    if (!make_host_room(need_host, &m, /*force=*/true, /*unload_parked=*/true)) {
+        RAD_INFO("model %s: no host room for %s restore pin above host floor; it loads fresh",
+                 m.entry.name.c_str(), humanb(need_host).c_str());
+        if (!unload(m, 0, "no host room for its restore")) {
+            front_.fail(m.entry.name, "device fence prevents restore reload", "load_failed", 15000);
+            return;
+        }
+        room.unlock();
+        in_flight.reset();
+        load_op(m);
+        return;
+    }
     /* park.restore live, or a one-step model read in place: it serves at once, what is parked in
      * host memory read in place until it is moved. */
     int64_t live = 0;
-    /* Room for the refill of its weights from the container while it runs, held against other
-     * pins meanwhile. */
-    (void)make_host_room(Engine::kRefillHost, &m);
-    host_reserve_.fetch_add(Engine::kRefillHost);
+    host_reserve_.fetch_add(need_host);
     const int urc = m.entry.park.restore == ParkSpec::Restore::Live || in_place
                         ? m.engine->unpark_live(&w, &live)
                         : m.engine->unpark(&w);
-    host_reserve_.fetch_sub(Engine::kRefillHost);
+    host_reserve_.fetch_sub(need_host);
     if (urc < 0) {
         RAD_ERR("model %s: could not come back: %s", m.entry.name.c_str(), w.c_str());
         if (!unload(m, 0, "it could not come back")) {
@@ -3842,25 +3876,23 @@ void Fleet::ttl_tick() {
     }
 }
 
-std::string Fleet::check(const std::string& text, const std::string& origin, FleetConfig* out) {
+std::string Fleet::check(const std::string& text, const std::string& origin, FleetConfig* out,
+                         bool dry_run) {
     FleetConfig& nf = *out;
     {
         LogErrors errors;
-        if (fleet::parse(text, origin, &nf) != RAD_OK)
+        if (fleet::parse(text, origin, &nf, dry_run) != RAD_OK)
             return "the file does not load: " + errors.text();
     }
     if (const std::string u = unsupported(nf); !u.empty())
         return "this build does not act on " + u + " yet";
-    {
-        LogErrors errors;
-        if (check_plugin_options(nf, false) != RAD_OK)
-            return errors.text().empty()
-                       ? "plugin-options do not match what the plugins declare (see the log)"
-                       : "plugin-options do not match what the plugins declare: " + errors.text();
-    }
     const Config& a = fc_.models.front().cfg;
     const Config& b = nf.models.front().cfg;
-    if (a.host != b.host || a.port != b.port || a.api_key != b.api_key ||
+    const bool api_key_changed = dry_run && !b.api_key_env.empty()
+                                     ? (a.api_key_env != b.api_key_env)
+                                     : (a.api_key != b.api_key || a.api_key_env != b.api_key_env);
+    if (a.host != b.host || a.port != b.port || api_key_changed ||
+        a.radiance_home != b.radiance_home || a.kernel_hierarchy != b.kernel_hierarchy ||
         a.http_threads != b.http_threads || a.cors != b.cors || a.allow_hosts != b.allow_hosts ||
         a.keyless_remote_access != b.keyless_remote_access ||
         a.http_read_timeout_s != b.http_read_timeout_s ||
@@ -3872,6 +3904,15 @@ std::string Fleet::check(const std::string& text, const std::string& origin, Fle
         nf.capabilities_cache != fc_.capabilities_cache ||
         nf.cards != fc_.cards)
         return "server: and cards: changes need a restart";
+    /* Validate plugin-options only after confirming radiance_home / kernel_hierarchy did not
+     * change, and never dlopen() during HTTP dry-run checks. */
+    {
+        LogErrors errors;
+        if (check_plugin_options(nf, false, /*allow_dlopen=*/!dry_run) != RAD_OK)
+            return errors.text().empty()
+                       ? "plugin-options do not match what the plugins declare (see the log)"
+                       : "plugin-options do not match what the plugins declare: " + errors.text();
+    }
     /* A loaded single-model engine has already split its pools against these reserves. */
     if (nf.card_headroom_mib != fc_.card_headroom_mib)
         return "memory.card-headroom-mib changes need a restart";
@@ -4478,8 +4519,27 @@ void Fleet::add_routes() {
     front_.route("GET", "/history", [this, guard, ok](const server::HttpRequest& q) {
         double since = 0;
         if (auto it = q.query.find("since"); it != q.query.end()) since = std::strtod(it->second.c_str(), nullptr);
-        if (auto it = q.query.find("model"); it != q.query.end() && !it->second.empty())
-            return server::HttpResponse::json_body(200, history_.model_body(it->second, since));
+        if (auto it = q.query.find("model"); it != q.query.end() && !it->second.empty()) {
+            std::string body = history_.model_body(it->second, since);
+            if (!operator_ok(q)) {
+                try {
+                    json h = json::parse(body);
+                    if (h.is_object() && h.contains("live") && h["live"].is_object() &&
+                        h["live"].contains("control_vector") && h["live"]["control_vector"].is_object()) {
+                        json& cv = h["live"]["control_vector"];
+                        cv.erase("file");
+                        cv.erase("source");
+                        if (cv.contains("slots") && cv["slots"].is_array()) {
+                            for (json& sl : cv["slots"]) {
+                                if (sl.is_object()) { sl.erase("file"); sl.erase("source"); }
+                            }
+                        }
+                        body = h.dump();
+                    }
+                } catch (const std::exception&) {}
+            }
+            return server::HttpResponse::json_body(200, std::move(body));
+        }
         if (auto g = guard(q)) return *g;
         return server::HttpResponse::json_body(200, history_.fleet_body(since));
     });
@@ -4675,10 +4735,13 @@ void Fleet::add_routes() {
      * itself. */
     front_.route("POST", "/admin/reload/check", [this, guard, ok, bad, run_cmd](const server::HttpRequest& q) {
         if (auto g = guard(q)) return *g;
+        constexpr size_t kMaxCheckBytes = 1u << 20;
+        if (q.body.size() > kMaxCheckBytes)
+            return bad(q, 413, "reload check body exceeds 1 MiB");
         auto out = std::make_shared<json>(json{ { "models", json::array() }, { "virtual", json::array() } });
         const auto r = run_cmd([this, out, text = q.body] {
             FleetConfig nf;
-            const std::string why = check(text, "<request body>", &nf);
+            const std::string why = check(text, "<request body>", &nf, /*dry_run=*/true);
             if (why.empty()) {
                 for (const ModelEntry& e : nf.models) (*out)["models"].push_back(e.name);
                 for (const VirtualEntry& v : nf.virtuals) (*out)["virtual"].push_back(v.name);
@@ -4887,8 +4950,12 @@ int Fleet::run() {
             long long pid = 0;
             if ((std::sscanf(n.c_str(), "radiance-park-%lld-", &pid) == 1 ||
                  std::sscanf(n.c_str(), "radiance-vmem-%lld-", &pid) == 1) && pid > 0 &&
-                kill((pid_t)pid, 0) != 0 && errno == ESRCH)
-                fs::remove(f.path(), ec);
+                kill((pid_t)pid, 0) != 0 && errno == ESRCH) {
+                struct stat st{};
+                if (::lstat(f.path().c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+                    st.st_uid == ::geteuid())
+                    fs::remove(f.path(), ec);
+            }
         }
     }
     struct sigaction sa {};

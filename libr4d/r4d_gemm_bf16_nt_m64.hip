@@ -129,20 +129,25 @@ constexpr int KU = 8;
 template <int MT, bool CHAIN, typename CT = __hip_bfloat16, typename Epi = M64Store>
 __device__ __forceinline__ void r4d_gemm_bf16_nt_m64_body(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
-    CT* C, int M, int K, int N, int WV, int SK, int LDA, int LDC, Epi epi = Epi{}) {
+    CT* C, int M, int K, int N, int WV, int SK, int LDA, int LDC, int GX, Epi epi = Epi{}) {
   // C is not __restrict__: the bias form's residual may be C itself.
   if (CHAIN) r4d_chain_wait_vec();
+  /* 1D flattened grid (gx * gy): avoids reading blockIdx.y (TTMP7 on gfx12, where LLVM omits
+   * the 16-bit mask when blockIdx.z is unused and CWSR trap state can leak into upper bits). */
+  const uint32_t bid = blockIdx.x;
+  const uint32_t by = bid / (uint32_t)GX;
+  const uint32_t bx = bid - by * (uint32_t)GX;
   if constexpr (!CHAIN) {
-    // Unchained launches may pad grid.y or grid.x past the 2048-wave cliff (r4d_cliff_rows).
-    if ((long)blockIdx.y * MT * 16 >= M || (long)blockIdx.x * WV * 16 >= N) return;
+    // Unchained launches may pad gy or gx past the 2048-wave cliff (r4d_cliff_rows).
+    if ((long)by * MT * 16 >= M || (long)bx * WV * 16 >= N) return;
   }
   extern __shared__ float red[];              // WV*SK*256 floats: one 16x16 tile per (column, split)
   const int tid = (int)threadIdx.x, lane = tid & 31;
   const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
   const int col_local = wave / SK, ksplit = wave % SK;
-  const int nt = (int)blockIdx.x * WV + col_local;
+  const int nt = (int)bx * WV + col_local;
   const int n0 = nt * 16;
-  const int mt0 = (int)blockIdx.y * MT;
+  const int mt0 = (int)by * MT;
   const int Ks = K / SK, ksteps = Ks / 16, kbase = ksplit * Ks;
 
   v8f acc[MT];
@@ -304,7 +309,7 @@ __device__ __forceinline__ void r4d_gemm_bf16_nt_m64_body(
       for (int idx = tid; idx < WV * 256; idx += nthreads) {
         const int col = idx >> 8, off = idx & 255;
         const int l = off & 31;
-        const int n = ((int)blockIdx.x * WV + col) * 16 + (l & 15);
+        const int n = ((int)bx * WV + col) * 16 + (l & 15);
         const int m = (mt0 + i) * 16 + 8 * (l >> 4) + (off >> 5);
         if (n < N && m < M) {
           float v = 0.f;
@@ -320,14 +325,14 @@ __device__ __forceinline__ void r4d_gemm_bf16_nt_m64_body(
 template <int MT>
 __global__ __launch_bounds__(1024) void r4d_gemm_bf16_nt_m64_kernel(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
-    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK, int LDA, int LDC) {
-  r4d_gemm_bf16_nt_m64_body<MT, false>(A, W, C, M, K, N, WV, SK, LDA, LDC);
+    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK, int LDA, int LDC, int GX) {
+  r4d_gemm_bf16_nt_m64_body<MT, false>(A, W, C, M, K, N, WV, SK, LDA, LDC, GX);
 }
 template <int MT>
 __global__ __launch_bounds__(1024) void r4dchain_gemm_bf16_nt_m64(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
-    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK, int LDA, int LDC) {
-  r4d_gemm_bf16_nt_m64_body<MT, true>(A, W, C, M, K, N, WV, SK, LDA, LDC);
+    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK, int LDA, int LDC, int GX) {
+  r4d_gemm_bf16_nt_m64_body<MT, true>(A, W, C, M, K, N, WV, SK, LDA, LDC, GX);
 }
 /* The f32-output forms: an op whose `y` is an f32 plane (the Raon RDA's beta/delta/decay_low,
  * which rda_v_scale reads in f32 while kda_update reads a bf16 rounding of them) gets an f32
@@ -336,14 +341,14 @@ __global__ __launch_bounds__(1024) void r4dchain_gemm_bf16_nt_m64(
 template <int MT>
 __global__ __launch_bounds__(1024) void r4d_gemm_bf16_nt_m64_kernel_f(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
-    float* __restrict__ C, int M, int K, int N, int WV, int SK, int LDA, int LDC) {
-  r4d_gemm_bf16_nt_m64_body<MT, false, float>(A, W, C, M, K, N, WV, SK, LDA, LDC);
+    float* __restrict__ C, int M, int K, int N, int WV, int SK, int LDA, int LDC, int GX) {
+  r4d_gemm_bf16_nt_m64_body<MT, false, float>(A, W, C, M, K, N, WV, SK, LDA, LDC, GX);
 }
 template <int MT>
 __global__ __launch_bounds__(1024) void r4dchain_gemm_bf16_nt_m64_f(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
-    float* __restrict__ C, int M, int K, int N, int WV, int SK, int LDA, int LDC) {
-  r4d_gemm_bf16_nt_m64_body<MT, true, float>(A, W, C, M, K, N, WV, SK, LDA, LDC);
+    float* __restrict__ C, int M, int K, int N, int WV, int SK, int LDA, int LDC, int GX) {
+  r4d_gemm_bf16_nt_m64_body<MT, true, float>(A, W, C, M, K, N, WV, SK, LDA, LDC, GX);
 }
 
 // Narrow-N multi-column-per-wave kernel (MT == 1, NPW in 2..4, 16-byte aligned A/W): each wave
@@ -354,11 +359,11 @@ template <int NPW>
 __global__ __launch_bounds__(1024) void r4d_gemm_bf16_nt_m64_narrow_n_kernel(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
     __hip_bfloat16* __restrict__ C, int M, int K, int N, int SK, int LDA, int LDC) {
-  if ((long)blockIdx.y * 16 >= M) return;
+  if ((long)blockIdx.x * 16 >= M) return;
   extern __shared__ float red[];
   const int tid = (int)threadIdx.x, lane = tid & 31;
   const int ksplit = __builtin_amdgcn_readfirstlane(tid >> 5);
-  const int mt0 = (int)blockIdx.y;
+  const int mt0 = (int)blockIdx.x;
   const int Ks = K / SK, ksteps = Ks / 16, kbase = ksplit * Ks;
   const int h = lane >> 4;
 
@@ -542,11 +547,11 @@ static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, in
     if (f32_c)                                                                                     \
       hipLaunchKernelGGL(                                                                          \
           (chain ? r4dchain_gemm_bf16_nt_m64_f<MT> : r4d_gemm_bf16_nt_m64_kernel_f<MT>),           \
-          grid, block, smem, st, Ap, Wp, Cf, mm, K, N, WV, SK, (int)lda, (int)ldc);                \
+          grid, block, smem, st, Ap, Wp, Cf, mm, K, N, WV, SK, (int)lda, (int)ldc, gx);            \
     else                                                                                           \
       hipLaunchKernelGGL(                                                                          \
           (chain ? r4dchain_gemm_bf16_nt_m64<MT> : r4d_gemm_bf16_nt_m64_kernel<MT>),               \
-          grid, block, smem, st, Ap, Wp, Cb, mm, K, N, WV, SK, (int)lda, (int)ldc);                \
+          grid, block, smem, st, Ap, Wp, Cb, mm, K, N, WV, SK, (int)lda, (int)ldc, gx);            \
   } while (0)
   for (int64_t m0 = 0; m0 < M; m0 += chunk) {
     const int mm = (int)std::min<int64_t>(chunk, M - m0), mtiles = (mm + 15) / 16;
@@ -555,7 +560,8 @@ static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, in
     auto Cf = (float*)c + m0 * ldc;
     if (!chain && !f32_c && MB == 1 && WV == 1 && ntiles >= 2 && ntiles <= 4 && mm >= 64 &&
         (((uintptr_t)Ap & 15u) == 0u) && (((uintptr_t)Wp & 15u) == 0u) && ((lda & 7) == 0)) {
-      const dim3 ngrid = m64_cliff_grid(1u, (uint32_t)mtiles, (uint32_t)SK, false);
+      const dim3 ngrid2 = m64_cliff_grid((uint32_t)mtiles, 1u, (uint32_t)SK, false);
+      const dim3 ngrid(ngrid2.x);
       const RadStream rst = (RadStream)(uintptr_t)stream;
       int rc = RAD_OK;
       if (ntiles == 2)
@@ -572,9 +578,11 @@ static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, in
       if (e != hipSuccess) throw std::runtime_error(hipGetErrorString(e));
       continue;
     }
-    const dim3 grid = m64_cliff_grid((uint32_t)((ntiles + WV - 1) / WV),
-                                     (uint32_t)((mtiles + MB - 1) / MB),
-                                     (uint32_t)(WV * SK), chain);
+    const dim3 g2d = m64_cliff_grid((uint32_t)((ntiles + WV - 1) / WV),
+                                    (uint32_t)((mtiles + MB - 1) / MB),
+                                    (uint32_t)(WV * SK), chain);
+    const dim3 grid(g2d.x * g2d.y);
+    const int gx = (int)g2d.x;
     switch (MB) {
     case 1:
       LAUNCH(1);
@@ -607,8 +615,8 @@ static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, in
 template <int MT>
 __global__ __launch_bounds__(1024) void r4d_logits_wmma_kernel(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
-    float* __restrict__ C, int M, int K, int N, int WV, int SK) {
-  r4d_gemm_bf16_nt_m64_body<MT, false, float>(A, W, C, M, K, N, WV, SK, K, N);
+    float* __restrict__ C, int M, int K, int N, int WV, int SK, int GX) {
+  r4d_gemm_bf16_nt_m64_body<MT, false, float>(A, W, C, M, K, N, WV, SK, K, N, GX);
 }
 extern "C" int r4d_logits_gemm_bf16_wmma(long a, long w, long c, int M, int K, int N, int a_ld,
                                          int c_ld, long stream) {
@@ -619,8 +627,10 @@ extern "C" int r4d_logits_gemm_bf16_wmma(long a, long w, long c, int M, int K, i
   if ((a_ld && a_ld != K) || (c_ld && c_ld != N)) return -3;   // dense rows only
   const int WV = 8, SK = 1, MT = (M + 15) / 16;
   const int ntiles = (N + 15) / 16;
-  const dim3 grid = m64_cliff_grid((uint32_t)((ntiles + WV - 1) / WV), 1u, (uint32_t)(WV * SK),
-                                   false);
+  const dim3 g2d = m64_cliff_grid((uint32_t)((ntiles + WV - 1) / WV), 1u, (uint32_t)(WV * SK),
+                                  false);
+  const dim3 grid(g2d.x * g2d.y);
+  const int gx = (int)g2d.x;
   dim3 block(WV * SK * WAVE32);
   const size_t smem = 0;
   auto Ap = (const unsigned short*)a;
@@ -628,9 +638,9 @@ extern "C" int r4d_logits_gemm_bf16_wmma(long a, long w, long c, int M, int K, i
   auto Cp = (float*)c;
   hipStream_t st = (hipStream_t)stream;
   switch (MT) {
-  case 2: hipLaunchKernelGGL(r4d_logits_wmma_kernel<2>, grid, block, smem, st, Ap, Wp, Cp, M, K, N, WV, SK); break;
-  case 3: hipLaunchKernelGGL(r4d_logits_wmma_kernel<3>, grid, block, smem, st, Ap, Wp, Cp, M, K, N, WV, SK); break;
-  default: hipLaunchKernelGGL(r4d_logits_wmma_kernel<4>, grid, block, smem, st, Ap, Wp, Cp, M, K, N, WV, SK); break;
+  case 2: hipLaunchKernelGGL(r4d_logits_wmma_kernel<2>, grid, block, smem, st, Ap, Wp, Cp, M, K, N, WV, SK, gx); break;
+  case 3: hipLaunchKernelGGL(r4d_logits_wmma_kernel<3>, grid, block, smem, st, Ap, Wp, Cp, M, K, N, WV, SK, gx); break;
+  default: hipLaunchKernelGGL(r4d_logits_wmma_kernel<4>, grid, block, smem, st, Ap, Wp, Cp, M, K, N, WV, SK, gx); break;
   }
   return hipGetLastError() == hipSuccess ? 0 : -4;
 }
@@ -709,16 +719,16 @@ extern "C" int r4d_rad_logits_gemm_wmma(const RadArgs* a, RadStream s) {
 template <int MT>
 __global__ __launch_bounds__(1024) void r4d_gemm_bf16_nt_bias_m64_kernel(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
-    __hip_bfloat16* C, int M, int K, int N, int WV, int SK, int LDA, int LDC, M64Bias epi) {
+    __hip_bfloat16* C, int M, int K, int N, int WV, int SK, int LDA, int LDC, int GX, M64Bias epi) {
   r4d_gemm_bf16_nt_m64_body<MT, false, __hip_bfloat16, M64Bias>(A, W, C, M, K, N, WV, SK, LDA,
-                                                                 LDC, epi);
+                                                                 LDC, GX, epi);
 }
 template <int MT>
 __global__ __launch_bounds__(1024) void r4dchain_gemm_bf16_nt_bias_m64(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
-    __hip_bfloat16* C, int M, int K, int N, int WV, int SK, int LDA, int LDC, M64Bias epi) {
+    __hip_bfloat16* C, int M, int K, int N, int WV, int SK, int LDA, int LDC, int GX, M64Bias epi) {
   r4d_gemm_bf16_nt_m64_body<MT, true, __hip_bfloat16, M64Bias>(A, W, C, M, K, N, WV, SK, LDA,
-                                                                LDC, epi);
+                                                                LDC, GX, epi);
 }
 
 static void gemm_bf16_bias_m64_launch(long a, long w, long c, int M, int K, int N, int WV, int SK,
@@ -743,9 +753,11 @@ static void gemm_bf16_bias_m64_launch(long a, long w, long c, int M, int K, int 
   hipStream_t st = (hipStream_t)stream;
   for (int64_t m0 = 0; m0 < M; m0 += chunk) {
     const int mm = (int)std::min<int64_t>(chunk, M - m0), mtiles = (mm + 15) / 16;
-    const dim3 grid = m64_cliff_grid((uint32_t)((ntiles + WV - 1) / WV),
-                                     (uint32_t)((mtiles + MB - 1) / MB),
-                                     (uint32_t)(WV * SK), chain);
+    const dim3 g2d = m64_cliff_grid((uint32_t)((ntiles + WV - 1) / WV),
+                                    (uint32_t)((mtiles + MB - 1) / MB),
+                                    (uint32_t)(WV * SK), chain);
+    const dim3 grid(g2d.x * g2d.y);
+    const int gx = (int)g2d.x;
     auto Ap = (const unsigned short*)a + m0 * lda;
     auto Cp = (__hip_bfloat16*)c + m0 * ldc;
     M64Bias e = epi;
@@ -753,7 +765,7 @@ static void gemm_bf16_bias_m64_launch(long a, long w, long c, int M, int K, int 
 #define LAUNCH(MT)                                                                                 \
     hipLaunchKernelGGL((chain ? r4dchain_gemm_bf16_nt_bias_m64<MT>                                 \
                               : r4d_gemm_bf16_nt_bias_m64_kernel<MT>),                             \
-                       grid, block, smem, st, Ap, Wp, Cp, mm, K, N, WV, SK, (int)lda, (int)ldc, e)
+                       grid, block, smem, st, Ap, Wp, Cp, mm, K, N, WV, SK, (int)lda, (int)ldc, gx, e)
     switch (MB) {
     case 1: LAUNCH(1); break;
     case 2: LAUNCH(2); break;

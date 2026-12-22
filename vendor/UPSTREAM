@@ -112,6 +112,11 @@ vendor/llama/common/jinja/                   <- llama.cpp common/jinja/
                    (required by Hy4-Flash's chat_template.jinja); unparenthesized single test
                    arguments in parser.cpp and Python identity semantics for `sameas` in value.cpp
                    (required by Muse Glimmer 1.5's chat_template.jinja).
+                   Added 2026-12 (hardening): parser AST node budget (131072) and nest_guard on
+                   parse_if_expression / parse_logical_negation_expression / parse_call_expression
+                   (parser.cpp); shared execution step budget (4000000) across child/macro contexts
+                   plus 262144-element array `+` and 64 MiB string `~`/`+` caps (runtime.{h,cpp});
+                   overflow-safe bounded count loops in range() and slice() (value.cpp).
 
 vendor/llama/common/chat.{h,cpp}
 vendor/llama/common/chat-auto-parser.h
@@ -159,6 +164,11 @@ vendor/llama/common/json-schema-to-grammar.{h,cpp}    <- llama.cpp common/*
     depth bound helps because the brackets are string content, not JSON nesting. A pattern of
     tens of KB of '(' is an uncatchable stack overflow. A nesting counter caps the recursion
     at 64 groups and records one more error the existing check_errors() turns into a refusal.
+
+    Added 2026-12 (hardening): recursive $ref / combinator cycle and depth cap (128) in visit(),
+    allOf add_component, and common_schema_info::allowed_types() so cyclic local $ref schemas
+    throw a clean error instead of overflowing the worker stack; validate schema["type"] array
+    elements before copying the schema into recursive visit() calls.
 
     On 0004: three things upstream ACCEPTS and then gets wrong, each now refused by name.
     A remote $ref is fetched through a callback the public entry point stubs out, so it silently

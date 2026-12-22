@@ -12816,3 +12816,104 @@ TEST(idle_reset_prefix_cache_expires_step_epoch_before_clearing) {
     CHECK_EQ(f.sch.reset_prefix_cache(), 0ll);
     CHECK_EQ(f.pc.begin_steps_at_reset, after_step + 1);
 }
+
+/* Non-final prefill chunks do not wait on the device in collect_step(). Crediting them at
+ * enqueue time piled K chunks onto the 0.5 s window floor (K * chunk / 0.5) and froze that
+ * inflated rate while the final chunk waited on the GPU. With async completion events, chunks
+ * enter prefill_tps only as their device events complete (polled live by observed_metrics())
+ * or when a subsequent synced step drains the stream. */
+TEST(async_prefill_chunks_credit_prefill_tps_only_when_events_complete) {
+    struct FakeEv { bool done = false; };
+    struct QueryGuard {
+        QueryGuard() {
+            g_fake_event_query_fn = [](RadEvent e) -> int {
+                return e && static_cast<const FakeEv*>(e)->done ? 1 : 0;
+            };
+        }
+        ~QueryGuard() { g_fake_event_query_fn = nullptr; }
+    } guard;
+
+    Fixture f(4096, 64, /*max_tok=*/512, /*max_ctx=*/4096);
+    CHECK_OK(f.start());
+    REQUIRE(f.submit(1024, 4) != 0);   /* four 256-token chunks */
+
+    FakeEv evs[3];
+    for (int i = 0; i < 3; ++i) {
+        f.step_commit();
+        f.sch.step_finished(&evs[i], /*synced=*/false);
+    }
+    f.sch.publish(/*idle=*/false);
+
+    /* All three non-final chunks are still queued on the GPU: prefill_tps must not spike. */
+    CHECK_EQ(f.sch.metrics().prefill_tps, 0.0f);
+    CHECK_EQ(f.sch.observed_metrics().prefill_tps, 0.0f);
+    RadEvent retired[8] = {};
+    CHECK_EQ(f.sch.take_retired_tps_events(retired, 8), 0);
+
+    /* Open the final chunk (simulates collect_step blocking on step_end_). While no event has
+     * completed, observed_metrics() still reads 0. */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.observed_metrics().prefill_tps, 0.0f);
+
+    /* Chunk 1 completes on the GPU while the final chunk is still open: observed_metrics()
+     * polls it live, credits only chunk 1's 256 tokens, and retires evs[0] for reclamation. */
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    evs[0].done = true;
+    const float after_c1 = f.sch.observed_metrics().prefill_tps;
+    CHECK(after_c1 > 0.0f);
+    CHECK(after_c1 <= 256.0f / 0.5f + 1.0f);
+    CHECK_EQ(f.sch.take_retired_tps_events(retired, 8), 1);
+    CHECK(retired[0] == static_cast<RadEvent>(&evs[0]));
+
+    /* Final chunk commits and syncs: remaining pending chunks (evs[1], evs[2]) fold in with
+     * chunk 4 and retire together. */
+    f.commit_plain();
+    f.sch.step_finished();
+    CHECK_EQ(f.sch.take_retired_tps_events(retired, 8), 2);
+    CHECK(retired[0] == static_cast<RadEvent>(&evs[1]));
+    CHECK(retired[1] == static_cast<RadEvent>(&evs[2]));
+    CHECK(f.sch.observed_metrics().prefill_tps > 0.0f);
+}
+
+TEST(async_prefill_flush_clear_and_zero_step_allocs) {
+    struct FakeEv { bool done = false; int queries = 0; };
+    struct QueryGuard {
+        QueryGuard() {
+            g_fake_event_query_fn = [](RadEvent e) -> int {
+                auto* fe = static_cast<FakeEv*>(e);
+                if (!fe) return 0;
+                ++fe->queries;
+                return fe->done ? 1 : 0;
+            };
+        }
+        ~QueryGuard() { g_fake_event_query_fn = nullptr; }
+    } guard;
+
+    Fixture f(4096, 64, /*max_tok=*/512, /*max_ctx=*/4096);
+    CHECK_OK(f.start());
+    REQUIRE(f.submit(1024, 4) != 0);
+
+    FakeEv ev0, ev1;
+    f.step_commit();
+    g_allocs = 0;
+    g_counting = true;
+    f.sch.step_finished(&ev0, /*synced=*/false);
+    (void)f.sch.observed_metrics();
+    f.sch.flush_tps_pending();
+    RadEvent retired[4] = {};
+    const int n_ret = f.sch.take_retired_tps_events(retired, 4);
+    g_counting = false;
+    CHECK_EQ(g_allocs, 0l);
+    CHECK_EQ(n_ret, 1);
+    CHECK(retired[0] == static_cast<RadEvent>(&ev0));
+    CHECK(f.sch.observed_metrics().prefill_tps > 0.0f);
+
+    /* clear_tps_pending() drops handles without querying them (used before event teardown). */
+    f.step_commit();
+    f.sch.step_finished(&ev1, /*synced=*/false);
+    const int queries_before = ev1.queries;
+    f.sch.clear_tps_pending();
+    (void)f.sch.observed_metrics();
+    CHECK_EQ(ev1.queries, queries_before);
+    CHECK_EQ(f.sch.take_retired_tps_events(retired, 4), 0);
+}

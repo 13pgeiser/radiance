@@ -263,6 +263,11 @@ int Engine::step_state_init() {
      * in-flight PCIe writes to host memory even under concurrent link traffic. */
     RAD_TRY(rad_event_create(&step_end_));
     RAD_TRY(rad_event_create(&tok_end_));
+    prefill_ev_free_n_ = 0;
+    for (int i = 0; i < Scheduler::kTpsPendingCap; ++i) {
+        RAD_TRY(rad_event_create_local(&prefill_ev_[i]));
+        prefill_ev_free_[prefill_ev_free_n_++] = prefill_ev_[i];
+    }
     return RAD_OK;
 }
 
@@ -288,6 +293,11 @@ void Engine::step_state_fini() {
     for (RadEvent& e : depth_ev_) { if (e) rad_event_destroy(e); e = nullptr; }
     if (depth_log_) std::fclose(depth_log_);
     depth_log_ = nullptr;
+    sched_.clear_tps_pending();
+    prefill_ev_free_n_ = 0;
+    if (!ranks_.empty()) (void)rad_dev_set(ranks_[0]->device);
+    for (RadEvent& e : prefill_ev_) { if (e) rad_event_destroy(e); e = nullptr; }
+    for (RadEvent& e : prefill_ev_free_) e = nullptr;
     if (step_end_) rad_event_destroy(step_end_);
     step_end_ = nullptr;
     if (tok_end_) rad_event_destroy(tok_end_);

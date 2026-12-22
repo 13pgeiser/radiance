@@ -582,6 +582,8 @@ struct HostCopy {
     void*       host = nullptr;   /* pinned, `bytes` rounded up to the direct-I/O block */
     int64_t     bytes = 0;
     std::string file;             /* the disk tier's copy, when written */
+    uint64_t    file_dev = 0;     /* st_dev recorded at creation, checked on load */
+    uint64_t    file_ino = 0;     /* st_ino recorded at creation, checked on load */
     bool        on_disk = false;  /* `file` holds exactly what `host` holds (or held) */
 
     int64_t ram() const { return host ? bytes : 0; }
@@ -865,7 +867,9 @@ int dev_page_in_cleared(int owner);
  * mappings with nothing of the engine in flight (Engine::run_quiet). Returns the bytes moved, 0
  * when none is left, or an error (no device memory for them: the rest stays in host memory). */
 int64_t dev_page_promote(int owner, int64_t max_bytes,
-                         const std::function<int(const std::function<int()>&)>& quiet);
+                         const std::function<int(const std::function<int()>&)>& quiet,
+                         const std::function<int(const std::function<int()>&)>& pause = {},
+                         const std::function<int(const std::function<int()>&)>& copy_guard = {});
 /* Bytes of `owner`'s chunks served from host memory in place, on `device` (-1: all). */
 int64_t dev_page_live_bytes(int owner, int device = -1);
 /* Host memory all parked and kept copies hold (they are host-backed mappings, not pinned

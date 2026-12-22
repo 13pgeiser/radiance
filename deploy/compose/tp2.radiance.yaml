@@ -22,7 +22,8 @@
 # AI PRO R9700 (32 GB each): two rounds of one request to each model, MiniMax-H3 after all
 # the others in the first, all answered.
 server:
-  host: "::"
+  # Loopback by default; set "::" or a LAN address when serving beyond this host.
+  host: "127.0.0.1"
   port: 8000
   api-key-env: RADIANCE_API_KEY
 memory:

@@ -46,6 +46,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <linux/kfd_ioctl.h>
 #include <time.h>
@@ -2941,6 +2942,7 @@ struct Stamps {
     std::mutex   mu;
     int          every = 0;
     std::string  path;
+    bool         default_path = false;
     FILE*        out = nullptr;
     bool         out_failed = false;
     bool         full_told = false;
@@ -2961,7 +2963,10 @@ Stamps& stamps() {
         const char* n = std::getenv("RADIANCE_AQL_STAMP");
         x->every = n ? std::max(0, std::atoi(n)) : 0;
         const char* o = std::getenv("RADIANCE_AQL_STAMP_OUT");
-        x->path = o && *o ? std::string(o) : fmt("/tmp/radiance-stamps-%d.csv", (int)getpid());
+        x->default_path = !(o && *o);
+        x->path = o && *o
+            ? std::string(o)
+            : fmt("/tmp/radiance-stamps-%d-%llu.csv", (int)getpid(), (unsigned long long)rad_mono_ns());
         if (x->every) {
             RAD_WARN("device: RADIANCE_AQL_STAMP times every dispatch of one pass in %d on card 0, "
                      "into %s", x->every, x->path.c_str());
@@ -2975,7 +2980,19 @@ Stamps& stamps() {
 bool stamps_file(Stamps& st) {
     if (st.out) return true;
     if (st.out_failed) return false;
-    st.out = std::fopen(st.path.c_str(), "a");
+    int flags = O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC;
+    if (st.default_path) flags |= O_EXCL;
+    const int fd = ::open(st.path.c_str(), flags, 0600);
+    if (fd >= 0) {
+        struct stat sb{};
+        if (::fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+            ::close(fd);
+            errno = EINVAL;
+        } else {
+            st.out = ::fdopen(fd, "a");
+            if (!st.out) ::close(fd);
+        }
+    }
     if (!st.out) {
         st.out_failed = true;
         RAD_WARN("device: RADIANCE_AQL_STAMP: %s cannot be opened (%s); the times are dropped",
@@ -5306,9 +5323,12 @@ int a_vmem_swap(void* a, void* b, int64_t bytes) {
         device_set_error("vmem: a swap of %lld bytes at %p and %p failed", (long long)bytes, a, b);
         return RAD_E_DEVICE;
     }
-    std::lock_guard<std::mutex> lk(g_vres_mu);
-    g_vmaps[(uintptr_t)a] = mb;
-    g_vmaps[(uintptr_t)b] = ma;
+    {
+        std::lock_guard<std::mutex> lk(g_vres_mu);
+        g_vmaps[(uintptr_t)a] = mb;
+        g_vmaps[(uintptr_t)b] = ma;
+    }
+    loc_forget();
     G().dev[(size_t)da].host_epoch.fetch_add(1, std::memory_order_acq_rel);
     if (db != da) G().dev[(size_t)db].host_epoch.fetch_add(1, std::memory_order_acq_rel);
     return RAD_OK;
@@ -5353,6 +5373,7 @@ int a_vmem_decommit(void* addr, int64_t bytes) {
         std::lock_guard<std::mutex> lk(g_vres_mu);
         for (const uintptr_t k : keys) g_vmaps.erase(k);
     }
+    loc_forget();
     /* Card memory is kept as spares (see "spare device memory"), except on a card that shares
      * the host's; host memory goes back. */
     const int dev = vres_ord(addr);
@@ -5861,6 +5882,7 @@ void a_free(void* p, int kind) {
     note_free(p);
     if (pinned_kind(kind)) unpin_pieces(p);
     else if (g_hip_free) g_hip_free(p, kind);
+    loc_forget();
 }
 
 /* A pinned range has the same address on host and device, interior addresses included. */

@@ -1528,13 +1528,15 @@ struct RsgCtrBlock {
     unsigned int* base = nullptr;
     uint32_t next = 0;
     uint32_t live = 0;
+    RsgCtrBlock* next_blk = nullptr;
 };
 struct RsgInst {
     int dev = 0;
+    RsgCtrBlock* blk = nullptr;
     unsigned int* ctr = nullptr;
 };
 std::mutex g_rsg_mu;
-std::map<int, RsgCtrBlock> g_rsg_blocks;
+std::map<int, RsgCtrBlock*> g_rsg_blocks;
 
 }  // namespace
 
@@ -1545,8 +1547,8 @@ extern "C" int halo_rad_router_sigmoid_gemm_topk_scatter_init(const RadParam*, i
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess) return RAD_E_DEVICE;
     std::lock_guard<std::mutex> lk(g_rsg_mu);
-    RsgCtrBlock& blk = g_rsg_blocks[dev];
-    if (!blk.base) {
+    RsgCtrBlock*& head = g_rsg_blocks[dev];
+    if (!head || head->next >= kRsgCtrSlots) {
         const size_t bytes = (size_t)kRsgCtrSlots * kRsgCtrStride * sizeof(unsigned int);
         void* p = nullptr;
         if (hipMalloc(&p, bytes) != hipSuccess) return RAD_E_NOMEM;
@@ -1554,15 +1556,17 @@ extern "C" int halo_rad_router_sigmoid_gemm_topk_scatter_init(const RadParam*, i
             (void)hipFree(p);
             return RAD_E_DEVICE;
         }
-        blk.base = (unsigned int*)p;
-        blk.next = 0;
+        RsgCtrBlock* nb = new RsgCtrBlock;
+        nb->base = (unsigned int*)p;
+        nb->next_blk = head;
+        head = nb;
     }
-    if (blk.next >= kRsgCtrSlots) return RAD_E_FULL;
     RsgInst* in = new RsgInst;
     in->dev = dev;
-    in->ctr = blk.base + (size_t)blk.next * kRsgCtrStride;
-    ++blk.next;
-    ++blk.live;
+    in->blk = head;
+    in->ctr = head->base + (size_t)head->next * kRsgCtrStride;
+    ++head->next;
+    ++head->live;
     *out = in;
     return RAD_OK;
 }
@@ -1571,14 +1575,21 @@ extern "C" void halo_rad_router_sigmoid_gemm_topk_scatter_fini(void* inst) {
     RsgInst* in = (RsgInst*)inst;
     if (!in) return;
     std::lock_guard<std::mutex> lk(g_rsg_mu);
-    auto it = g_rsg_blocks.find(in->dev);
-    if (it != g_rsg_blocks.end() && it->second.live > 0 && --it->second.live == 0) {
+    RsgCtrBlock* blk = in->blk;
+    if (blk && blk->live > 0 && --blk->live == 0) {
         int prev = 0;
         const bool moved = hipGetDevice(&prev) == hipSuccess && prev != in->dev &&
                            hipSetDevice(in->dev) == hipSuccess;
-        (void)hipFree(it->second.base);
+        (void)hipFree(blk->base);
         if (moved) (void)hipSetDevice(prev);
-        g_rsg_blocks.erase(it);
+        auto it = g_rsg_blocks.find(in->dev);
+        if (it != g_rsg_blocks.end()) {
+            RsgCtrBlock** pp = &it->second;
+            while (*pp && *pp != blk) pp = &(*pp)->next_blk;
+            if (*pp == blk) *pp = blk->next_blk;
+            if (!it->second) g_rsg_blocks.erase(it);
+        }
+        delete blk;
     }
     delete in;
 }

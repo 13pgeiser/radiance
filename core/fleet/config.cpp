@@ -27,7 +27,9 @@ namespace rad::fleet {
 bool valid_name(const std::string& n) {
     if (n.empty()) return false;
     for (unsigned char ch : n)
-        if (ch == ':' || std::isspace(ch) || std::iscntrl(ch)) return false;
+        if (ch == ':' || ch == '<' || ch == '>' || ch == '"' || ch == '\'' || ch == '&' ||
+            std::isspace(ch) || std::iscntrl(ch))
+            return false;
     return true;
 }
 
@@ -130,6 +132,7 @@ size_t edit_distance(const std::string& a, const std::string& b) {
 
 /* " (did you mean X?)" when a candidate is within a third of the key's length, else "". */
 std::string suggest(const std::string& key, const std::vector<std::string>& candidates) {
+    if (key.size() > 128) return "";
     std::string best;
     size_t      best_d = SIZE_MAX;
     for (const std::string& c : candidates) {
@@ -144,8 +147,9 @@ std::string suggest(const std::string& key, const std::vector<std::string>& cand
 
 class Reader {
 public:
-    Reader(const std::string& origin, ryml::Parser& parser, const ryml::Tree& tree)
-        : origin_(origin), parser_(parser), tree_(tree) {
+    Reader(const std::string& origin, ryml::Parser& parser, const ryml::Tree& tree,
+           bool dry_run = false)
+        : origin_(origin), parser_(parser), tree_(tree), dry_run_(dry_run) {
         size_t n = 0;
         const ConfigFlag* f = config_flags(&n);
         for (size_t i = 0; i < n; ++i) {
@@ -172,6 +176,7 @@ private:
     const std::string& origin_;
     ryml::Parser&      parser_;
     const ryml::Tree&  tree_;
+    bool               dry_run_ = false;
     std::map<std::string, const ConfigFlag*> flags_;
 
     std::vector<std::string> shared_args_;              /* server flags, in file order */
@@ -996,7 +1001,7 @@ int Reader::build_model(const std::string& name, Node at, const std::vector<Item
     for (std::string& a : argv_store) argv.push_back(a.data());
     argv.push_back(nullptr);
     Config cfg;
-    if (config_parse((int)argv_store.size(), argv.data(), &cfg) != RAD_OK) {
+    if (config_parse((int)argv_store.size(), argv.data(), &cfg, dry_run_) != RAD_OK) {
         return fail(at, "models." + name + " refused by the line above (YAML keys are the options it names, "
                         "without the leading --)");
     }
@@ -1219,7 +1224,7 @@ bool parse_duration_ms(const std::string& s, int64_t* out_ms) {
     return true;
 }
 
-int parse(const std::string& text, const std::string& origin, FleetConfig* out) {
+int parse(const std::string& text, const std::string& origin, FleetConfig* out, bool dry_run) {
     ryml::Callbacks cb;
     cb.set_error_basic(&on_basic).set_error_parse(&on_parse).set_error_visit(&on_visit);
     FleetConfig fc;
@@ -1276,7 +1281,7 @@ int parse(const std::string& text, const std::string& origin, FleetConfig* out) 
             RAD_ERR("%s: the file is empty; it must name at least one model under models:", origin.c_str());
             return RAD_E_INVAL;
         }
-        Reader r(origin, parser, tree);
+        Reader r(origin, parser, tree, dry_run);
         if (int s = r.run(&fc); s < 0) return s;
     } catch (const YamlError& e) {
         if (e.line != ryml::npos) RAD_ERR("%s:%zu: %s", origin.c_str(), e.line + 1, e.what());

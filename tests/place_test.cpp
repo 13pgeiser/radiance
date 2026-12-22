@@ -2166,6 +2166,7 @@ struct LoanRig {
     /* MoverConfig::turnover_adaptive and its floor, for the test of it. */
     bool        adaptive = false;
     int         floor = 0;
+    bool        copyless = false;
 
     explicit LoanRig(int n_expert = 8) : hf(n_expert) {}
 
@@ -2175,6 +2176,7 @@ struct LoanRig {
         MoverConfig mc;
         mc.turnover_slots = turnover;
         mc.turnover_adaptive = adaptive;
+        mc.copyless_residents = copyless;
         if (adaptive) mc.turnover_floor = floor;
         RAD_TRY(m.init(hf.f.prog, hf.plan, mc));
         RAD_TRY(rad_stream_create(&compute, 0));
@@ -2450,6 +2452,53 @@ TEST(a_budgeted_victim_takes_a_lent_units_host_copy_and_a_recall_moves_the_donor
         CHECK(!r.loan.inside(r.addr(u)));
     /* The donor stays in VRAM: a working slot was free for it. */
     CHECK_EQ(resident_count(r.h, r.hf.plan), r.planned + 1);
+    CHECK_OK(stamp_units(r, true, &bad));
+    CHECK_EQ(bad, 0);
+}
+
+/* Regression: under --copyless-residents, promoting HostPinned units into fixed VRAM slots used
+ * to keep their host pool slots unconditionally (turning 1-slot units into 2-slot holders). When
+ * unfunded fixed residents also demoted via donor_slot(), that spent the last free budgeted slots
+ * and caused reclaim() to strand donors permanently with RAD_E_FULL. */
+TEST(copyless_residents_recall_never_strands_donor) {
+    LoanRig r(24);
+    r.turnover = 2;
+    r.copyless = true;
+    CHECK_OK(r.build());
+    CHECK_OK(stamp_units(r, false, nullptr));
+    CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
+    for (Deadline dl; (r.m.flex_used_bytes() == 0 || any_busy(r.h, r.hf.plan)) && !dl.passed();)
+        CHECK_OK(r.dispatch());
+
+    /* Repeatedly swap HostPinned units into fixed VRAM slots against unfunded fixed residents,
+     * forcing both shadow-slot promotions and donor_slot() steals. */
+    for (int round = 0; round < 10; ++round) {
+        int32_t hot = -1, cold = -1;
+        for (int32_t u = 0; u < (int32_t)r.hf.plan.units.size(); ++u) {
+            if (!r.hf.plan.units[(size_t)u].movable) continue;
+            if (hot < 0 && r.h.tier(u) != Tier::VRAM && !r.h.busy(u)) hot = u;
+            if (cold < 0 && r.h.tier(u) == Tier::VRAM && !r.h.busy(u) &&
+                !r.loan.inside(r.addr(u)))
+                cold = u;
+        }
+        if (hot < 0 || cold < 0) break;
+        Swap sw;
+        sw.promote = hot;
+        sw.demote = cold;
+        r.h.set_busy(hot, true);
+        r.h.set_busy(cold, true);
+        CHECK_OK(r.m.issue(sw, &r.h));
+        for (Deadline dl; any_busy(r.h, r.hf.plan) && !dl.passed();) CHECK_OK(r.dispatch());
+    }
+    CHECK(r.m.stats().donated > 0);
+
+    /* Full KV loan recall MUST relocate every donor cleanly without stranding any unit. */
+    CHECK_OK(r.m.reclaim(Mover::kLendKV, 0, &r.h));
+    CHECK_EQ(r.m.stats().stranded, (uint64_t)0);
+    CHECK_EQ(r.m.loan_held(Mover::kLendKV), (int64_t)0);
+    for (int32_t u = 0; u < (int32_t)r.hf.plan.units.size(); ++u)
+        CHECK(!r.loan.inside(r.addr(u)));
+    int bad = 0;
     CHECK_OK(stamp_units(r, true, &bad));
     CHECK_EQ(bad, 0);
 }

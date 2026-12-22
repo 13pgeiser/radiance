@@ -1431,6 +1431,25 @@ static void kv_len_trim_case(const Plugin& pl) {
        good ? std::string() : "out " + std::to_string(h[0]) + " " + std::to_string(h[1]) + " " +
                               std::to_string(h[2]) + " " + std::to_string(h[3]) +
                               ", want 1024 476 0 0");
+
+    /* Multi-workgroup check (default max-num-seqs = 256). */
+    std::vector<int32_t> used256(256);
+    for (int i = 0; i < 256; ++i) used256[i] = i * 10;
+    void* d_out256 = dalloc(256 * sizeof(int32_t));
+    if (!d_out256) { ok(name, false, "hipMalloc(256) failed"); return; }
+    std::vector<RadTensor> ts256 = { TI32({ 256 }, used256), TI32({ 100 }, iota_i32(100)),
+        T(d_out256, RAD_I32, { 256 }) };
+    std::vector<RadParam> ps256 = { PI("trim", 100), PI("max_seqs", 256) };
+    run_case(r, ts256, ps256);
+    std::vector<int32_t> h256(256, -1);
+    st_memcpy(h256.data(), d_out256, 256 * sizeof(int32_t), hipMemcpyDeviceToHost);
+    bool good256 = true;
+    for (int i = 0; i < 256; ++i) {
+        const int32_t want = used256[i] > 100 ? used256[i] - 100 : 0;
+        if (h256[i] != want) { good256 = false; break; }
+    }
+    ok("kv_len_trim: max_seqs=256 multi-workgroup trim", good256,
+       good256 ? std::string() : "mismatch in 256-sequence output");
 }
 
 static int64_t kvq_row_bytes(int64_t head_dim, int kvq);
@@ -3278,6 +3297,16 @@ static void router_gemm_fused_case(const Plugin& pl) {
         ok("router_gemm_topk_scatter init takes an instance", irc == RAD_OK && inst != nullptr,
            "rc=" + std::to_string(irc));
         if (irc != RAD_OK || !inst) return;
+        /* Regression: holding one instance live across >4096 init/fini cycles must spill onto a
+         * fresh slab instead of permanently returning RAD_E_FULL. */
+        int churn_rc = RAD_OK;
+        for (int i = 0; i < 4500 && churn_rc == RAD_OK; ++i) {
+            void* tmp = nullptr;
+            churn_rc = rg->init(ip.data(), (int)ip.size(), 0, 1, &tmp);
+            if (churn_rc == RAD_OK && tmp) rg->fini(tmp);
+        }
+        ok("router_gemm_topk_scatter survives >4096 init/fini churn with a live holder",
+           churn_rc == RAD_OK, "rc=" + std::to_string(churn_rc));
     }
 
     for (const RgCase& c : cfgs) {
@@ -3472,6 +3501,14 @@ static void router_sigmoid_gemm_fused_case(const Plugin& pl) {
         ok("router_sigmoid_gemm_topk_scatter init takes an instance",
            irc == RAD_OK && inst != nullptr, "rc=" + std::to_string(irc));
         if (irc != RAD_OK || !inst) return;
+        int churn_rc = RAD_OK;
+        for (int i = 0; i < 4500 && churn_rc == RAD_OK; ++i) {
+            void* tmp = nullptr;
+            churn_rc = rg->init(ip.data(), (int)ip.size(), 0, 1, &tmp);
+            if (churn_rc == RAD_OK && tmp) rg->fini(tmp);
+        }
+        ok("router_sigmoid_gemm_topk_scatter survives >4096 init/fini churn with a live holder",
+           churn_rc == RAD_OK, "rc=" + std::to_string(churn_rc));
     }
 
     for (const RsgCase& c : cfgs) {

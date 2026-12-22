@@ -843,9 +843,11 @@ void read_config(const std::string& dir, VocabBuild& out, bool use_post_processo
 int read_chat_template_path(const char* path, VocabBuild& out) {
     if (!path) return RAD_E_INVAL;
     std::string t;
-    if (!read_file_bytes(path, &t)) {
-        RAD_ERR("tokenizer: cannot read chat template %s", path);
-        return RAD_E_IO;
+    const int rrc = read_text_file(path, t, (size_t)16 << 20);
+    if (rrc != RAD_OK) {
+        RAD_ERR("tokenizer: cannot read chat template %s%s", path,
+                rrc == RAD_E_FORMAT ? " (exceeds 16 MiB limit)" : "");
+        return rrc == RAD_E_FORMAT ? RAD_E_FORMAT : RAD_E_IO;
     }
     while (!t.empty() && (t.back() == '\n' || t.back() == '\r')) t.pop_back();
     if (t.empty()) {

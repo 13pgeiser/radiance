@@ -605,6 +605,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
 }
 
 void Scheduler::fini() {
+    clear_tps_pending();
     for (auto& s : reqs_)
         if (s && s->req && (s->running || s->pending_free)) kv_->free_sequence(s->req->id);
     builder_.fini();
@@ -4575,9 +4576,179 @@ void Scheduler::record_step(int64_t ns, int64_t end_ns) {
     step_ring_.push(r);
 }
 
-void Scheduler::step_finished() {
+void Scheduler::tps_observe_locked(int64_t prefill_tok, int64_t decode_tok,
+                                   std::chrono::steady_clock::time_point start,
+                                   std::chrono::steady_clock::time_point done) const {
+    const bool have_last = last_tps_at_.time_since_epoch().count() != 0;
+    if (have_last && done < last_tps_at_) done = last_tps_at_;
+    const auto from = (have_last && start - last_tps_at_ < std::chrono::milliseconds(500))
+                          ? last_tps_at_ : start;
+    const double wall = std::chrono::duration<double>(done - from).count();
+    const double aged = have_last
+                          ? std::chrono::duration<double>(done - last_tps_at_).count()
+                          : wall;
+    if (wall > 0.0) {
+        constexpr double kWindowS = 1.0;
+        const double f = std::exp(-std::max(0.0, aged) / kWindowS);
+        tps_win_prefill_ = tps_win_prefill_ * f + (double)prefill_tok;
+        tps_win_decode_  = tps_win_decode_  * f + (double)decode_tok;
+        tps_win_time_    = tps_win_time_    * f + wall;
+        /* At least half a second of time under the rate. After an idle spell the window starts
+         * over and a short first step could spike the rate; with the floor the first reads are
+         * conservative instead, and the steady (~1 s) window is unaffected. */
+        const double t = std::max(tps_win_time_, 0.5);
+        tps_prefill_ = (float)(tps_win_prefill_ / t);
+        tps_decode_  = (float)(tps_win_decode_  / t);
+        /* The decay never reaches zero; below 0.05 tok/s it reads as zero. */
+        if (tps_prefill_ < 0.05f) tps_prefill_ = 0.0f;
+        if (tps_decode_  < 0.05f) tps_decode_  = 0.0f;
+    }
+    last_tps_at_ = done;
+}
+
+void Scheduler::poll_tps_locked(std::chrono::steady_clock::time_point now) const {
+    int64_t pf = 0, dc = 0;
+    std::chrono::steady_clock::time_point start{};
+    bool any = false;
+    while (tps_pend_count_ > 0) {
+        const TpsPending& p = tps_pending_[tps_pend_head_];
+        if (!p.ev) break;
+        const int q = rad_event_query(p.ev);
+        if (q <= 0) break;   /* still running on device (0) or device fault (< 0) */
+        if (!any || p.start < start) start = p.start;
+        any = true;
+        pf += p.prefill_tok;
+        dc += p.decode_tok;
+        if (tps_retired_n_ < kTpsPendingCap)
+            tps_retired_[tps_retired_n_++] = p.ev;
+        tps_pending_[tps_pend_head_] = {};
+        tps_pend_head_ = (tps_pend_head_ + 1) % kTpsPendingCap;
+        --tps_pend_count_;
+    }
+    if (any) {
+        if (tps_pend_count_ == 0 && (tps_overflow_prefill_ > 0 || tps_overflow_decode_ > 0)) {
+            if (tps_overflow_start_.time_since_epoch().count() != 0 && tps_overflow_start_ < start)
+                start = tps_overflow_start_;
+            pf += tps_overflow_prefill_;
+            dc += tps_overflow_decode_;
+            tps_overflow_prefill_ = 0;
+            tps_overflow_decode_ = 0;
+            tps_overflow_start_ = {};
+        }
+        tps_observe_locked(pf, dc, start, now);
+    }
+}
+
+void Scheduler::flush_tps_pending_locked(int64_t extra_prefill, int64_t extra_decode,
+                                         std::chrono::steady_clock::time_point extra_start,
+                                         bool has_extra,
+                                         std::chrono::steady_clock::time_point done) const {
+    int64_t pf = extra_prefill + tps_overflow_prefill_;
+    int64_t dc = extra_decode + tps_overflow_decode_;
+    std::chrono::steady_clock::time_point start = extra_start;
+    bool any = has_extra || tps_overflow_prefill_ > 0 || tps_overflow_decode_ > 0;
+    if (tps_overflow_start_.time_since_epoch().count() != 0 &&
+        (!has_extra || tps_overflow_start_ < start))
+        start = tps_overflow_start_;
+    tps_overflow_prefill_ = 0;
+    tps_overflow_decode_ = 0;
+    tps_overflow_start_ = {};
+
+    while (tps_pend_count_ > 0) {
+        const TpsPending& p = tps_pending_[tps_pend_head_];
+        if (!any || p.start < start) start = p.start;
+        any = true;
+        pf += p.prefill_tok;
+        dc += p.decode_tok;
+        if (p.ev && tps_retired_n_ < kTpsPendingCap)
+            tps_retired_[tps_retired_n_++] = p.ev;
+        tps_pending_[tps_pend_head_] = {};
+        tps_pend_head_ = (tps_pend_head_ + 1) % kTpsPendingCap;
+        --tps_pend_count_;
+    }
+    if (any) tps_observe_locked(pf, dc, start, done);
+}
+
+void Scheduler::read_tps_locked(float* prefill_tps, float* decode_tps, bool open,
+                                std::chrono::steady_clock::time_point open_start,
+                                std::chrono::steady_clock::time_point now) const {
+    poll_tps_locked(now);
+    float pf = tps_prefill_;
+    float dc = tps_decode_;
+    /* An idle engine runs no steps, so the window would hold the last rate forever. Decay it on
+     * the way out (to 37% after half a second idle) without touching the stored window. While a
+     * step is open or async chunks are in flight on the device, only idle time before the active
+     * burst began counts as idle: a long prefill chunk does not decay its live rate, and a fresh
+     * burst after a long idle spell does not resurrect a stale rate. */
+    if (last_tps_at_.time_since_epoch().count() != 0) {
+        auto active_since = now;
+        if (open && open_start.time_since_epoch().count() != 0 && open_start < active_since)
+            active_since = open_start;
+        if (tps_pend_count_ > 0 && tps_pending_[tps_pend_head_].start < active_since)
+            active_since = tps_pending_[tps_pend_head_].start;
+        if ((tps_overflow_prefill_ > 0 || tps_overflow_decode_ > 0) &&
+            tps_overflow_start_.time_since_epoch().count() != 0 &&
+            tps_overflow_start_ < active_since)
+            active_since = tps_overflow_start_;
+        const double idle = std::chrono::duration<double>(active_since - last_tps_at_).count();
+        if (idle > 0.05) {
+            const float f = (float)std::exp(-idle / 0.5);
+            pf *= f;
+            dc *= f;
+            if (pf < 0.05f) pf = 0.0f;
+            if (dc < 0.05f) dc = 0.0f;
+        }
+    }
+    *prefill_tps = pf;
+    *decode_tps  = dc;
+}
+
+void Scheduler::poll_tps_pending() {
+    std::lock_guard<std::mutex> lk(tps_mu_);
+    poll_tps_locked(std::chrono::steady_clock::now());
+}
+
+void Scheduler::flush_tps_pending() {
+    std::lock_guard<std::mutex> lk(tps_mu_);
+    flush_tps_pending_locked(0, 0, {}, /*has_extra=*/false, std::chrono::steady_clock::now());
+}
+
+void Scheduler::clear_tps_pending() {
+    std::lock_guard<std::mutex> lk(tps_mu_);
+    for (int i = 0; i < kTpsPendingCap; ++i) {
+        tps_pending_[i] = {};
+        tps_retired_[i] = nullptr;
+    }
+    tps_pend_head_ = 0;
+    tps_pend_count_ = 0;
+    tps_retired_n_ = 0;
+    tps_overflow_prefill_ = 0;
+    tps_overflow_decode_ = 0;
+    tps_overflow_start_ = {};
+}
+
+int Scheduler::take_retired_tps_events(RadEvent* out, int max) {
+    if (!out || max <= 0) return 0;
+    std::lock_guard<std::mutex> lk(tps_mu_);
+    const int n = std::min(max, tps_retired_n_);
+    for (int i = 0; i < n; ++i) out[i] = tps_retired_[i];
+    const int rem = tps_retired_n_ - n;
+    for (int i = 0; i < rem; ++i) tps_retired_[i] = tps_retired_[n + i];
+    for (int i = rem; i < tps_retired_n_; ++i) tps_retired_[i] = nullptr;
+    tps_retired_n_ = rem;
+    return n;
+}
+
+void Scheduler::step_finished(RadEvent done_ev, bool synced) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (step_start_.time_since_epoch().count() == 0) return;   /* no step has run */
+    if (step_start_.time_since_epoch().count() == 0) {
+        if (done_ev) {
+            std::lock_guard<std::mutex> tlk(tps_mu_);
+            if (tps_retired_n_ < kTpsPendingCap)
+                tps_retired_[tps_retired_n_++] = done_ev;
+        }
+        return;   /* no step has run */
+    }
 
     const auto step_end = std::chrono::steady_clock::now();
     const int64_t ns =
@@ -4600,28 +4771,39 @@ void Scheduler::step_finished() {
     const auto   from = step_start_ - last_step_at_ < std::chrono::milliseconds(500)
                             ? last_step_at_ : step_start_;
     const double wall = std::chrono::duration<double>(step_end - from).count();
-    /* The window ages by all elapsed time, idle included; only the busy part is added as time the
-     * tokens took. */
-    const double aged = std::chrono::duration<double>(step_end - last_step_at_).count();
     /* --prefill-interleave auto's two step costs (interleave_steps). */
     if (wall > 0 && cfg_.prefill_interleave < 0)
         step_cost_locked(plan_.phase != RAD_PHASE_DECODE, wall);
-    if (wall > 0) {
-        constexpr double kWindowS = 1.0;
-        const double f = std::exp(-aged / kWindowS);
-        tps_win_prefill_ = tps_win_prefill_ * f + (double)step_prefill_tok_;
-        tps_win_decode_  = tps_win_decode_  * f + (double)step_decode_tok_;
-        tps_win_time_    = tps_win_time_    * f + wall;
-        /* At least half a second of time under the rate. After an idle spell the window starts
-         * over and a burst's first chunk commits as soon as it is issued, which would spike the
-         * rate; with the floor the first reads are low instead, and the steady (~1 s) window is
-         * unaffected. */
-        const double t = std::max(tps_win_time_, 0.5);
-        m_.prefill_tps = (float)(tps_win_prefill_ / t);
-        m_.decode_tps  = (float)(tps_win_decode_  / t);
-        /* The decay never reaches zero; below 0.05 tok/s it reads as zero. */
-        if (m_.prefill_tps < 0.05f) m_.prefill_tps = 0.0f;
-        if (m_.decode_tps  < 0.05f) m_.decode_tps  = 0.0f;
+    {
+        std::lock_guard<std::mutex> tlk(tps_mu_);
+        if (!synced) {
+            /* Unsynchronised prefill chunk: its kernels are still queued on the device. Poll any
+             * earlier chunks that have already completed, then hold this chunk until `done_ev`
+             * signals (or a later synced step drains the stream). */
+            poll_tps_locked(step_end);
+            if (done_ev && tps_pend_count_ < kTpsPendingCap) {
+                const int tail = (tps_pend_head_ + tps_pend_count_) % kTpsPendingCap;
+                tps_pending_[tail] = TpsPending{ done_ev, step_prefill_tok_, step_decode_tok_,
+                                                 step_start_ };
+                ++tps_pend_count_;
+            } else {
+                if (tps_overflow_start_.time_since_epoch().count() == 0 ||
+                    step_start_ < tps_overflow_start_)
+                    tps_overflow_start_ = step_start_;
+                tps_overflow_prefill_ += step_prefill_tok_;
+                tps_overflow_decode_  += step_decode_tok_;
+                if (done_ev && tps_retired_n_ < kTpsPendingCap)
+                    tps_retired_[tps_retired_n_++] = done_ev;
+            }
+            poll_tps_locked(step_end);
+        } else {
+            if (done_ev && tps_retired_n_ < kTpsPendingCap)
+                tps_retired_[tps_retired_n_++] = done_ev;
+            flush_tps_pending_locked(step_prefill_tok_, step_decode_tok_, step_start_,
+                                     /*has_extra=*/true, step_end);
+        }
+        m_.prefill_tps = tps_prefill_;
+        m_.decode_tps  = tps_decode_;
     }
     /* The step's cost by query rows, for the prompt-lookup gate (lookup.h): every pure decode
      * step, drafting or not, since the plain step is what a verify is weighed against. */
@@ -5387,7 +5569,16 @@ SchedMetrics Scheduler::observed_metrics() const {
         m = with_encode_in_flight(pub_m_);
     }
     const int phase = open_phase_.load(std::memory_order_acquire);
-    with_open_step(m, phase, open_start_ns_.load(std::memory_order_relaxed));
+    const int64_t start_ns = open_start_ns_.load(std::memory_order_relaxed);
+    with_open_step(m, phase, start_ns);
+    {
+        std::lock_guard<std::mutex> lk(tps_mu_);
+        const auto open_start = phase >= 0 && start_ns > 0
+            ? std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(start_ns))
+            : std::chrono::steady_clock::time_point{};
+        read_tps_locked(&m.prefill_tps, &m.decode_tps, phase >= 0, open_start,
+                        std::chrono::steady_clock::now());
+    }
     return m;
 }
 
@@ -5425,18 +5616,11 @@ SchedMetrics Scheduler::metrics_locked() const {
         }
     }
 
-    /* An idle engine runs no steps, so the window would hold the last rate forever. Decay it on
-     * the way out (to 37% after half a second idle) without touching the stored window. Not while
-     * a step is open: a long prefill chunk is not idleness. */
-    const bool   open = step_start_.time_since_epoch().count() != 0;
-    const double idle = open ? 0.0
-        : std::chrono::duration<double>(std::chrono::steady_clock::now() - last_step_at_).count();
-    if (idle > 0.05) {
-        const float f = (float)std::exp(-idle / 0.5);
-        m.prefill_tps *= f;
-        m.decode_tps  *= f;
-        if (m.prefill_tps < 0.05f) m.prefill_tps = 0.0f;
-        if (m.decode_tps  < 0.05f) m.decode_tps  = 0.0f;
+    const bool open = step_start_.time_since_epoch().count() != 0;
+    {
+        std::lock_guard<std::mutex> lk(tps_mu_);
+        read_tps_locked(&m.prefill_tps, &m.decode_tps, open, step_start_,
+                        std::chrono::steady_clock::now());
     }
 
     const std::vector<KVGroupInfo>& gs = prog_->kv_groups;

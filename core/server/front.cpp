@@ -758,7 +758,10 @@ void Front::fill_defaults(HttpRequest* q, const std::string& path, const std::st
     };
     /* A video's `target` sizes it by aspect_ratio and short_edge; a form carries it as text. */
     json target = given("target") ? b["target"] : json::object();
-    if (target.is_string()) target = json::parse(target.get<std::string>(), nullptr, false);
+    if (target.is_string()) {
+        bool tover = false, tdeep = false;
+        target = parse_json_bounded(target.get<std::string>(), 0, &tover, &tdeep);
+    }
     const bool target_sized = target.is_object() &&
                               ((target.contains("aspect_ratio") && !target["aspect_ratio"].is_null()) ||
                                (target.contains("short_edge") && !target["short_edge"].is_null()));

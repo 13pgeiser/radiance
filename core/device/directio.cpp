@@ -85,9 +85,10 @@ int DirectFile::open(const char* path, int flags) {
     const bool want_write = (flags & RAD_DIO_WRITE) != 0;
     const bool want_direct = (flags & RAD_DIO_BUFFERED) == 0;
     /* O_RDWR whenever writing: a partial-block write reads the block first (see write_at). */
-    int oflags = want_write ? O_RDWR : O_RDONLY;
-    if (flags & RAD_DIO_CREATE) oflags |= O_CREAT;
-    if (flags & RAD_DIO_TRUNC)  oflags |= O_TRUNC;
+    int oflags = (want_write ? O_RDWR : O_RDONLY) | O_CLOEXEC;
+    if (flags & RAD_DIO_CREATE)   oflags |= O_CREAT;
+    if (flags & RAD_DIO_TRUNC)    oflags |= O_TRUNC;
+    if (flags & RAD_DIO_NOFOLLOW) oflags |= O_NOFOLLOW;
 
     fd_ = ::open(path, want_direct ? (oflags | O_DIRECT) : oflags, 0600);
     direct_ = want_direct && fd_ >= 0;
@@ -118,7 +119,7 @@ int DirectFile::open_named(const char* path, int flags) {
     if (!path || !*path) return RAD_E_INVAL;
     close();
 
-    const int base = O_CREAT | O_EXCL | O_RDWR;
+    const int base = O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC;
     const bool want_direct = (flags & RAD_DIO_BUFFERED) == 0;
     fd_ = ::open(path, want_direct ? (base | O_DIRECT) : base, 0600);
     direct_ = want_direct && fd_ >= 0;
@@ -163,6 +164,18 @@ int64_t DirectFile::size() const {
     struct stat st{};
     if (::fstat(fd_, &st) != 0) return -1;
     return (int64_t)st.st_size;
+}
+
+bool DirectFile::is_owned_regular(uint64_t* dev, uint64_t* ino) const {
+    if (fd_ < 0) return false;
+    struct stat st{};
+    if (::fstat(fd_, &st) != 0) return false;
+    if (!S_ISREG(st.st_mode)) return false;
+    if (st.st_uid != ::geteuid()) return false;
+    if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) return false;
+    if (dev) *dev = (uint64_t)st.st_dev;
+    if (ino) *ino = (uint64_t)st.st_ino;
+    return true;
 }
 
 int DirectFile::bounce_ready() {

@@ -1831,11 +1831,13 @@ int Checkpoint::finish_kandinsky6_sr() {
  * 0 and a trailing comment dropped: the subset Hunyuan3D-2's configs are written in. Anything else
  * (a multi-line value, a list of maps) is refused, not guessed at. */
 static int meta_from_yaml(const std::string& path, MetaOwn* out) {
-    std::ifstream f(path);
-    if (!f) {
+    std::string text;
+    const int rrc = read_text_file(path, text, (size_t)16 << 20);
+    if (rrc != RAD_OK) {
         RAD_ERR("%s: cannot read", path.c_str());
-        return RAD_E_IO;
+        return rrc == RAD_E_FORMAT ? RAD_E_FORMAT : RAD_E_IO;
     }
+    std::istringstream f(text);
     std::vector<std::pair<size_t, std::string>> stack;   /* indentation, key */
     std::string line;
     int ln = 0;
@@ -1844,7 +1846,10 @@ static int meta_from_yaml(const std::string& path, MetaOwn* out) {
         return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
     };
     while (std::getline(f, line)) {
-        ++ln;
+        if (++ln > 65536) {
+            RAD_ERR("%s: exceeds 65536 lines", path.c_str());
+            return RAD_E_FORMAT;
+        }
         if (const size_t h = line.find(" #"); h != std::string::npos) line.resize(h);
         const std::string body = trim(line);
         if (body.empty() || body[0] == '#') continue;
@@ -1855,6 +1860,10 @@ static int meta_from_yaml(const std::string& path, MetaOwn* out) {
             return RAD_E_FORMAT;
         }
         while (!stack.empty() && stack.back().first >= ind) stack.pop_back();
+        if (stack.size() >= 64) {
+            RAD_ERR("%s:%d: YAML nesting exceeds 64 levels", path.c_str(), ln);
+            return RAD_E_FORMAT;
+        }
         const std::string key = trim(body.substr(0, colon));
         std::string val = trim(body.substr(colon + 1));
         std::string full;
@@ -6499,6 +6508,7 @@ int piece_f32(const SrcTensor& t, int64_t e, int64_t n, float* out) {
     }
     if (t.rad_dtype == RAD_DT_INVALID) {
         /* A GGUF block type: whole rows only (a row is whole blocks). */
+        if (t.shape.empty()) return RAD_E_SHAPE;
         const int64_t cols = t.shape.back();
         if (cols <= 0 || e % cols || n % cols) return RAD_E_SHAPE;
         const int64_t rows = t.numel() / cols, rb = t.bytes / (rows ? rows : 1);

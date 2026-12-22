@@ -369,8 +369,17 @@ int align_words(const Item& item, const std::string& text, int split,
      * The encoder really returns `ceil((real + 1) / merge)` rows, and the two differ exactly when
      * `real % merge == 0` -- 6 of the repository's 28 clips -- where the extra row lets the last
      * label extend 80 ms past a frame the reference never offers. `frames` is that mask's sum. */
+    if (cfg.merge <= 0) {
+        if (why) *why = "invalid alignment merge factor";
+        return RAD_E_SHAPE;
+    }
     const int64_t rows = (frames + cfg.merge - 1) / cfg.merge;
     if (rows <= 0) return RAD_OK;
+    const int64_t max_rows = (int64_t)(item.align.size() / (size_t)item.align_dim);
+    if (rows > max_rows) {
+        if (why) *why = "alignment logits have fewer rows than spectrogram frames require";
+        return RAD_E_SHAPE;
+    }
 
     /* ---- the words and their labels */
     std::vector<Word> words = split_words(text, split, tok);
@@ -458,7 +467,7 @@ int align_words(const Item& item, const std::string& text, int split,
     }
     out->swap(timed);
     /* ---- the word-boundary head refines every boundary, or the CTC times stand. */
-    if (item.bound_dim <= 0 || item.bound.empty() || frames <= 0) return RAD_OK;
+    if (item.bound_dim < 2 || item.bound.empty() || frames <= 0) return RAD_OK;
     const int64_t n = std::min<int64_t>(frames, (int64_t)(item.bound.size() / item.bound_dim));
     std::vector<double> ss((size_t)n), es((size_t)n);
     for (int64_t i = 0; i < n; ++i) {

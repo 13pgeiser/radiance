@@ -36,11 +36,18 @@ namespace {
  * with the flag that does. */
 int read_targets(const std::string& dir, std::set<std::string>* out, std::string* err) {
     const std::string path = dir + "/adapter_config.json";
-    std::ifstream f(path);
-    if (!f) { *err = "cannot read " + path; return RAD_E_NOTFOUND; }
-    Json j;
-    try { f >> j; } catch (const std::exception& e) {
-        *err = path + ": " + e.what();
+    std::string text;
+    const int rrc = read_text_file(path, text, kMaxContainerFile);
+    if (rrc == RAD_E_FORMAT) { *err = path + ": exceeds maximum container file size"; return RAD_E_INVAL; }
+    if (rrc != RAD_OK) { *err = "cannot read " + path; return RAD_E_NOTFOUND; }
+    bool over = false, deep = false;
+    const Json j = Json::parse_container(text, &over, &deep);
+    if (over || deep) {
+        *err = path + ": " + Json::bound_why(over, deep);
+        return RAD_E_INVAL;
+    }
+    if (j.is_discarded() || !j.is_object()) {
+        *err = path + ": not a valid JSON object";
         return RAD_E_INVAL;
     }
     const auto it = j.find("target_modules");
@@ -193,9 +200,9 @@ int Engine::lora_load(const std::string& name, const std::string& dir, std::stri
     std::lock_guard<std::mutex> lk(lora_mu_);
     if (!cfg_.lora.enabled()) { *err = "the engine was started without adapters"; return RAD_E_STATE; }
     if (name.empty()) { *err = "an adapter needs a name"; return RAD_E_INVAL; }
+    if (!lora::valid_name(name)) { *err = "'" + name + "' is not an adapter name"; return RAD_E_INVAL; }
     if (lora_gen_) {
         /* A generator's adapter goes into the library; a slot takes it when a request asks. */
-        if (!lora::valid_name(name)) { *err = "'" + name + "' is not an adapter name"; return RAD_E_INVAL; }
         {
             std::lock_guard<std::mutex> lk2(lora_lib_mu_);
             if (lora_lib_.count(name)) { *err = "an adapter named '" + name + "' is already loaded"; return RAD_E_INVAL; }

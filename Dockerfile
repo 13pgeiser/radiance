@@ -213,6 +213,7 @@ RUN --mount=type=cache,id=radiance-ccache,target=/ccache \
  && cmake -S . -B /build -G Ninja \
       -DCMAKE_INSTALL_PREFIX=/opt/radiance \
       -DRAD_WITH_HIP=ON -DRAD_WITH_FFMPEG=ON -DRAD_PDFIUM_DIR=/opt/pdfium \
+      -DRAD_HIP_RPATH=OFF \
       "-DRAD_GPU_TARGETS=${GPU_TARGETS}" \
       -DCMAKE_HIP_COMPILER=/opt/rocm-repeatable/lib/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \
       -DCMAKE_HIP_FLAGS=--rocm-path=/opt/rocm \
@@ -325,12 +326,18 @@ LABEL org.opencontainers.image.title="radiance" \
 COPY --from=rootfs /rootfs/ /
 
 # Let one allocation take the whole card and the HIP heap grow to all of VRAM; the runtime's
-# defaults cap both below what the placement plan hands out.
+# defaults cap both below what the placement plan hands out. Point XDG_CACHE_HOME at the 1777 /tmp
+# directory so non-root runs (where FROM scratch has no /etc/passwd and Docker defaults HOME=/) can
+# cache auto-fetched control vectors and Hugging Face repos without extra mounts.
 ENV PATH=/opt/radiance/bin:/usr/bin:/bin \
+    XDG_CACHE_HOME=/tmp/.cache \
     GPU_MAX_ALLOC_PERCENT=100 \
     GPU_MAX_HEAP_SIZE=100
 
 WORKDIR /data
+# Default to an unprivileged numeric UID/GID so standalone `docker run` never executes as root;
+# Compose overrides this with host UID/GID and render/video supplementary groups.
+USER 65532:65532
 EXPOSE 8000
 ENTRYPOINT ["radiance"]
 CMD ["--help"]

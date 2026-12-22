@@ -55,42 +55,32 @@
 
 namespace rad {
 
-/* Turn-taking per-card step/remap gate: concurrent TP=1 engines take shared locks and run in
- * parallel, TP>=2 engines and TpCardPause take exclusive locks in ascending card order. Waiting
- * writers block new readers so continuous traffic never starves VMem remaps, and unlock_exclusive
- * hands a turn to any waiting readers so a busy TP>=2 generation never starves TP=1 engines. */
+/* Fair FIFO per-card step/remap gate: every GPU step (TP=1 and TP>=2) and every TpCardPause
+ * acquires its cards' gates exclusively in ascending card order. Serializing per-card GPU steps
+ * prevents concurrent HSA compute/copy queues on the same card from triggering MES CWSR wave
+ * preemption (which exposes gfx1201 CWSR state-restore hazards) and prevents refill_weights'
+ * host-pinned KFD maps from colliding with co-resident kernels. Strict FIFO tickets prevent any
+ * starvation between TP=1, TP>=2, and VMem remaps, while single-model workloads stay uncontended
+ * (`waiting == 0`) and keep ahead-pipelining with zero per-step lock overhead. */
 struct CardGate {
     std::mutex mu;
     std::condition_variable cv;
-    int readers = 0;
-    int writers_waiting = 0;
-    std::atomic<int> readers_waiting{0};
-    bool writer = false;
-    bool prefer_readers = false;
+    uint64_t next_ticket = 0;
+    uint64_t serving = 0;
+    std::atomic<int> waiting{0};
 
-    void lock_shared() {
+    void lock() {
         std::unique_lock<std::mutex> lk(mu);
-        readers_waiting.fetch_add(1, std::memory_order_release);
-        cv.wait(lk, [&] { return !writer && (writers_waiting == 0 || prefer_readers); });
-        if (readers_waiting.fetch_sub(1, std::memory_order_acq_rel) == 1)
-            prefer_readers = false;
-        ++readers;
+        const uint64_t my = next_ticket++;
+        if (my != serving) {
+            waiting.fetch_add(1, std::memory_order_release);
+            cv.wait(lk, [&] { return my == serving; });
+            waiting.fetch_sub(1, std::memory_order_acq_rel);
+        }
     }
-    void unlock_shared() {
+    void unlock() {
         std::lock_guard<std::mutex> lk(mu);
-        if (--readers == 0 && writers_waiting > 0) cv.notify_all();
-    }
-    void lock_exclusive() {
-        std::unique_lock<std::mutex> lk(mu);
-        ++writers_waiting;
-        cv.wait(lk, [&] { return !writer && readers == 0 && !prefer_readers; });
-        --writers_waiting;
-        writer = true;
-    }
-    void unlock_exclusive() {
-        std::lock_guard<std::mutex> lk(mu);
-        writer = false;
-        prefer_readers = readers_waiting.load(std::memory_order_relaxed) > 0;
+        ++serving;
         cv.notify_all();
     }
 };
@@ -155,14 +145,18 @@ bool tp_gate_contended(const std::vector<int>& cards) {
         auto pit = g_tp_pause.find(c);
         if (pit != g_tp_pause.end() && pit->second > 0) return true;
         auto git = g_tp_card_gate.find(c);
-        if (git != g_tp_card_gate.end() && git->second) {
-            if (multi && git->second->readers_waiting.load(std::memory_order_acquire) > 0)
-                return true;
-            std::lock_guard<std::mutex> gl(git->second->mu);
-            if (git->second->writers_waiting > 0) return true;
-        }
+        if (git != g_tp_card_gate.end() && git->second &&
+            git->second->waiting.load(std::memory_order_acquire) > 0)
+            return true;
     }
     return false;
+}
+
+static std::vector<int> all_active_cards_locked() {
+    std::vector<int> out;
+    for (const auto& [card, cnt] : g_card_active)
+        if (cnt > 0) out.push_back(card);
+    return out;
 }
 
 TpStepLock::TpStepLock(const std::vector<int>& cards, bool acquire) {
@@ -178,23 +172,13 @@ TpStepLock::TpStepLock(const std::vector<int>& cards, bool acquire) {
             gates.push_back(p.get());
         }
     }
-    /* TP>=2 engines lock exclusively to prevent cross-GPU spin-wait all-reduce deadlocks;
-     * single-card engines take a shared lock so concurrent TP=1 engines keep running in
-     * parallel and only pause when TpCardPause takes an exclusive lock for VMem remaps. */
-    exclusive = sorted.size() > 1;
-    for (CardGate* g : gates) {
-        if (exclusive) g->lock_exclusive();
-        else           g->lock_shared();
-    }
+    for (CardGate* g : gates) g->lock();
     ++t_tp_step_lock_depth;
 }
 
 TpStepLock::~TpStepLock() {
     if (gates.empty()) return;
-    for (size_t i = gates.size(); i-- > 0;) {
-        if (exclusive) gates[i]->unlock_exclusive();
-        else           gates[i]->unlock_shared();
-    }
+    for (size_t i = gates.size(); i-- > 0;) gates[i]->unlock();
     --t_tp_step_lock_depth;
 }
 
@@ -204,13 +188,15 @@ TpCardPause::TpCardPause(const std::vector<int>& c) {
                 "skipping pause to avoid self-deadlock");
         return;
     }
-    const std::vector<int> sorted = sorted_unique_cards(c);
-    if (sorted.empty()) return;
+    /* Pause every active card in the process (not just `c`), because dev_settle_maps() and
+     * pinned host alloc/free (hsa_amd_memory_lock_to_pool / unlock) modify KFD page tables and
+     * flush TLBs across all cards in G().dev. Empty `c` explicitly requests pausing all active
+     * cards. Always acquired in strictly ascending card order to match TpStepLock. */
+    std::vector<int> targets;
     {
         std::lock_guard<std::mutex> lk(g_tp_mu);
-        for (int card : sorted) {
-            auto it = g_card_active.find(card);
-            if (it == g_card_active.end() || it->second <= 0) continue;
+        targets = all_active_cards_locked();
+        for (int card : targets) {
             ++g_tp_pause[card];
             cards.push_back(card);
             auto& p = g_tp_card_gate[card];
@@ -218,11 +204,12 @@ TpCardPause::TpCardPause(const std::vector<int>& c) {
             gates.push_back(p.get());
         }
     }
-    for (CardGate* g : gates) g->lock_exclusive();
+    (void)c;
+    for (CardGate* g : gates) g->lock();
 }
 
 TpCardPause::~TpCardPause() {
-    for (size_t i = gates.size(); i-- > 0;) gates[i]->unlock_exclusive();
+    for (size_t i = gates.size(); i-- > 0;) gates[i]->unlock();
     gates.clear();
     if (cards.empty()) return;
     std::lock_guard<std::mutex> lk(g_tp_mu);
@@ -230,6 +217,21 @@ TpCardPause::~TpCardPause() {
         auto it = g_tp_pause.find(card);
         if (it != g_tp_pause.end() && it->second > 0) --it->second;
     }
+}
+
+int run_with_card_pause(const std::vector<int>& cards, const std::function<int()>& fn) {
+    TpCardPause pause(cards);
+    return fn ? fn() : RAD_OK;
+}
+
+int run_with_all_cards_pause(const std::function<int()>& fn) {
+    TpCardPause pause({});
+    return fn ? fn() : RAD_OK;
+}
+
+int run_with_step_lock(const std::vector<int>& cards, const std::function<int()>& fn) {
+    TpStepLock lock(cards, true);
+    return fn ? fn() : RAD_OK;
 }
 
 /* The operator's RADIANCE_* names, captured at construction for the diagnostics report. */
@@ -890,14 +892,21 @@ int64_t Engine::release_host_spare() {
     ck_slot_   = ck_store_.slot_bytes();
     ck_cap_    = ck_store_.cap_bytes();
     ck_pinned_ = ck_store_.pinned_bytes();
-    ck_store_.close();
+    {
+        TpCardPause pause(rank_devices());
+        ck_store_.close();
+    }
     ck_released_.store(true, std::memory_order_release);
     return ck_pinned_;
 }
 
 int Engine::repin_host_spare(std::string* why) {
     if (!ck_released_.load()) return RAD_OK;
-    const int rc = ck_store_.open(ck_slot_, ck_cap_);
+    int rc = RAD_OK;
+    {
+        TpCardPause pause(rank_devices());
+        rc = ck_store_.open(ck_slot_, ck_cap_);
+    }
     if (rc != RAD_OK) {
         *why = "the checkpoint slots' " + humanb(ck_pinned_) +
                " of pinned host memory could not be pinned again: " + rad_strerror(rc);
@@ -915,22 +924,35 @@ int Engine::page_back_in(int64_t* left) {
         TpCardPause pause(rank_devices());
         if (const int rc = dev_page_in_begin(owner_, left, &refill); rc < 0) return rc;
     }
-    /* The refill's writes wait for the begin's clears of recycled chunks, which run beside its
-     * first read. Run refill without holding TpCardPause so co-resident models keep serving
-     * during disk I/O, then pause active GPU steps on the cards for elastic VMem commits and
-     * page-table swaps/flushes. */
-    const int frc = refill_weights(refill, "restore", [this] { return dev_page_in_cleared(owner_); });
+    /* Hold the card gate across all active cards while refill_weights() pins host staging buffers
+     * and issues async GPU copy blits, so neither its KFD host-pin lock/unlock nor its GPU copy
+     * stream collides with a co-resident model's active compute kernels. */
+    int frc = RAD_OK;
+    {
+        std::vector<int> hold_cards = rank_devices();
+        {
+            std::lock_guard<std::mutex> lk(g_tp_mu);
+            const std::vector<int> active = all_active_cards_locked();
+            hold_cards.insert(hold_cards.end(), active.begin(), active.end());
+        }
+        TpStepLock gpu_active(hold_cards, true);
+        frc = refill_weights(refill, "restore", [this] { return dev_page_in_cleared(owner_); });
+    }
     int erc = RAD_OK;
     std::string elastic_why;
     int irc = RAD_OK;
     {
         TpCardPause pause(rank_devices());
-        erc = dev_page_in_elastic(owner_);
-        if (erc < 0) {
-            const char* w = rad_dev_last_error();
-            elastic_why = w && *w ? w : rad_strerror(erc);
-        }
+        /* Drain in-flight page-in copies and swap their mappings BEFORE committing elastic VMem
+         * ranges and settling page tables on the same cards. */
         irc = dev_page_in_end(owner_);
+        if (frc >= 0 && irc >= 0) {
+            erc = dev_page_in_elastic(owner_);
+            if (erc < 0) {
+                const char* w = rad_dev_last_error();
+                elastic_why = w && *w ? w : rad_strerror(erc);
+            }
+        }
     }
     if (frc < 0) {
         device_set_error("the weights paged back empty could not be read from the container again (%s)",
@@ -1821,6 +1843,8 @@ int Engine::step_loop() {
                     fatal("step loop: refusing to unwind stack buffers or release TP gate after "
                           "a failed device drain");
                 gpu_work_pending = false;
+                self->sched_.flush_tps_pending();
+                self->reclaim_tps_events();
             }
             tp_lock.reset();
         }
@@ -1846,6 +1870,8 @@ int Engine::step_loop() {
                     fatal("step loop: refusing to release card gate after a failed device drain (%s)",
                           rad_strerror(drc));
                 gpu_work_pending = false;
+                sched_.flush_tps_pending();
+                reclaim_tps_events();
             }
             tp_lock.reset();
         }
@@ -1874,6 +1900,8 @@ int Engine::step_loop() {
             if (gpu_work_pending) {
                 if (const int rc = drain_streams(); rc < 0) return fail_loop(rc);
                 gpu_work_pending = false;
+                sched_.flush_tps_pending();
+                reclaim_tps_events();
             }
             tp_lock.reset();
             /* Streams are confirmed drained; any cooling LoRA slot is now safe to reuse. */
@@ -2168,8 +2196,25 @@ int Engine::step_loop() {
         if (st < 0) return fail_loop(st);
         st = tgate_pid_probe_issue(b, so);
         if (st < 0) return fail_loop(st);
+        /* For a non-final prefill chunk (no sampled row, so collect_step will not wait on
+         * step_end_), arm a local event on rank 0's stream so Scheduler::step_finished can credit
+         * its tokens when the GPU finishes the chunk rather than at enqueue time. */
+        RadEvent step_tps_ev = nullptr;
+        if (!embedding_ && so.n_rows <= 0) {
+            reclaim_tps_events();
+            if (prefill_ev_free_n_ == 0) {
+                sched_.poll_tps_pending();
+                reclaim_tps_events();
+            }
+            if (prefill_ev_free_n_ > 0)
+                step_tps_ev = prefill_ev_free_[--prefill_ev_free_n_];
+        }
         st = mark_step_end(b, so);
         if (st < 0) return fail_loop(st);
+        if (step_tps_ev) {
+            st = rad_event_record(step_tps_ev, ranks_[0]->ctx.stream());
+            if (st < 0) return fail_loop(st);
+        }
         /* Then the next step's forward pass, before this step is read back. Its rows continue from
          * the card's acceptance and verify the new drafts; its sampler waits for this step's
          * commit. The card runs straight on while the host waits, commits and stages.
@@ -2342,8 +2387,16 @@ int Engine::step_loop() {
         /* --draft-depth-load: the step's time and tokens, for the rule's rate and prices. */
         if (depth_load_on_) depth_step_note(b, so);
         /* The step ends here, after its draft rounds, so step timing includes them
-         * (Scheduler::step_finished). */
-        sched_.step_finished();
+         * (Scheduler::step_finished). Non-final prefill chunks that did not sync with the device
+         * pass their completion event so prefill_tps credits them on real GPU completion. */
+        const bool step_synced = embedding_ || so.n_rows > 0 || !gpu_work_pending;
+        if (step_synced) {
+            if (step_tps_ev) prefill_ev_free_[prefill_ev_free_n_++] = step_tps_ev;
+            sched_.step_finished();
+        } else {
+            sched_.step_finished(step_tps_ev, /*synced=*/false);
+        }
+        reclaim_tps_events();
         tier_tick();
         loan_tick(/*idle=*/false);
         if (xflex_cap_ > 0 && broker_ && !ahead) {
@@ -2354,6 +2407,8 @@ int Engine::step_loop() {
                         fatal("step loop: refusing to release card gate after a failed device drain (%s)",
                               rad_strerror(drc));
                     gpu_work_pending = false;
+                    sched_.flush_tps_pending();
+                    reclaim_tps_events();
                 }
                 tp_lock.reset();
             }
@@ -2558,6 +2613,13 @@ void Engine::stream_report(const char* when, const StreamRead& r, const StreamRe
              (long long)r.misses, (long long)(r.misses - prev.misses), (long long)r.slots,
              (long long)r.max_union, (long long)r.max_misses, (long long)r.max_claims,
              r.overflow ? "LATCHED" : "no");
+}
+
+void Engine::reclaim_tps_events() {
+    const int room = Scheduler::kTpsPendingCap - prefill_ev_free_n_;
+    if (room <= 0) return;
+    const int n = sched_.take_retired_tps_events(prefill_ev_free_ + prefill_ev_free_n_, room);
+    prefill_ev_free_n_ += n;
 }
 
 int Engine::mark_step_end(const RadBatch* b, StepOut& so) {

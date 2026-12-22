@@ -35,9 +35,11 @@ public:
     // template; the throw is the same parser_exception a malformed template already raises,
     // which the chat loader catches as a clean refusal of that template.
     static constexpr int k_max_nesting = 128;
+    static constexpr size_t k_max_ast_nodes = 131072;
 
 private:
     int nesting = 0;
+    size_t ast_nodes = 0;
 
 public:
     struct nest_guard {
@@ -62,6 +64,9 @@ public:
     // NOTE: start_pos is the token index, used for error reporting
     template<typename T, typename... Args>
     std::unique_ptr<T> mk_stmt(size_t start_pos, Args&&... args) {
+        if (++ast_nodes > k_max_ast_nodes) {
+            throw std::runtime_error("Template exceeds maximum AST node budget");
+        }
         auto ptr = std::make_unique<T>(std::forward<Args>(args)...);
         assert(start_pos < tokens.size());
         ptr->pos = tokens[start_pos].pos;
@@ -360,6 +365,7 @@ private:
     }
 
     statement_ptr parse_if_expression() {
+        nest_guard nest{ nesting };
         auto a = parse_logical_or_expression();
         if (is_identifier("if")) {
             // Ternary expression
@@ -403,6 +409,7 @@ private:
     statement_ptr parse_logical_negation_expression() {
         // Try parse unary operators
         if (is_identifier("not")) {
+            nest_guard nest{ nesting };
             size_t start_pos = current;
             auto op = next();
             return mk_stmt<unary_expression>(start_pos, op, parse_logical_negation_expression());
@@ -510,6 +517,7 @@ private:
     }
 
     statement_ptr parse_call_expression(statement_ptr callee) {
+        nest_guard nest{ nesting };
         size_t start_pos = current;
         auto expr = mk_stmt<call_expression>(start_pos, std::move(callee), parse_args());
         auto member = parse_member_expression(std::move(expr)); // foo.x().y
