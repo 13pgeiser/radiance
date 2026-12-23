@@ -201,6 +201,11 @@ struct KVPoolBinding {
     std::vector<KVStageRun> copy_runs;
     bool                    has_copy_runs = false;
     std::vector<KVStageRun> handoff_runs;
+    /* True when the staged pass that populated `handoff_runs` produced a token (`b->n_out > 0`),
+     * so its blocks are about to be decoded next and deserve a Stage->Ring bulk refill. Mid-prompt
+     * prefill chunks (`b->n_out == 0`) skip the refill on Stage->Ring hand-off (wiping maps only)
+     * so interleaved decode steps for other sequences do not pay to preload the wrong blocks. */
+    bool                    handoff_valid = false;
 };
 
 /* The KV stage's driver (kvstream/stage.cpp), declared here for Ctx::tape_kv_stage. */

@@ -2637,6 +2637,11 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         return rc;
     }
 
+    /* Pre-reclaim the KV loan once at admission for a lone multi-chunk prefill so later chunks do
+     * not repeatedly drain the in-flight pipeline via mover.reclaim(). */
+    if (running_.empty() && r.n_computed + want < target && kv_->can_ever_fit(target))
+        (void)kv_->prereclaim(r.id, target);
+
     /* Counted once per admission, here, where it is known to have happened. */
     if (s.hit_owed) {
         m_.prompt_tokens += (int64_t)r.prompt.size();
@@ -2873,6 +2878,7 @@ bool Scheduler::preempt_wait_overdue(const SchedReq& s) const {
 /* ------------------------------------------------------------------ the step */
 const RadBatch* Scheduler::step(int* status) {
     if (status) *status = RAD_OK;
+    const auto plan_start = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lk(mu_);
     /* A cycle opens here, so its head depth is chosen here (scheduler.h, draft_cycle). */
     draft_cycle();
@@ -2980,23 +2986,63 @@ const RadBatch* Scheduler::step(int* status) {
     bool preempted_here = false;
     /* --prefill-interleave: after a step that carried a chunk beside decoding sequences, with the
      * prompt continuing, the next N steps carry decode rows only and admit nothing. With nothing
-     * decoding there is nothing to give steps to, and the hold is dropped. */
+     * decoding there is nothing to give steps to, and the hold is dropped.
+     *
+     * Under uncovered KV streaming (where a non-decode step stages through KVView::Stage rather
+     * than running in-ring), mixing decode rows into a prefill step re-stages every decoder's
+     * entire history on every layer; hold decode rows out of prefill steps so prefill and decode
+     * stay separated. */
     bool any_decoding = false;
-    bool hold_prefill = false;
-    held_prefill_ = 0;
-    if (cfg_.prefill_interleave != 0 || cfg_.mixed_step_target_ms > 0) {
-        for (int32_t slot : running_) {
-            const SchedReq& s = *reqs_[(size_t)slot];
-            if (!s.req || !s.running) continue;
-            const Request& r = *s.req;
-            if (r.n_computed < (int64_t)r.prompt.size() || r.n_computed + 1 < s.seq_len()) continue;
+    bool has_runnable_prefill = false;
+    int64_t next_pf_tok = 0;
+    for (int32_t slot : running_) {
+        const SchedReq& s = *reqs_[(size_t)slot];
+        if (!s.req || !s.running || s.exporting) continue;
+        const Request& r = *s.req;
+        const int64_t tg = s.seq_len();
+        if (r.n_computed < (int64_t)r.prompt.size() || r.n_computed + 1 < tg) {
+            has_runnable_prefill = true;
+            next_pf_tok = std::max(next_pf_tok, tg - r.n_computed);
+        } else {
             any_decoding = true;
+        }
+    }
+    const int64_t admit_cap = max_in_flight();
+    if (!waiting_.empty() && !free_cards_.empty() && (int64_t)running_.size() < admit_cap) {
+        for (int32_t slot : waiting_) {
+            SchedReq& s = *reqs_[(size_t)slot];
+            if (!s.req) continue;
+            if (s.req->media && !media_ready(s)) continue;
+            has_runnable_prefill = true;
+            next_pf_tok = std::max(next_pf_tok, s.seq_len());
             break;
         }
-        if (!any_decoding) interleave_left_ = 0;
-        hold_prefill = cfg_.prefill_interleave != 0 && interleave_left_ > 0;
     }
-    mixed_target_active_ = cfg_.mixed_step_target_ms > 0 && any_decoding;
+    bool stream_uncovered = false;
+    if (prog_ && any_decoding && has_runnable_prefill) {
+        const int64_t step_pf = std::min(next_pf_tok, budget);
+        for (size_t gi = 1; gi < prog_->kv_groups.size(); ++gi) {
+            const RadKVStream* sv = kv_->stream_view((int32_t)gi);
+            if (!sv || sv->slots <= 0) continue;
+            const int64_t top = kv_->held_top_blocks((int32_t)gi);
+            if (top > sv->slots) { stream_uncovered = true; break; }
+            const int64_t bs = kv_->block_tokens((int32_t)gi);
+            if (bs > 0 && top + (step_pf + bs - 1) / bs > sv->slots) {
+                stream_uncovered = true;
+                break;
+            }
+        }
+    }
+    bool hold_prefill = false;
+    bool hold_decode = false;
+    held_prefill_ = 0;
+    held_decode_ = 0;
+    if (!any_decoding) interleave_left_ = 0;
+    if (cfg_.prefill_interleave != 0)
+        hold_prefill = interleave_left_ > 0;
+    if (stream_uncovered && !hold_prefill)
+        hold_decode = true;
+    mixed_target_active_ = cfg_.mixed_step_target_ms > 0 && any_decoding && !hold_decode;
 
     /* A span is for a prefill alone in its step (ChunkGeometry::span). A spanned step takes as
      * long as the intervals it carries, so a decode row riding along would wait that long for its
@@ -3018,7 +3064,6 @@ const RadBatch* Scheduler::step(int* status) {
     /* Keyed on the flag, not on whether this model has intervals to span: the engine told the
      * plugin that a step wider than shared_tok is one sequence (RadBuildCtx::max_mixed_tok),
      * whatever the geometry turned out to be. */
-    const int64_t admit_cap = max_in_flight();
     if (cfg_.prefill_span > 1) {
         bool lone = false;
         const bool admit_possible = !waiting_.empty() && !free_cards_.empty() &&
@@ -3081,7 +3126,8 @@ const RadBatch* Scheduler::step(int* status) {
             const Request& rr = *reqs_[(size_t)slot]->req;
             const int64_t tg = reqs_[(size_t)slot]->seq_len();
             const bool pf = (rr.n_computed < (int64_t)rr.prompt.size()) || (rr.n_computed + 1 < tg);
-            if (pf) ++behind_pf; else behind_dec += dec_row_tok;
+            if (pf) { if (!hold_prefill) ++behind_pf; }
+            else    { if (!hold_decode) behind_dec += dec_row_tok; }
         }
     }
     const int64_t admit_room = std::min<int64_t>(
@@ -3110,7 +3156,10 @@ const RadBatch* Scheduler::step(int* status) {
 
     /* ---------------------------------------------------------- running requests first */
     /* Continuous batching: requests already holding blocks are served before new ones are
-     * admitted, so new work never preempts work half done. */
+     * admitted, so new work never preempts work half done. Wrapped so that if hold_decode
+     * leaves plan_.e empty (no prefill could be admitted or grown), we fall back once to
+     * scheduling the held decode rows so decoding never stalls. */
+    for (int sched_attempt = 0; sched_attempt < 2; ++sched_attempt) {
     for (size_t i = 0; i < running_.size(); ) {
         if ((int64_t)plan_.e.size() >= cfg_.max_seqs || budget <= 0) break;
         /* A spanned step holds one sequence (RadBuildCtx::max_mixed_tok): the one chosen above. */
@@ -3127,13 +3176,14 @@ const RadBatch* Scheduler::step(int* status) {
         const bool prefill = (r.n_computed < (int64_t)r.prompt.size()) ||
                              (r.n_computed + 1 < target);
         if (share_step) {
-            if (prefill) behind_pf = std::max<int64_t>(0, behind_pf - 1);
-            else         behind_dec = std::max<int64_t>(0, behind_dec - dec_row_tok);
+            if (prefill) { if (!hold_prefill) behind_pf = std::max<int64_t>(0, behind_pf - 1); }
+            else         { if (!hold_decode) behind_dec = std::max<int64_t>(0, behind_dec - dec_row_tok); }
         }
 
         int64_t ckpt = -1;
         int64_t want;
         if (prefill && hold_prefill) { ++held_prefill_; ++i; continue; }
+        if (!prefill && hold_decode) { ++held_decode_; ++i; continue; }
         if (prefill) {
             const int64_t shares = share_step ? behind_pf + (admit_waits ? 1 : 0) : 0;
             const int64_t mixed_target_shares = mixed_target_active_ ? behind_pf + mixed_target_waits : 0;
@@ -3382,7 +3432,6 @@ const RadBatch* Scheduler::step(int* status) {
         /* `at` walks the queue and `took_` is what it admitted: a request whose media is not
          * encoded yet stays where it is and the one behind it is asked, so the queue is compacted
          * after the walk rather than cut at its front. */
-        took_.clear();
         size_t at = 0;
         bool reclaimed_idle_states = false;
         while (at < waiting_.size() &&
@@ -3549,7 +3598,20 @@ const RadBatch* Scheduler::step(int* status) {
                 waiting_[w++] = waiting_[i];
             }
             waiting_.resize(w);
+            /* Overdue preemptions check fit before the next admission walk.
+             * These indices belong to the queue before compaction. */
+            took_.clear();
         }
+    }
+    if (hold_decode && plan_.e.empty()) {
+        hold_decode = false;
+        hold_prefill = true;
+        held_decode_ = 0;
+        held_prefill_ = 0;
+        preempted_here = false;
+        continue;
+    }
+    break;
     }
 
     /* Budget the held-back chunk reserved for others but they did not use goes back to it. The
@@ -3587,7 +3649,7 @@ const RadBatch* Scheduler::step(int* status) {
         if (e.n_tokens < capped_full) ++m_.prefill_chunks_capped;
     }
 
-    if (plan_.e.empty()) { interleave_left_ = 0; held_prefill_ = 0; return nullptr; }
+    if (plan_.e.empty()) { interleave_left_ = 0; held_prefill_ = 0; held_decode_ = 0; return nullptr; }
 
     /* Decode rows first, so each half is contiguous. The running loop walks `running_` in
      * priority order, interleaving the two kinds; sorted, a block can issue the recurrent path
@@ -3658,7 +3720,10 @@ const RadBatch* Scheduler::step(int* status) {
         lost_restore = true;
     }
 
-    step_start_ = std::chrono::steady_clock::now();
+    /* Start the step clock from entry to step() so any synchronous KV-loan reclaim inside
+     * kv_->ensure_from() (which drains in-flight GPU work from earlier non-waiting steps) is
+     * charged to step_ns instead of disappearing into PH_PLAN. */
+    step_start_ = plan_start;
     BatchBuilder::BuildFault fault;
     const RadBatch* b = lost_restore ? nullptr : builder_.build(plan_, *kv_, step_, &fault);
     if (!b) {
@@ -3739,6 +3804,14 @@ const RadBatch* Scheduler::step(int* status) {
 }
 
 /* ------------------------------------------------------------------ media */
+bool Scheduler::prefill_active_locked() const {
+    for (int32_t slot : running_) {
+        const SchedReq& s = *reqs_[(size_t)slot];
+        if (s.req && s.req->n_computed < (int64_t)s.req->prompt.size()) return true;
+    }
+    return false;
+}
+
 bool Scheduler::prefill_continues() const {
     std::lock_guard<std::mutex> lk(mu_);
     /* Only the step being released has a plan to read. Between a commit and the next step (an
@@ -4026,8 +4099,10 @@ const RadBatch* Scheduler::step_next_locked() {
         }
     }
     /* Once the hold is spent, the held chunk goes into the next full step rather than waiting
-     * behind decode steps issued ahead. */
+     * behind decode steps issued ahead. Likewise, after a pure-prefill step that held decoders
+     * out (uncovered KV streaming), return to step() so held decoders resume immediately. */
     if (held_prefill_ > 0 && interleave_left_ == 0) return nullptr;
+    if (held_decode_ > 0) return nullptr;
     /* Before the loop below, which reserves the next step's KV. */
     if (ends_every_request()) return nullptr;
     /* The hybrid (scheduler.h): a sequence whose lookup matches long on the text committed so far

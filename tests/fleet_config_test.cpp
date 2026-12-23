@@ -617,6 +617,20 @@ TEST(control_vector_file_is_per_model) {
     CHECK_EQ(fc.models[1].cfg.control_vector, "disabled");
 }
 
+/* A per-model key under defaults reaches every model, and one model overrides it: per-card-budget
+ * is a plain string option on the config table, so the YAML loader's key of the same name carries
+ * `off` into that model and an explicit `on` overrides it. */
+TEST(per_card_budget_is_a_model_key) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("defaults:\n  per-card-budget: off\n"
+                   "models:\n  a:\n    model: /m/a.rad\n  b:\n    model: /m/b.rad\n    per-card-budget: on\n",
+                   &fc), RAD_OK);
+    CHECK_EQ(fc.models[0].cfg.per_card_budget, "off");
+    CHECK_EQ(fc.models[0].cfg.given.at("--per-card-budget"), "defaults.per-card-budget");
+    CHECK_EQ(fc.models[1].cfg.per_card_budget, "on");
+    CHECK_EQ(fc.models[1].cfg.given.at("--per-card-budget"), "models.b.per-card-budget");
+}
+
 TEST(anchors_and_merge_keys) {
     fleet::FleetConfig fc;
     /* Top-level keys starting with x- are ignored, so they can hold anchors. */

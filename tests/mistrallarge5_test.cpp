@@ -220,9 +220,9 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
             mistrallarge5::Shape s9;
             REQUIRE_EQ(mistrallarge5::read_shape(f.meta(), s9), RAD_OK);
             CHECK_EQ(count_ops(b, "wres_read"), 12);
-            /* At TP2 on a plain BF16 trunk, GDP + SDSA + Dense fuse their all-reduce into
+            /* At TP2 or TP4 on a plain BF16 trunk, GDP + SDSA + Dense fuse their all-reduce into
              * ar_wres_write (7), while MoE's unsharded BF16 fc2 keeps wres_write (2) with u2. */
-            const int want_ar_wres = world == 2 ? s9.n_gdp + s9.n_sdsa + s9.n_dense : 0;
+            const int want_ar_wres = (world == 2 || world == 4) ? s9.n_gdp + s9.n_sdsa + s9.n_dense : 0;
             const int want_wres = 9 - want_ar_wres;
             CHECK_EQ(count_ops(b, "wres_write"), want_wres);
             CHECK_EQ(count_ops(b, "ar_wres_write"), want_ar_wres);
@@ -244,7 +244,7 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
             /* All-reduces at world > 1: embedding + 2 per MoE (latent + shared), plus GDP + SDSA +
              * dense when not fused into ar_wres_write. */
             const int want_ar = world > 1
-                ? 1 + 2 * s9.n_moe + (world == 2 ? 0 : s9.n_gdp + s9.n_sdsa + s9.n_dense)
+                ? 1 + 2 * s9.n_moe + ((world == 2 || world == 4) ? 0 : s9.n_gdp + s9.n_sdsa + s9.n_dense)
                 : 0;
             CHECK_EQ(count_ops(b, "all_reduce"), want_ar);
             auto trunk = kit(b, { 1, 1 }, { 8 });
@@ -256,6 +256,95 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
             CHECK_EQ(count_issued(issued, "ar_wres_write"), want_ar_wres);
             CHECK_EQ(count_issued(issued, "logits_gemm"), 1);
         }
+}
+
+/* `expert-split` gives each rank its own run of whole routed experts, on the trunk and the MTP
+ * head's MoE: the router's scatter carries the rank's window and first global expert, the rank's
+ * weights are named from its window, and a list that does not fit the model is refused. */
+TEST(mistrallarge5_expert_split_splits_experts_and_rejects_invalid_lists) {
+    Chonk f;
+    const int64_t want_n[2] = { 416, 96 };
+    int64_t next = 0;
+    for (int rank = 0; rank < 2; ++rank) {
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(rank, 2);
+        ctx.expert_split = "416,96";
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        int n_scatter = 0;
+        for (const RecOp& o : b.ops) {
+            if (o.op != "moe_scatter_inv" && o.op != "moe_scatter") continue;
+            CHECK_EQ(pint(&o, "n_expert"), want_n[rank]);
+            CHECK_EQ(pint(&o, "expert_base"), next);
+            ++n_scatter;
+        }
+        CHECK(n_scatter > 0);
+        const RecOp* rss = find_op(b, "router_sigmoid_topk_scatter");
+        REQUIRE(rss != nullptr);
+        CHECK_EQ(pint(rss, "n_expert"), 512);
+        CHECK_EQ(pint(rss, "n_local"), want_n[rank]);
+        CHECK_EQ(pint(rss, "expert_base"), next);
+        /* Both shortcut MoE blocks of the cut schedule (mixer indices 3 and 5). */
+        for (int l : { 3, 5 }) {
+            auto exp_name = [&](long long e) {
+                return "blk." + std::to_string(l) + ".ffn_gate_up_exps." +
+                       std::to_string(e) + ".weight";
+            };
+            CHECK(find_w(b, exp_name(next)) != nullptr);
+            CHECK(find_w(b, exp_name(next + want_n[rank] - 1)) != nullptr);
+            if (next > 0) CHECK(find_w(b, exp_name(next - 1)) == nullptr);
+            if (next + want_n[rank] < 512)
+                CHECK(find_w(b, exp_name(next + want_n[rank])) == nullptr);
+            const RecMap* mp = find_map(b, exp_name(next));
+            REQUIRE(mp != nullptr);
+            CHECK_EQ(join(mp->src), "layers." + std::to_string(l) + ".experts." +
+                                          std::to_string(next) + ".w1.weight");
+        }
+        if (rank == 0) {
+            RadBuilder bm;
+            native_encs(bm);
+            RadBuildCtx ctxm = build_ctx(rank, 2);
+            ctxm.expert_split = "416,96";
+            ctxm.max_spec = 3;
+            REQUIRE_EQ(mistrallarge5::declare(&bm, f.meta(), &ctxm), RAD_OK);
+            auto mtp_name = [&](long long e) {
+                return "mtp.blk.9.ffn_gate_up_exps." + std::to_string(e) + ".weight";
+            };
+            CHECK(find_w(bm, mtp_name(next)) != nullptr);
+            CHECK(find_w(bm, mtp_name(next + want_n[rank] - 1)) != nullptr);
+            if (next + want_n[rank] < 512)
+                CHECK(find_w(bm, mtp_name(next + want_n[rank])) == nullptr);
+            const RecMap* mp = find_map(bm, mtp_name(next));
+            REQUIRE(mp != nullptr);
+            CHECK_EQ(join(mp->src), "mtp_layers.0.experts." + std::to_string(next) +
+                                          ".w1.weight");
+        }
+        next += want_n[rank];
+    }
+    CHECK_EQ(next, 512);
+
+    /* An explicit even split declares the same graph as no list. */
+    for (int rank = 0; rank < 2; ++rank) {
+        uint64_t h[2] = {};
+        for (int i = 0; i < 2; ++i) {
+            RadBuilder b;
+            native_encs(b);
+            RadBuildCtx ctx = build_ctx(rank, 2);
+            if (i) ctx.expert_split = "256,256";
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            h[i] = graph_hash(b);
+        }
+        CHECK_EQ(h[0], h[1]);
+    }
+
+    for (const char* bad : { "415,97", "300,200", "512", "416,,96" }) {
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(0, 2);
+        ctx.expert_split = bad;
+        CHECK_EQ(stderr_of_rc([&] { return mistrallarge5::declare(&b, f.meta(), &ctx); }),
+                 (int)RAD_E_UNSUPPORTED);
+    }
 }
 
 /* The checkpoint side of the name map follows skeleton.md §7: the mixer's ports under its own
@@ -1117,7 +1206,7 @@ TEST(mistrallarge5_mtp_resolves_canonical_and_legacy_v210_linear_names) {
             { "mtp.blk.9.ffn_latent_norm.weight", bf16 },
             { "mtp.blk.9.attn_idx_qnorm", bf16 },
             { "mtp.blk.9.attn_idx_knorm", bf16 },
-            { "mtp.mtp.blk.9.glm_router", bf16 },
+            { pre + "glm_router", bf16 },
             { "mtp.blk.9.ffn_gate_up_exps", mx },
             { "mtp.blk.9.ffn_down_exps", mx },
             { pre + "attn_qkv.weight", iq8r },
@@ -1306,7 +1395,9 @@ TEST(mistrallarge5_dflash2_declares_and_steps_mixed_window_and_nope) {
         for (const auto& r : pl->issues) n += b.ops[r.op - 1].op == op;
         return n;
     };
-    CHECK_EQ(count_issued(v[0], "wres_read"), 12);
+    /* IQ8R trunk fuses every layer's wide-residual read into wres_read_had_quant_i8g{,_dual},
+     * leaving only the final readout on plain wres_read. */
+    CHECK_EQ(count_issued(v[0], "wres_read"), 1);
     CHECK_EQ(count_issued(v[0], "pool_rows"), 5);
     CHECK_EQ(count_issued(v[1], "qkv_norm_rope_kv_store"), 4);
     CHECK_EQ(count_issued(v[1], "rope"), 0);
@@ -1397,7 +1488,7 @@ TEST(mistrallarge5_dflash2_tp2_replicated_and_sharded_and_refusals) {
             for (const auto& r : pl->issues) n += b.ops[r.op - 1].op == op;
             return n;
         };
-        CHECK_EQ(count_issued(v[0], "wres_read"), 5);
+        CHECK_EQ(count_issued(v[0], "wres_read"), 1);
         CHECK_EQ(count_issued(v[0], "pool_rows"), 5);
     }
     if (prev) setenv("RADIANCE_DF2_REPL", saved.c_str(), 1);
@@ -1423,6 +1514,145 @@ TEST(mistrallarge5_dflash2_tp2_replicated_and_sharded_and_refusals) {
         RadBuilder b; setup_builder(b);
         RadBuildCtx ctx = build_ctx(0, 1); ctx.max_spec = 15; ctx.kv_dtype = RAD_F8E4M3;
         CHECK_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_E_INVAL);
+    }
+}
+
+/* Per-layer pruned expert widths (moe.expert_hidden_dim_per_layer.<L>): checks TP1 and TP4 under
+ * both expert-split=experts and expert-split=width with 512-wide IQR trellis experts (mirroring
+ * NemoChonk-Flash's 1024-aligned widths {2048, 3072, 4096, 5120, 6144, 7168}). Every unique local
+ * expert width must get its own egu/eff scratch pair so brows() keeps the exact row stride, and
+ * shared_ff must stay at the base moe.expert_hidden_dim. */
+TEST(mistrallarge5_per_layer_pruned_expert_widths) {
+    /* M*EMEMEMEMEMEM- has MoE blocks at sublayers 1, 3, 5, 7, 9, 11 (6 MoE layers). */
+    const char* pat = "M*EMEMEMEMEMEM-";
+    const int64_t widths[6] = { 3072, 6144, 2048, 5120, 4096, 7168 };
+    const int moes[6] = { 1, 3, 5, 7, 9, 11 };
+
+    auto make_pruned = [&]() {
+        Chonk f;
+        f.kv.m.n_layers = (int64_t)std::strlen(pat);
+        f.kv.set("hybrid_layer_pattern", pat);
+        std::string sh;
+        for (const char* p = pat; *p; ++p)
+            sh += std::string(sh.empty() ? "" : " ") + (*p == '*' ? "full" : "off");
+        f.kv.set("dsa.sharing", sh.c_str());
+        f.kv.set("moe.expert_hidden_dim", "7168");
+        for (int i = 0; i < 6; ++i) {
+            std::string k = "moe.expert_hidden_dim_per_layer." + std::to_string(moes[i]);
+            std::string v = std::to_string(widths[i]);
+            f.kv.set(k.c_str(), v.c_str());
+        }
+        return f;
+    };
+
+    /* IQR trellis encoding with block[0]=512 (matches NemoChonk-Flash u3 W1 / u4 W2 tcq_rows=512). */
+    auto set_iqr_encs = [&](RadBuilder& b) {
+        auto make_iqr = [](uint32_t codes_dt) {
+            RadEncoding tq{};
+            rad_enc_clear(&tq);
+            rad_enc_copy_str(tq.scheme, "trellis");
+            rad_enc_add_plane(&tq, "codes", codes_dt, 1, 1);
+            rad_enc_add_plane(&tq, "scale", RAD_F32, 1, 0);
+            const int t = rad_enc_add_table(&tq, "trellis", RAD_I8, 1 << 16, 1);
+            tq.plane[t].block[0] = 512;
+            rad_enc_add_table(&tq, "trellis.mad", RAD_U32, 2, 1);
+            rad_enc_add_plane(&tq, "scale.col", RAD_F32, 0, 128);
+            rad_enc_copy_str(tq.transform, "fwht128");
+            return tq;
+        };
+        const RadEncoding t3 = make_iqr(RAD_U3);
+        const RadEncoding t4 = make_iqr(RAD_U4);
+        b.encs = {
+            { "ffn_gate_up_exps", t3 }, { "ffn_down_exps", t4 },
+            { "", rad_enc_plain(RAD_BF16) },
+        };
+    };
+
+    /* Verify shape parsing and override map. */
+    {
+        Chonk f = make_pruned();
+        mistrallarge5::Shape s;
+        REQUIRE_EQ(mistrallarge5::read_shape(f.meta(), s), RAD_OK);
+        CHECK_EQ(s.moe.expert_ff, (int64_t)7168);
+        CHECK_EQ(s.moe.shared_ff, (int64_t)7168);
+        CHECK_EQ(s.expert_ff_by_layer.size(), (size_t)6);
+        for (int i = 0; i < 6; ++i) CHECK_EQ(s.moe_ff_at(moes[i]), widths[i]);
+        CHECK_EQ(s.moe_ff_at(99), (int64_t)7168);
+    }
+
+    /* Verify TP1 (experts) and TP4 (experts & width), lint-clean step on each. */
+    struct Case { int world; const char* split; int expect_wires; };
+    const Case cases[] = {
+        { 1, "experts", 6 },  /* {2048, 3072, 4096, 5120, 6144, 7168} */
+        { 4, "experts", 6 },  /* whole experts per rank -> full width per layer */
+        { 4, "width",   4 },  /* {512, 1024, 1536, 2048} across 2048..7168 at unit=512 */
+    };
+    for (const Case& tc : cases) {
+        for (int rank = 0; rank < tc.world; ++rank) {
+            Chonk f = make_pruned();
+            RadParam opt{};
+            opt.key = "expert-split";
+            opt.kind = RAD_P_STR;
+            opt.sval = tc.split;
+            f.kv.m.options = &opt;
+            f.kv.m.n_options = 1;
+
+            RadBuilder b;
+            set_iqr_encs(b);
+            RadBuildCtx ctx = build_ctx(rank, tc.world);
+            ctx.max_spec = 0;
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            const auto& m = *mistrallarge5::models[rank];
+            CHECK_EQ((int)m.moe_exp_wires.size(), tc.expect_wires);
+
+            /* Verify every MoE layer uses the exact egu buffer matching its local expert width
+             * and keeps shared_ff at 7168. */
+            int checked = 0;
+            for (const auto& lay : m.layers) {
+                if (lay.bl.ffn != 'E') continue;
+                const int64_t w_full = m.s.moe_ff_at(lay.bl.ffn_at);
+                CHECK_EQ(lay.moe_shape.expert_ff, w_full);
+                CHECK_EQ(lay.moe_shape.shared_ff, (int64_t)7168);
+                REQUIRE(lay.moe.w.moe.egu != 0);
+                const auto& eb = b.bufs[(size_t)lay.moe.w.moe.egu - 1];
+                CHECK_EQ(eb.d.shape[1], lay.local_eff_w);
+                if (tc.world == 4 && !std::strcmp(tc.split, "width")) {
+                    const bool is_even = (w_full % 2048) == 0;
+                    if (is_even) {
+                        CHECK_EQ(lay.local_eff_w, w_full / 4);
+                        CHECK_EQ(lay.moe_cfg.ff_hi[0], (int64_t)0);
+                    } else {
+                        CHECK_EQ(lay.local_eff_w, (w_full / 2048) * 512 + 512);
+                        CHECK(lay.moe_cfg.ff_hi[0] > 0 && lay.moe_cfg.ff_hi[1] > 0);
+                        CHECK_EQ((lay.moe_cfg.ff_hi[0] - lay.moe_cfg.ff_lo[0]) % 512, (int64_t)0);
+                        CHECK_EQ((lay.moe_cfg.ff_hi[1] - lay.moe_cfg.ff_lo[1]) % 512, (int64_t)0);
+                    }
+                } else {
+                    CHECK_EQ(lay.local_eff_w, w_full);
+                }
+                ++checked;
+            }
+            CHECK_EQ(checked, 6);
+            auto mix = kit(b, { 1 }, { 4 });
+            auto v = run_passes(b, mistrallarge5::step, { mix.get() }, rank, tc.world);
+            CHECK_PASSES(b, v);
+        }
+    }
+
+    /* Invalid overrides must be refused by name. */
+    {
+        Chonk f = make_pruned();
+        f.kv.set("moe.expert_hidden_dim_per_layer.1", "3000"); /* not a multiple of 128 */
+        mistrallarge5::Shape s;
+        CHECK_EQ(stderr_of_rc([&] { return mistrallarge5::read_shape(f.meta(), s); }),
+                 (int)RAD_E_UNSUPPORTED);
+    }
+    {
+        Chonk f = make_pruned();
+        f.kv.set("moe.expert_hidden_dim_per_layer.0", "2048"); /* sublayer 0 is GDP, not MoE */
+        mistrallarge5::Shape s;
+        CHECK_EQ(stderr_of_rc([&] { return mistrallarge5::read_shape(f.meta(), s); }),
+                 (int)RAD_E_UNSUPPORTED);
     }
 }
 

@@ -5037,6 +5037,137 @@ static void attn_qsa_union_gqa8_case(const Plugin& pl) {
     }
 }
 
+/* Paired i8 QSA attention against the non-paired decode row at S=64, max_blocks=513, with NaN
+ * (0x7fff) poisoned into every unwritten tail slot's k_scale/v_scale and v_scale=515.0f (the
+ * kv_store clamp ceiling) on valid slots so both tail-load guards and kVBoost headroom are verified. */
+static void attn_qsa_pair_i8_poison_and_vscale_case(const Plugin& pl) {
+    const char* rn_pair = "attn_decode_ghq_h256_gqa8_bs4_i8";
+    const char* rn_base = "attn_decode_h256_gqa8_bs4_i8";
+    if (!sel(rn_pair) && !sel("attn_qsa_union_gqa8")) return;
+    const RadKernelInfo* rp = find(pl, rn_pair);
+    const RadKernelInfo* rb = find(pl, rn_base);
+    if (!rp || !rb) { skip(rn_pair, "row absent"); return; }
+
+    const int64_t NR = 64, nq = 16, nkv = 2, hd = 256, bs = 4, W = 513;
+    const int64_t rowb = 2 * hd + 4;
+    const int64_t shared_pages = 32;
+    const int64_t total_pages = shared_pages + NR;  /* one unique partial tail page per row */
+    std::vector<uint8_t> kv((size_t)(total_pages * nkv * bs * rowb), 0);
+    auto rowp = [&](int64_t pg, int64_t h, int64_t t) {
+        return &kv[(size_t)(((pg * nkv + h) * bs + t) * rowb)];
+    };
+    for (int64_t pg = 0; pg < total_pages; ++pg) {
+        for (int64_t h = 0; h < nkv; ++h) {
+            for (int64_t t = 0; t < bs; ++t) {
+                uint8_t* p = rowp(pg, h, t);
+                for (int64_t e = 0; e < 2 * hd; ++e) {
+                    const uint32_t x = st_mix32((uint32_t)(((pg * nkv + h) * bs + t) * 512 + e) ^ 0x9e3779b9u);
+                    p[e] = (uint8_t)(int8_t)((int)(x % 255u) - 127);
+                }
+                const _Float16 ks = (_Float16)0.015f;
+                const _Float16 vs = (_Float16)((pg == shared_pages + 1 || pg == 0) ? 515.0f : 0.08f);
+                std::memcpy(p + 2 * hd, &ks, 2);
+                std::memcpy(p + 2 * hd + 2, &vs, 2);
+            }
+        }
+    }
+    std::vector<int32_t> tab((size_t)(NR * W), -1);
+    std::vector<int32_t> used((size_t)NR, 0);
+    for (int64_t row = 0; row < NR; ++row) {
+        const int64_t nb = 16 + (row % 16);
+        const int64_t tail = 1 + (row % 3);  /* 1..3 valid slots -> 1..3 unwritten tail slots */
+        used[(size_t)row] = (int32_t)(nb * bs + tail);
+        for (int64_t j = 0; j < nb; ++j)
+            tab[(size_t)(row * W + j)] = (int32_t)((j + (row & 3)) % shared_pages);
+        const int64_t tpg = shared_pages + row;
+        tab[(size_t)(row * W + nb)] = (int32_t)tpg;
+        /* Poison every unwritten tail slot's scales with f16 NaN (0x7fff). */
+        const uint16_t nan16 = 0x7fffu;
+        for (int64_t h = 0; h < nkv; ++h) {
+            for (int64_t t = tail; t < bs; ++t) {
+                uint8_t* p = rowp(tpg, h, t);
+                std::memcpy(p + 2 * hd, &nan16, 2);
+                std::memcpy(p + 2 * hd + 2, &nan16, 2);
+            }
+        }
+    }
+    std::vector<uint16_t> hq((size_t)(NR * nq * hd)), hqg((size_t)(NR * nq * 2 * hd));
+    for (size_t i = 0; i < hq.size(); ++i) hq[i] = st_rand_bf16((uint32_t)i ^ 0x51a7beefu);
+    for (size_t i = 0; i < hqg.size(); ++i) hqg[i] = st_rand_bf16((uint32_t)i ^ 0x73c9cafeu);
+
+    const size_t ob = (size_t)(NR * nq * hd) * 2;
+    const size_t q8b = (size_t)(NR * nq * hd);
+    const size_t sb = (size_t)(NR * nq * (hd / 128)) * 4;
+    void* d_q = dput(hq), *d_qg = dput(hqg), *d_c = dput(kv);
+    void* d_op = dalloc(ob), *d_ob = dalloc(ob), *d_q8 = dalloc(q8b), *d_s = dalloc(sb);
+    RadTensor gate = T((uint8_t*)d_qg + hd * 2, RAD_BF16, { NR, nq, hd });
+    gate.stride[0] = nq * 2 * hd;
+    gate.stride[1] = 2 * hd;
+
+    std::vector<RadParam> ps_base = { PI("q_len", 1), PI("head_dim", hd), PI("gqa", nq / nkv),
+        PI("block_size", bs), PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
+        PS("kv_dtype", "i8"), PI("n_head", nq), PI("max_seqs", NR), PI("max_ctx", W * bs) };
+    std::vector<RadParam> ps_pair = ps_base;
+    ps_pair.push_back(PI("group", 128));
+    ps_pair.push_back(PS("act", "sigmoid"));
+
+    std::vector<RadTensor> ts_base = { T(d_q, RAD_BF16, { NR, nq, hd }),
+        T(d_c, RAD_I8, { total_pages, nkv, bs, rowb }),
+        TI32({ NR, W }, tab), TI32({ NR }, used), RadTensor{}, RadTensor{}, RadTensor{},
+        T(d_ob, RAD_BF16, { NR, nq * hd }) };
+    std::vector<RadTensor> ts_pair = ts_base;
+    ts_pair[7] = T(d_op, RAD_BF16, { NR, nq * hd });
+    ts_pair.push_back(gate);
+    ts_pair.push_back(T(d_q8, RAD_I8, { NR, nq * hd }));
+    ts_pair.push_back(T(d_s, RAD_F32, { NR, nq * hd / 128 }));
+
+    RadArgs ab = make_args(ts_base, ps_base), ap = make_args(ts_pair, ps_pair);
+    if (rb->scratch) {
+        const int64_t need = rb->scratch(&ab);
+        if (need > 0) { ab.scratch = dalloc((size_t)need); ab.scratch_bytes = need; }
+    }
+    if (rp->scratch) {
+        const int64_t need = rp->scratch(&ap);
+        if (need > 0) { ap.scratch = dalloc((size_t)need); ap.scratch_bytes = need; }
+    }
+    int rcb = rb->launch(&ab, nullptr);
+    int rcp = rp->launch(&ap, nullptr);
+    if (st_stream_sync(nullptr) != hipSuccess) { rcb = rcp = -997; }
+    std::vector<uint16_t> out_b((size_t)(NR * nq * hd)), out_p((size_t)(NR * nq * hd));
+    st_memcpy(out_b.data(), d_ob, ob, hipMemcpyDeviceToHost);
+    st_memcpy(out_p.data(), d_op, ob, hipMemcpyDeviceToHost);
+    dfree_all();
+
+    const std::string what = "attn_decode_ghq_h256_gqa8_bs4_i8 vs attn_decode_h256_gqa8_bs4_i8 "
+                             "(NaN-poisoned tail slots + v_scale=515)";
+    if (rcb != RAD_OK || rcp != RAD_OK) {
+        ok(what.c_str(), false, fmt("rc=%d, %d", rcp, rcb));
+        return;
+    }
+    double num = 0.0, den = 0.0;
+    int64_t nonfin = 0;
+    for (int64_t row = 0; row < NR; ++row) {
+        for (int64_t h = 0; h < nq; ++h) {
+            for (int64_t e = 0; e < hd; ++e) {
+                const size_t idx = (size_t)((row * nq + h) * hd + e);
+                const float fp = h_bf16(out_p[idx]);
+                const float gv = h_bf16(hqg[(size_t)((row * nq + h) * 2 * hd + hd + e)]);
+                const float sg = h_bf16(h_to_bf16(1.0f / (1.0f + std::exp(-gv))));
+                const float fb = h_bf16(h_to_bf16(sg * h_bf16(out_b[idx])));
+                if (!std::isfinite(fp) || !std::isfinite(fb)) ++nonfin;
+                else {
+                    const double d = (double)fp - (double)fb;
+                    num += d * d;
+                    den += (double)fb * (double)fb;
+                }
+            }
+        }
+    }
+    const double rel = den > 0.0 ? std::sqrt(num / den) : 0.0;
+    ok(what.c_str(), nonfin == 0 && rel < 5e-3,
+       fmt("nonfin=%lld rel_l2=%.3e", (long long)nonfin, rel));
+}
+
 /* The two forms on usel_sharp_q's queries, the plain row: any (row, head) whose outputs differ by
  * more than rounding has read a key it should not, or missed one. */
 static void usel_sharp_check(const Plugin& pl, const UselWork& w, const std::vector<uint16_t>& kv,
@@ -10086,6 +10217,87 @@ static void hc_project_add_case(const Plugin& pl) {
             return;
     ok(what, bad == 0 && touched == 0, "bad=" + std::to_string(bad) +
          " off_rows_changed=" + std::to_string(touched));
+}
+
+/* hc_project_mean, against an f64 evaluation of h[s] -= scale * (m . v) * v with m the mean of
+ * the row's bf16 streams, at DeepSeek V4.1's width (n 5120, hc 4), an odd stream count and a
+ * narrow row. Each stream lies along v at its own amplitude, so a per-stream projection (which
+ * would leave every stream with no v component) or a missed one is far outside the tolerance.
+ * Rows whose switch is 0 must come back byte for byte. Tolerance as hc_project_case. */
+static void hc_project_mean_case(const Plugin& pl) {
+    const char* what = "hc_project_mean vs an f64 evaluation, and switched-off rows untouched";
+    const RadKernelInfo* r = require_row(pl, "hc_project_mean_bf16", what); if (!r) return;
+
+    struct Shape { int64_t M, n, hc; double scale; };
+    for (const Shape sh : { Shape{ 5, 5120, 4, 1.0 }, Shape{ 1, 5120, 4, 3.5 },
+                            Shape{ 4, 96, 3, 1.0 }, Shape{ 3, 128, 1, 0.5 } }) {
+        const int64_t M = sh.M, n = sh.n, hc = sh.hc, W = hc * n;
+        std::vector<float> v((size_t)n);
+        double nn = 0.0;
+        for (int64_t i = 0; i < n; ++i) {
+            v[(size_t)i] = (float)std::sin(0.37 * (double)i + 0.1);
+            nn += (double)v[(size_t)i] * v[(size_t)i];
+        }
+        for (float& x : v) x = (float)((double)x / std::sqrt(nn));
+        std::vector<uint16_t> h((size_t)(M * W));
+        double hmax = 0.0;
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t c = 0; c < hc; ++c)
+                for (int64_t i = 0; i < n; ++i) {
+                    const double a = 2.0 + 3.0 * (double)c + 0.5 * (double)m;
+                    const double x = a * std::sqrt((double)n) * v[(size_t)i] +
+                                     0.5 * std::cos(0.11 * (double)(m * W + c * n + i));
+                    h[(size_t)(m * W + c * n + i)] = h_to_bf16((float)x);
+                    hmax = std::max(hmax, std::fabs(x));
+                }
+        std::vector<int32_t> on((size_t)M);
+        for (int64_t m = 0; m < M; ++m) on[(size_t)m] = (M == 1 || m % 2 == 0) ? 1 : 0;
+
+        std::vector<double> want((size_t)(M * W));
+        for (int64_t m = 0; m < M; ++m) {
+            double dot = 0.0;
+            for (int64_t i = 0; i < n; ++i) {
+                double mean = 0.0;
+                for (int64_t c = 0; c < hc; ++c) mean += (double)h_bf16(h[(size_t)(m * W + c * n + i)]);
+                dot += mean / (double)hc * v[(size_t)i];
+            }
+            for (int64_t c = 0; c < hc; ++c)
+                for (int64_t i = 0; i < n; ++i) {
+                    const size_t k = (size_t)(m * W + c * n + i);
+                    want[k] = (double)h_bf16(h[k]) -
+                              (on[(size_t)m] ? sh.scale * dot * v[(size_t)i] : 0.0);
+                }
+        }
+
+        void* d_h = dput(h), *d_v = dput(v);
+        void* d_on = dput(on);
+        if (!d_h || !d_v || !d_on) { ok(what, false, "hipMalloc failed"); return; }
+
+        std::vector<RadTensor> ts = { T(d_h, RAD_BF16, { M, W }), T(d_v, RAD_F32, { n }),
+            T(d_on, RAD_I32, { M }) };
+        std::vector<RadParam> ps = { PI("M", M), PI("n", n), PI("hc", hc), PF("scale", sh.scale),
+                                     PS("dtype", "bf16") };
+        RadArgs a = make_args(ts, ps);
+        const int rc = r->launch(&a, nullptr);
+        st_stream_sync(nullptr);
+        const std::string at = fmt("M=%lld n=%lld hc=%lld scale=%g", (long long)M, (long long)n,
+                                   (long long)hc, sh.scale);
+        if (rc != RAD_OK) { ok(what, false, "launch rc=" + std::to_string(rc) + " " + at); return; }
+
+        auto got = dget<uint16_t>(d_h, h.size());
+        double worst = 0.0;
+        int64_t bad = 0, touched = 0;
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t j = 0; j < W; ++j) {
+                const size_t k = (size_t)(m * W + j);
+                if (!on[(size_t)m]) { touched += got[k] != h[k]; continue; }
+                const double e = std::fabs((double)h_bf16(got[k]) - want[k]);
+                worst = std::max(worst, e);
+                if (e > 1e-2 * std::fabs(want[k]) + 2e-3 * hmax) ++bad;
+            }
+        ok(what, bad == 0 && touched == 0, at + " worst_abs=" + std::to_string(worst) +
+             " bad=" + std::to_string(bad) + " off_rows_changed=" + std::to_string(touched));
+    }
 }
 
 /* rmsnorm's rows against the same rows in a larger launch, byte for byte. The workgroup widens at
@@ -40488,6 +40700,7 @@ static void device_phase(const Plugin& pl) {
         attn_usel_case(pl, 300, 1500);
     }
     attn_qsa_union_gqa8_case(pl);
+    attn_qsa_pair_i8_poison_and_vscale_case(pl);
     if (sel("attn_vit_h72_bf16")) {
         if (const RadKernelInfo* r = require_row(pl, "attn_vit_h72_bf16")) {
             const int64_t total = 64, heads = 4, hd = 72;
@@ -42251,6 +42464,10 @@ static void device_phase(const Plugin& pl) {
         hc_project_case(pl);
         hc_project_slots_case(pl);
         hc_project_add_case(pl);
+    }
+    if (sel("hc_project_mean_bf16")) {
+        if (!g_case) std::printf("\nGLP's fold-site projection, against the formula it implements\n");
+        hc_project_mean_case(pl);
     }
 
     if (sel("gelu_mul_bf16")) {

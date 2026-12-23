@@ -3126,10 +3126,12 @@ SHAPE_FN(randn_lanes) {
     const int64_t S = lane_entries(p, n_p, M, st);
     if (M > S * st) return RAD_E_UNSUPPORTED;
     Opd o;
-    /* Flags drawn over all three bits, so only some entries are first steps. */
-    o.idx({ S }, 8).idx({ 2 * S }, (int64_t)1 << 30);
+    /* Flags drawn over six bits, so only some entries are first steps, some from a
+     * picture. */
+    o.idx({ S }, 64).idx({ 2 * S }, (int64_t)1 << 30);
     /* Distinct: two first steps in one lane would be a race between their seeds. */
     o.idx_u({ S }, REF_LANES).cu(S).bf16({ REF_LANES * st, n });
+    o.f32({ S }).bf16({ REF_LANES * st, n });
     return o.finish("randn_lanes", operand, out);
 }
 
@@ -3150,6 +3152,24 @@ SHAPE_FN(flow_euler) {
         .idx_u({ S }, REF_LANES).idx({ S }, 8).idx({ 2 * S }, (int64_t)1 << 30).cu(S)
         .bf16({ REF_LANES * st, n }).f32({ REF_LANES * st }).bf16({ REF_LANES * st, n })
         .bf16({ REF_LANES * st, n }).finish("flow_euler", operand, out);
+}
+
+/* flow_sampler over flow_euler's entries, plus what er_sde adds: the two sigmas back it reads
+ * (sigma_prev, sigma_prev2), the per-entry sampler id and step, and the f32 history -- the lane's
+ * last clean estimate and its first derivative, twice the state's rows. state and preview take the
+ * activation dtype (bf16 or f32); hist is f32. */
+SHAPE_FN(flow_sampler) {
+    int64_t M, n, st, S;
+    if (!lane_pair_geom(p, n_p, &M, &n, &st, &S)) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M, n })
+        .f32({ S }).f32({ S }).f32({ S }).f32({ S }).f32({ S })
+        .idx({ S }, S).idx_u({ S }, REF_LANES).idx({ S }, 8)
+        .idx({ 2 * S }, (int64_t)1 << 30).idx({ S }, 4).idx({ S }, 64)
+        .cu(S)
+        .t(D, { REF_LANES * st, n }).f32({ 2 * REF_LANES * st, n })
+        .t(D, { REF_LANES * st, n })
+        .finish("flow_sampler", operand, out);
 }
 
 /* The k-diffusion sampler's two ops over flow_euler's entries: two equal-length entries where M

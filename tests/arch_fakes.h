@@ -93,6 +93,7 @@ struct RecJoin  { size_t at = 0; int from = 0, to = 0; };
 using namespace rad_fake;
 
 struct RadBuilder {
+    bool (*same_bf16)(const char*, const char*, int64_t, int64_t) = nullptr;
     rad_buf    score_hidden = 0;   /* rad_declare_scores */
     rad_weight score_table = 0;
     std::vector<RecWeight> weights;
@@ -192,6 +193,7 @@ struct StageRec {
 struct RadCtx {
     RadBuilder*     b     = nullptr;
     const RadBatch* batch = nullptr;
+    const RadVideoGenCont* vgen_cont = nullptr;   /* what rad_video_gen_cont answers */
     int             rank  = 0;
     int             world = 1;
     int             slot_base = 0;   /* the engine's RadBuildCtx::slot_base: slot_base + rank is its
@@ -222,6 +224,11 @@ struct RadCtx {
 extern "C" rad_weight rad_decl_weight(RadBuilder* b, const char* name, const RadWeightDecl* d) {
     b->weights.push_back({name, *d});
     return (rad_weight)b->weights.size();
+}
+
+extern "C" int rad_same_bf16_matrix(RadBuilder* b, const char* lhs, const char* rhs,
+                                    int64_t rows, int64_t cols) {
+    return b->same_bf16 && b->same_bf16(lhs, rhs, rows, cols);
 }
 
 extern "C" int rad_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape,
@@ -713,6 +720,7 @@ extern "C" int rad_step_fail(RadCtx* c, const char* what) {
     return RAD_E_SHAPE;
 }
 extern "C" const RadBatch* rad_batch(RadCtx* c)      { return c->batch; }
+extern "C" const RadVideoGenCont* rad_video_gen_cont(RadCtx* c) { return c->vgen_cont; }
 extern "C" int             rad_rank(RadCtx* c)       { return c->rank; }
 /* slot_base + rank, the engine's own rad_slot: a second engine in this process addresses its
  * Model slot. Every other test leaves slot_base zero, so its slot is its rank. */

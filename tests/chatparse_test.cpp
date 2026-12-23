@@ -1304,6 +1304,10 @@ TEST(a_required_call_grammar_is_the_whole_reply) {
         CHECK_EQ(admits(one, T + bash + "\n" + rd), 0);
         CHECK_EQ(admits(read, T + rd), 1);
         CHECK_EQ(admits(read, T + bash), 0);
+        /* nor after it: a value cannot run on over its closer into another tool's call */
+        CHECK_EQ(admits(read, T + rd + "\n" + bash), 0);
+        /* and a named function is one call */
+        CHECK_EQ(admits(read, T + rd + "\n" + rd), 0);
 
         ChatGrammarRequest gq;
         gq.tools = &agent_tools();
@@ -3436,6 +3440,66 @@ static void muse_reads(const std::shared_ptr<const ReplyParser>& rp, const std::
     ++::radtest::checks();
 }
 
+TEST(muse_spaced_ascii_tool_message_delimiter_is_not_content) {
+    json tools = agent_tools();
+    for (auto& tool : tools)
+        if (tool["function"]["name"] == "read") tool["function"]["name"] = "terminal";
+    ChatFormat f;
+    std::string why;
+    CHECK_OK(chat_format_from_abi(museglimmer::muse_chat_format(), &f, &why));
+    ReplyOptions ro;
+    ro.extract_reasoning = true;
+    ro.terminators = { "<|eot|>" };
+    ro.tools = &tools;
+    const auto rp = parser_of(f, ro);
+    REQUIRE(rp);
+    const std::string header = "to=terminal< |message|>";
+    const std::string section = "<atem:function_calls>\n<atem:invoke name=\"terminal\">\n"
+        "<atem:parameter name=\"path\">fixture</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls><|eot|>";
+    for (const auto& lead : {std::string(" "), std::string(" to=user<|message|>Checking."
+                                      "<|eom|><|start|>assistant ")}) {
+        const std::string reply = lead + header + "\n" + section;
+        const ReplyMessage m = reply_parse(*rp, reply);
+        CHECK_EQ(m.content, lead == " " ? std::string() : std::string("Checking."));
+        REQUIRE_EQ(m.calls.size(), (size_t)1);
+        CHECK_EQ(m.calls[0].name, std::string("terminal"));
+        CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"fixture\"}"));
+        CHECK(m.calls[0].closed);
+        CHECK_EQ(stream_all(*rp, reply), std::string());
+    }
+    const std::string literal = header + " is documented here.";
+    muse_reads(rp, literal + "<|eot|>", literal);
+    muse_reads(rp, header + "<|eot|>", header);
+    const auto disabled = muse_parser(false);
+    muse_reads(disabled, literal + "<|eot|>", literal);
+}
+
+TEST(muse_doubled_tool_name_normalizes_to_declared_tool) {
+    json tools = agent_tools();
+    for (auto& tool : tools)
+        if (tool["function"]["name"] == "read") tool["function"]["name"] = "shell";
+    ChatFormat f;
+    std::string why;
+    CHECK_OK(chat_format_from_abi(museglimmer::muse_chat_format(), &f, &why));
+    ReplyOptions ro;
+    ro.extract_reasoning = true;
+    ro.terminators = { "<|eot|>" };
+    ro.tools = &tools;
+    const auto rp = parser_of(f, ro);
+    REQUIRE(rp);
+    const std::string reply =
+        "to=shell<|message|><atem:function_calls>\n"
+        "<atem:invoke name=\"shell.shell\">\n"
+        "<atem:parameter name=\"path\">git status</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls><|eot|>";
+    const ReplyMessage m = reply_parse(*rp, reply);
+    REQUIRE_EQ(m.calls.size(), (size_t)1);
+    CHECK_EQ(m.calls[0].name, std::string("shell"));
+    CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"git status\"}"));
+    CHECK_EQ(stream_all(*rp, reply), std::string(""));
+}
+
 /* A reply with no reasoning opens on the user channel, and the header is not content. */
 TEST(a_muse_reply_that_opens_on_the_content_channel_drops_its_header) {
     for (bool tools : { false, true }) {
@@ -3994,6 +4058,151 @@ TEST(muse_quoted_atem_inside_code_fence_stays_content) {
         CHECK_EQ(m3.calls[0].arguments, std::string("{\"subject_id\":\"S-003\"}"));
         CHECK(m3.content.find("```") != std::string::npos);
         CHECK_EQ(stream_all(*rp, then_real), std::string());
+    }
+}
+
+/* tool_choice "required" or a named tool on Muse's channels. The plugin declares no grammar
+ * triggers (no lazy grammar: see rad_museglimmer_chat.h), but a required or named call is a
+ * grammar over the whole reply, active from the first token, so it is built anyway. Each call is
+ * a message on the tool's channel (call_channel_open/close), so the grammar runs the reply onto a
+ * declared tool's channel: reasoning, if any, to the message boundary, then the tool's header and
+ * its section, one message per call. It refuses an answer, commentary, and a section on the
+ * answer's channel (read as text there). */
+TEST(muse_tool_choice_required_and_named_constrain_the_whole_reply) {
+    ChatFormat f;
+    std::string why;
+    CHECK_OK(chat_format_from_abi(museglimmer::muse_chat_format(), &f, &why));
+    CHECK_OK(chat_format_check(f, &why));
+    CHECK_EQ(f.call_channel_open, std::string("to="));
+    const json& tools = agent_tools();
+    const std::string gp = "<|start|>assistant";
+
+    /* "auto" stays unconstrained. */
+    CHECK(make_grammar(f, tools, gp).text.empty());
+
+    const ChatGrammar g = make_grammar(f, tools, gp, true, true);
+    REQUIRE(!g.text.empty());
+    CHECK(!g.lazy);
+    CHECK(g.trigger_words.empty());
+
+    const std::string read_a =
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    const std::string read_b =
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">b.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    const std::string write_c =
+        "<atem:function_calls>\n<atem:invoke name=\"write\">\n"
+        "<atem:parameter name=\"path\">c.txt</atem:parameter>\n"
+        "<atem:parameter name=\"content\">x < y && \"q\"</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    const std::vector<std::string> admitted = {
+        /* reasoning, then the tool's channel */
+        " to=self<|message|>Look at it.<|eom|><|start|>assistant to=read<|message|>" + read_a,
+        /* no reasoning: the reply opens on the tool's channel, with or without a newline */
+        " to=read<|message|>" + read_a,
+        " to=read<|message|>\n" + read_a,
+        /* parallel calls, one message each */
+        " to=self<|message|>Both.<|eom|><|start|>assistant to=read<|message|>" + read_a +
+            "\n<|eom|><|start|>assistant to=read<|message|>" + read_b,
+        " to=read<|message|>" + read_a + "<|eom|><|start|>assistant to=write<|message|>\n" +
+            write_c,
+    };
+    for (const std::string& r : admitted)
+        if (gbnf_admits(g.text, r, gp) != 1)
+            ::radtest::fail(__FILE__, __LINE__, "required grammar refused " + quote(r));
+
+    const std::vector<std::string> refused = {
+        /* an answer, with or without reasoning first */
+        " to=user<|message|>Hi there!",
+        " to=self<|message|>Just greet.<|eom|><|start|>assistant to=user<|message|>Hi there!",
+        /* reasoning closed into the answer's channel: a section there is text, not a call */
+        " to=self<|message|>Greet.<|eom|><|start|>assistant to=user<|message|>" + read_a,
+        /* commentary is content */
+        " to=self<|message|>Plan.<|eom|><|start|>assistant to=commentary<|message|>Reading."
+        "<|eom|><|start|>assistant to=read<|message|>" + read_a,
+        /* a section with no channel header */
+        " " + read_a,
+        /* a header naming a tool that was not declared, or a section's tool that differs */
+        " to=nope<|message|><atem:function_calls>\n<atem:invoke name=\"nope\">\n"
+        "</atem:invoke>\n</atem:function_calls>",
+        /* an answer after the call */
+        " to=read<|message|>" + read_a + "<|eom|><|start|>assistant to=user<|message|>Done.",
+        /* the same, ending at a later call's closer, as a value read on over its own would */
+        " to=read<|message|>" + read_a + "<|eom|><|start|>assistant to=user<|message|>Done." +
+            "<|eom|><|start|>assistant to=read<|message|>" + read_b,
+    };
+    for (const std::string& r : refused)
+        if (gbnf_admits(g.text, r, gp) == 1)
+            ::radtest::fail(__FILE__, __LINE__, "required grammar admitted " + quote(r));
+    ++::radtest::checks();
+
+    /* A named tool: only its channel and its call. */
+    const ChatGrammar n = make_grammar(f, tools, gp, true, true, "write");
+    REQUIRE(!n.text.empty());
+    CHECK(!n.lazy);
+    CHECK_EQ(gbnf_admits(n.text, " to=write<|message|>" + write_c, gp), 1);
+    CHECK_EQ(gbnf_admits(n.text, " to=read<|message|>" + read_a, gp), 0);
+    CHECK_EQ(gbnf_admits(n.text, " to=write<|message|>" + read_a, gp), 0);
+    /* nor a second message after it on another tool's channel, which a value read on over its
+     * closer would take in (the model wrote this, named get_time, asked for the weather) */
+    CHECK_EQ(gbnf_admits(n.text, " to=write<|message|>" + write_c +
+                                     "\n<|eom|><|start|>assistant to=read<|message|>" + read_a, gp),
+             0);
+    /* and a named function is one call */
+    CHECK_EQ(gbnf_admits(n.text, " to=write<|message|>" + write_c +
+                                     "<|eom|><|start|>assistant to=write<|message|>" + write_c, gp),
+             0);
+
+    /* parallel_tool_calls off: one message. */
+    const ChatGrammar one = make_grammar(f, tools, gp, false, true);
+    CHECK_EQ(gbnf_admits(one.text, " to=read<|message|>" + read_a, gp), 1);
+    CHECK_EQ(gbnf_admits(one.text, " to=read<|message|>" + read_a +
+                                       "<|eom|><|start|>assistant to=read<|message|>" + read_b, gp),
+             0);
+
+    /* Half a channel declaration is refused. */
+    ChatFormat half = f;
+    half.call_channel_close.clear();
+    CHECK(chat_format_check(half, &why) < 0);
+}
+
+/* parallel_tool_calls false on a format with no grammar (Muse: no triggers) cannot stop the model
+ * writing a second call, so the server passes on only the first, in the stream and the message. */
+TEST(muse_parallel_tool_calls_false_passes_on_only_the_first_call) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string reply =
+        " to=self<|message|>Both.<|eom|><|start|>assistant to=read<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>\n<|eom|><|start|>assistant to=read<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">b.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls><|eot|>";
+    for (const bool one : { true, false }) {
+        const server::ReplyParserBridge bridge(rp, one);
+        for (const size_t step : { reply.size(), (size_t)1, (size_t)7 }) {
+            std::unique_ptr<server::IReplyReader> rd = bridge.open();
+            std::vector<server::ReplyDelta> d;
+            for (size_t i = 0; i < reply.size(); i += step)
+                rd->feed(std::string_view(reply).substr(i, step), &d);
+            rd->finish(&d);
+            const server::ParsedMessage m = rd->message();
+            REQUIRE_EQ(m.tool_calls.size(), (size_t)(one ? 1 : 2));
+            CHECK(!m.open_call);
+            size_t begins = 0;
+            for (const server::ReplyDelta& x : d) {
+                if (x.kind == server::ReplyDelta::CallBegin) ++begins;
+                if (one && x.call > 0 &&
+                    (x.kind == server::ReplyDelta::CallBegin || x.kind == server::ReplyDelta::CallArgs ||
+                     x.kind == server::ReplyDelta::CallEnd))
+                    ::radtest::fail(__FILE__, __LINE__, "a second call was streamed");
+            }
+            CHECK_EQ(begins, (size_t)(one ? 1 : 2));
+        }
     }
 }
 

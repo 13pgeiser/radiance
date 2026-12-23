@@ -3047,6 +3047,33 @@ TEST(a_non_overdue_preempted_prefill_reclaims_cache_blocks_beside_a_runner_when_
     f.commit_plain();
 }
 
+TEST(overdue_recompute_does_not_charge_a_new_waiter_for_an_old_admission) {
+    Fixture f(/*blocks=*/26, /*states=*/64);
+    f.cfg.preempt_wait_ms = 0;
+    f.cfg.max_seqs = 3;
+    CHECK_OK(f.start());
+
+    const uint64_t b = f.submit(287, 64, /*priority=*/0);
+    const uint64_t a = f.submit(128, 64, /*priority=*/5);
+    f.step_commit();
+    f.step_commit();  /* preempts B and skips the admission walk */
+    REQUIRE_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
+    CHECK_OK(f.sch.cancel(a));
+    CHECK_OK(f.sch.reap(a));
+
+    /* Positions 0 and 1 were admitted together. Both indices are in range
+     * again, but now name B and a picture still waiting for its encoder.
+     * B fits alone. Charging the picture too would needlessly evict cache. */
+    std::shared_ptr<mm::Item> image;
+    REQUIRE(f.submit_unencoded(160, 8, &image) != 0);
+    const auto before = f.pc.evict_calls;
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+    CHECK_EQ(f.pc.evict_calls, before);
+    CHECK(f.sch.encodes_pending());
+    f.commit_plain();
+}
+
 /* A leaked state slot (held by nobody, missing from the free list) would make can_grow false
  * forever once nothing was running. The overdue pass puts the slot back and admits. */
 TEST(an_idle_overdue_prefill_reclaims_a_leaked_state_slot) {
@@ -7920,6 +7947,53 @@ TEST(a_built_batch_names_its_own_sequences_in_row_order) {
     RadBatch other{};
     CHECK(f.sch.step_seqs(&other) == nullptr);
     CHECK(f.sch.step_seqs(nullptr) == nullptr);
+}
+
+/* Under uncovered KV streaming, mixing decode rows into a prefill step forces the whole batch onto
+ * KVView::Stage and re-stages every decoding sequence's history on every layer. The scheduler must
+ * keep prefill chunks and decode steps separate (never RAD_PHASE_MIXED), hold step_next() while
+ * decoders sat out a prefill step, and fall back to decoding if a waiter cannot be admitted. */
+TEST(uncovered_kv_streaming_separates_prefill_from_decode_steps) {
+    Fixture f(/*blocks=*/4096, /*states=*/64);
+    f.cfg.max_tok = 64;
+    alignas(16) uint8_t mirror[0x100]{};
+    alignas(16) int32_t dummy[16]{};
+    f.kv.streams = true;
+    f.kv.stream.host        = mirror;
+    f.kv.stream.res         = dummy;
+    f.kv.stream.slot_block  = dummy;
+    f.kv.stream.slot_state  = dummy;
+    f.kv.stream.ctl         = dummy;
+    f.kv.stream.block_bytes = 64;
+    f.kv.stream.slots       = 8;  /* FakeKV::held_top_blocks returns INT64_MAX -> uncovered */
+    CHECK_OK(f.start());
+
+    /* Bring request 1 into steady decode. */
+    f.submit(32, 20);
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    CHECK_EQ(b->phase, RAD_PHASE_PREFILL);
+    CHECK_OK(f.commit(0, 0));
+
+    /* Submit a multi-chunk prompt (160 tokens at max_tok=64 -> 3 chunks) beside decoder 1. */
+    f.submit(160, 10);
+    int prefill_steps = 0, decode_steps = 0, mixed_steps = 0;
+    for (int step = 0; step < 30; ++step) {
+        b = f.sch.step();
+        if (!b) break;
+        if (b->phase == RAD_PHASE_MIXED) ++mixed_steps;
+        else if (b->phase == RAD_PHASE_PREFILL) {
+            ++prefill_steps;
+            /* Decoder 1 sat out this prefill step, so step_next() must not issue ahead without it. */
+            CHECK(f.sch.step_next() == nullptr);
+        } else {
+            ++decode_steps;
+        }
+        CHECK_OK(f.commit(0, 0));
+    }
+    CHECK_EQ(mixed_steps, 0);
+    CHECK(prefill_steps >= 3);
+    CHECK(decode_steps >= 10);
 }
 
 /* A streamed group's residency map and ring bookkeeping live in each rank's KV pool,

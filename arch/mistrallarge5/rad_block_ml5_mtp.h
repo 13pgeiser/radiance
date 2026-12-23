@@ -260,9 +260,14 @@ struct Ml5Mtp {
                         rad_op_declared(b, "all_gather") != 0;
         if (shard_eh) {
             RadEncoding eh_enc{};
-            if (weight_enc(b, nm.f("eh_proj.weight"), &eh_enc) && rad_enc_is(&eh_enc, "trellis")) {
-                const RadEncPlane* tp = rad_enc_plane(&eh_enc, "trellis");
-                if (tp && tp->block[0] > 0 && (E / g.world) % tp->block[0] != 0) shard_eh = false;
+            if (weight_enc(b, nm.f("eh_proj.weight"), &eh_enc)) {
+                if (rad_enc_is(&eh_enc, "trellis")) {
+                    const RadEncPlane* tp = rad_enc_plane(&eh_enc, "trellis");
+                    if (tp && tp->block[0] > 0 && (E / g.world) % tp->block[0] != 0) shard_eh = false;
+                } else if (!rad_enc_is(&eh_enc, "plain") && (E / g.world) % 128 != 0) {
+                    /* Quantized i8/w4 prefill GEMMs require N to be a multiple of 128. */
+                    shard_eh = false;
+                }
             }
         }
         eh_part = 0;

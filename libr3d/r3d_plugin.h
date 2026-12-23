@@ -890,6 +890,8 @@ int r3d_rad_gemm_nt_q_mxfp4a8_tiled(const RadArgs* a, RadStream s);
  * point and no a_sum, so both planes are read in place and the rows have no layout hook. */
 int r3d_rad_gemm_nt_q_w4a8_m16(const RadArgs* a, RadStream s);
 int r3d_rad_gemm_nt_q_w8a8_m16(const RadArgs* a, RadStream s);
+/* r3d_gemm_w4a8_skinny.hip: the w4a8 decode band at memory bandwidth (wave-a-column, the weight read once for all M rows). */
+int r3d_rad_gemm_nt_q_w4a8_skinny(const RadArgs* a, RadStream s);
 int r3d_shape_gemm_nt_q_w4a8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_gemm_nt_q_w8a8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_gemm_nt_q_i8a8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
@@ -909,6 +911,7 @@ extern "C" int r3d_relayout_gemm_nt_q_w2a8(const RadParam*, int, int, const RadE
  * the band the engine declares is the band kbench fills. */
 int r3d_rad_logits_gemm_bf16     (const RadArgs* a, RadStream s);
 int r3d_rad_logits_gemm_i8       (const RadArgs* a, RadStream s);
+int r3d_rad_logits_gemm_verify_bf16(const RadArgs* a, RadStream s);
 extern "C" int r3d_layout_i8_logits(const RadParam*, int, int, const RadEncoding*,
                                     const int*, const RadTensor*, int, RadLayout*);
 extern "C" int r3d_relayout_i8_logits(const RadParam*, int, int, const RadEncoding*,
@@ -1010,9 +1013,11 @@ int r3d_rad_ds41_index_score   (const RadArgs* a, RadStream s);
 int r3d_rad_ds41_index_candidates(const RadArgs* a, RadStream s);
 int r3d_rad_ds41_index_topk    (const RadArgs* a, RadStream s);
 int64_t r3d_rad_ds41_index_topk_scratch(const RadArgs* a);
+int r3d_rad_ds41_attn_sparse_sink(const RadArgs* a, RadStream s);
 int r3d_shape_index_score      (const RadParam*, int, int, RadOpdDesc*);
 int r3d_shape_index_candidates (const RadParam*, int, int, RadOpdDesc*);
 int r3d_shape_index_topk       (const RadParam*, int, int, RadOpdDesc*);
+int r3d_shape_attn_sparse_sink (const RadParam*, int, int, RadOpdDesc*);
 /* --- r3d_ds41_elem_g.hip: DeepSeek-V4.1's elem ops, worker G-tail's ledger (libr4d's
  * r4d_ds41_elem.hip). A distinct file from port2/h-mla-ds41's r3d_ds41_elem.hip (worker H's eight
  * other bodies) so the two branches merge additively; the naming decision is in the unit's header.

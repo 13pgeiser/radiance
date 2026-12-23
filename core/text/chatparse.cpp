@@ -2903,8 +2903,23 @@ struct ReplyStream::Impl {
             if (F.name_open) return open_name_byte(p);
             const size_t k = F.ns_core.size();
             if (name.size() >= k && name.compare(name.size() - k, k, F.ns_core) == 0) {
-                const std::string nm = name.substr(0, name.size() - k);
+                std::string nm = name.substr(0, name.size() - k);
                 auto it = P.by_name.find(nm);
+                if (it == P.by_name.end() && !F.f.call_channel_open.empty()) {
+                    /* Channel-addressed formats (e.g. Muse Glimmer) whose template shows
+                     * `ns.tool` examples sometimes double a bare tool name as `tool.tool`. */
+                    const size_t dot = nm.find('.');
+                    if (dot != std::string::npos && dot > 0 && nm.size() == 2 * dot + 1 &&
+                        nm.compare(0, dot, nm, dot + 1, dot) == 0) {
+                        auto it2 = P.by_name.find(nm.substr(0, dot));
+                        if (it2 != P.by_name.end()) {
+                            nm.resize(dot);
+                            name = nm + F.ns_core;
+                            it = it2;
+                            lenient();
+                        }
+                    }
+                }
                 tool = it == P.by_name.end() ? -1 : (int)it->second;
                 if (tool < 0 && (nm.empty() || nm.find('<') != std::string::npos)) {
                     fail_attempt();
@@ -4544,8 +4559,8 @@ struct ReplyStream::Impl {
      *   with_prefix=false: `to=<NAME><|message|>`
      * Returns 1 on complete match (`*end` past `<|message|>`, `*recip` = `<NAME>`),
      * 0 on a valid partial prefix reaching `s.size()`, -1 on mismatch. */
-    static int match_muse_header(std::string_view s, size_t pos, bool with_prefix, bool allow_any,
-                                 size_t* end, std::string_view* recip) {
+    int match_muse_header(std::string_view s, size_t pos, bool with_prefix, bool allow_any,
+                          size_t* end, std::string_view* recip) {
         static constexpr std::string_view kEom   = "<|eom|>";
         static constexpr std::string_view kStart = "<|start|>assistant";
         static constexpr std::string_view kTo    = "to=";
@@ -4586,7 +4601,21 @@ struct ReplyStream::Impl {
         const std::string_view name = s.substr(name_start, k - name_start);
         if (k == s.size()) return muse_recip_prefix_ok(name, allow_any) ? 0 : -1;
         if (!muse_recip_ok(name, allow_any)) return -1;
-        const int m = lit(k, kMsg);
+        int m = lit(k, kMsg);
+        if (m < 0 && allow_any && name != "self" && name != "user" &&
+            name != "commentary" && P.by_name.count(std::string(name)) &&
+            !F.section_open_core.empty()) {
+            /* Muse can spell a tool's message delimiter with a space and ASCII bars.
+             * Require an ATEM section opener before treating it as framing. */
+            m = lit(k, "< |message|>");
+            if (m == 1) {
+                size_t next = k;
+                while (next < s.size() && is_ws((unsigned char)s[next])) {
+                    if (++next - k > kMaxHeaderWs) return -1;
+                }
+                m = lit(next, F.section_open_core);
+            }
+        }
         if (m <= 0) return m;
         if (end) *end = k;
         if (recip) *recip = name;

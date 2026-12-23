@@ -719,6 +719,15 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
      * included) for a delayed ACK, which is latency on every token for no throughput gain at
      * these write sizes. */
     svr.set_tcp_nodelay(true);
+    /* httplib's default socket option is SO_REUSEPORT where the platform has it. With it, a
+     * second server of the same user binds the port this one listens on without an error, and
+     * the kernel splits the connections between the two; and the TIME_WAIT connections this
+     * server leaves on its port refuse a program that binds with SO_REUSEADDR alone until they
+     * expire. SO_REUSEADDR alone still lets a restart bind over the last run's TIME_WAIT
+     * connections, and refuses the bind of a port with a live listener. */
+    svr.set_socket_options([](socket_t sock) {
+        httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
+    });
 
     const int nt = idle_workers(o.n_threads);
     const size_t most = (size_t)std::max<int64_t>(o.max_threads, nt);

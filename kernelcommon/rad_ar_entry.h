@@ -533,8 +533,9 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
      * see. The declared bound is untouched - it is the acceptance bound, checked at every entry - and
      * a whole-message instance gets a slot that holds it, as before. my_stage and locpack scale with
      * the slot, so they shrink with it. */
-    const long long cap_numel = whole || max_numel * in->esize <= kSlotCapBytes
-                                    ? max_numel : kSlotCapBytes / in->esize;
+    const long long slot_cap = (!host && world == 4) ? (16LL << 20) : kSlotCapBytes;
+    const long long cap_numel = whole || max_numel * in->esize <= slot_cap
+                                    ? max_numel : slot_cap / in->esize;
     in->slot_bytes = align16((long)cap_numel * in->esize);
     /* The window is what the slot was sized for, fixed here: the slot itself may grow below (the
      * two-rank coded form, the weighted two-shot's shard pair), and a window read back from the
@@ -1424,18 +1425,66 @@ extern "C" int RAD_AR_FN(rad_ar_gather_4rank)(const RadArgs* a, RadStream s) {
     if (rc != RAD_OK) return rc;
     /* One handshake, placement after it local: the release is the one-shot's. */
     const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const long wcap = in->window;
+    if (wcap <= 0) return RAD_E_SHAPE;
+    const long e = in->esize;
+    auto launch_win = [&](long inp, long out, long n, long wrow, long wdp, long wsp, bool last) -> int {
+        const long ew = last ? early : 0L;
 #if RAD_AR_EXTENDED
-    traffic_all(in, c.numel, kTrGather);
+        traffic_all(in, n, kTrGather);
 #endif
-    RAD_AR_TRY("ar_gather_4rank",
-        RAD_AR_FN(ar_gather_4rank)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
-                            in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
-                            in->my_scratch, in->my_flags, in->my_seq, in->slot16,
-                            c.inp, c.out, c.numel, in->dtype, in->rank, (long)row,
-                            (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq, c.pub,
-                            early, early ? in->gate_ctr : 0L, (long)dpitch, (long)spitch,
-                            ar_chain(a, c.numel)));
-    return early ? RAD_LINK_ENDED : RAD_OK;
+        RAD_AR_TRY("ar_gather_4rank",
+            RAD_AR_FN(ar_gather_4rank)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+                                inp, out, n, in->dtype, in->rank, wrow,
+                                (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq, c.pub,
+                                ew, ew ? in->gate_ctr : 0L, wdp, wsp,
+                                ar_chain(a, n)));
+        return ew ? RAD_LINK_ENDED : RAD_OK;
+    };
+    if (c.numel <= wcap) {
+        return launch_win(c.inp, c.out, c.numel, (long)row, (long)dpitch, (long)spitch, true);
+    }
+    if (row <= 0) {
+        const long align_e = 16 / e;
+        const long step = wcap - (wcap % align_e);
+        if (step <= 0) return RAD_E_SHAPE;
+        for (long off = 0; off < c.numel; off += step) {
+            const long n = (c.numel - off < step) ? (c.numel - off) : step;
+            const bool last = (off + n >= c.numel);
+            const int ret = launch_win(c.inp + off * e, c.out + off * e, n, 0L, c.numel, 0L, last);
+            if (ret != RAD_OK) return ret;
+        }
+        return RAD_OK;
+    }
+    const long sp = spitch > 0 ? (long)spitch : (long)row;
+    const long dp = dpitch > 0 ? (long)dpitch : 4L * (long)row;
+    const long M = c.numel / (long)row;
+    if (row <= wcap) {
+        const long rstep = wcap / (long)row;
+        for (long r0 = 0; r0 < M; r0 += rstep) {
+            const long rm = (M - r0 < rstep) ? (M - r0) : rstep;
+            const bool last = (r0 + rm >= M);
+            const int ret = launch_win(c.inp + r0 * sp * e, c.out + r0 * dp * e, rm * (long)row,
+                                       (long)row, (long)dpitch, (long)spitch, last);
+            if (ret != RAD_OK) return ret;
+        }
+        return RAD_OK;
+    }
+    const long align_e = 16 / e;
+    const long cstep = wcap - (wcap % align_e);
+    if (cstep <= 0) return RAD_E_SHAPE;
+    for (long m = 0; m < M; ++m) {
+        for (long c0 = 0; c0 < (long)row; c0 += cstep) {
+            const long cw = ((long)row - c0 < cstep) ? ((long)row - c0) : cstep;
+            const bool last = (m + 1 == M) && (c0 + cw >= (long)row);
+            const int ret = launch_win(c.inp + (m * sp + c0) * e, c.out + (m * dp + c0) * e,
+                                       cw, 0L, (long)row, 0L, last);
+            if (ret != RAD_OK) return ret;
+        }
+    }
+    return RAD_OK;
 }
 
 extern "C" int RAD_AR_FN(rad_ar_gather_8rank)(const RadArgs* a, RadStream s) {
@@ -1906,6 +1955,16 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_4rank_exact)(const RadArgs* a, RadStream
     return RAD_OK;
 }
 
+#if RAD_AR_EXTENDED
+enum { kAr8CodedMinBytes = 4 << 20, kAr8CodedNbCap = 16 };
+static bool ar8_coded(const RadArgs* a, const ArInst* in, long numel, const int* weights) {
+    if (in->host || in->dtype != 0) return false;
+    const long long pin = RAD_AR_FN(pgeti_or)(a->p, a->n_p, "coded", -1);
+    const bool want = pin >= 0 ? pin != 0 : (long long)numel * in->esize >= kAr8CodedMinBytes;
+    return want && r4d_ar_twoshot_8rank_coded_ok(numel, in->dtype, weights, in->slot16);
+}
+#endif
+
 extern "C" int RAD_AR_FN(rad_ar_twoshot_8rank_exact)(const RadArgs* a, RadStream s) {
     ArCall c;
     int rc = ar_setup(a, &c, 1);
@@ -1933,8 +1992,39 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_8rank_exact)(const RadArgs* a, RadStream
     const long long form = RAD_AR_FN(pgeti_or)(a->p, a->n_p, "form", RAD_AR_SYM(AR8_FORM_LOCKSTEP));
     if (form < RAD_AR_SYM(AR8_FORM_LOCKSTEP) || form > RAD_AR_SYM(AR8_FORM_SPLIT)) return RAD_E_INVAL;
 #if RAD_AR_EXTENDED
+    if (ar8_coded(a, in, c.numel, weights) && form == RAD_AR_SYM(AR8_FORM_LOCKSTEP) && !timeline) {
+        RAD_AR_CFG_T cfgv;
+        RAD_AR_FN(cfg_ar)(a, &cfgv);
+        int nb = c.nblocks;
+        if (cfgv.nblocks <= 0) {
+            const bool ov = RAD_AR_FN(pgeti_or)(a->p, a->n_p, "overlap", 0) > 0;
+            const int cap = std::min(in->max_blocks, ov ? 8 : (int)kAr8CodedNbCap);
+            nb = nb_for(sh_max, cap);
+            if (nb > in->max_blocks) nb = in->max_blocks;
+        }
+        traffic_twoshot(in, c.numel, weights, kTrCoded, 122, 160);
+        RAD_AR_TRY("ar_twoshot_8rank_exact (coded)",
+            r4d_ar_twoshot_8rank_exact_coded(in->peer_scratch, in->peer_flags, in->my_scratch,
+                                             in->my_flags, in->my_seq, in->slot16, c.inp, c.out,
+                                             c.numel, in->rank, (long)(uintptr_t)s, nb,
+                                             RAD_AR_SYM(AR_CODED_THREADS), c.drain, c.acq, c.pub,
+                                             weights, (long)pieces, ar_chain(a, c.numel)));
+        return RAD_OK;
+    }
     traffic_twoshot(in, c.numel, weights, kTrTwoShot);
-#endif
+    RAD_AR_TRY("ar_twoshot_8rank_exact",
+        r4d_ar_twoshot_8rank_exact_c(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                     in->peer_scratch[3], in->peer_scratch[4], in->peer_scratch[5],
+                                     in->peer_scratch[6],
+                                     in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                     in->peer_flags[3], in->peer_flags[4], in->peer_flags[5],
+                                     in->peer_flags[6],
+                                     in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+                                     c.inp, c.out, c.numel, in->dtype, in->rank,
+                                     (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
+                                     c.pub, weights, (long)pieces, (long)timeline, (long)form,
+                                     ar_chain(a, c.numel)));
+#else
     RAD_AR_TRY("ar_twoshot_8rank_exact",
         RAD_AR_FN(ar_twoshot_8rank_exact)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                    in->peer_scratch[3], in->peer_scratch[4], in->peer_scratch[5],
@@ -1946,6 +2036,7 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_8rank_exact)(const RadArgs* a, RadStream
                                    c.inp, c.out, c.numel, in->dtype, in->rank,
                                    (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
                                    c.pub, weights, (long)pieces, (long)timeline, (long)form));
+#endif
     return RAD_OK;
 }
 
@@ -3512,14 +3603,17 @@ extern "C" int RAD_AR_FN(ar_init_windows)(RadInitFn init) {
            init == RAD_AR_FN(rad_ar_hc_wide_win_init) || init == RAD_AR_FN(rad_ar_hc_wide_win_host_init);
 }
 
+extern "C" int RAD_AR_FN(rad_ar_wres_write_4rank)(const RadArgs*, RadStream);
 extern "C" int RAD_AR_FN(ar_row_decl_ok)(RadInitFn init, RadLaunchFn launch) {
     if (!RAD_AR_FN(ar_init_windows)(init)) return 1;
     return launch == RAD_AR_FN(rad_ar_oneshot_2rank_exact) ||
            launch == RAD_AR_FN(rad_ar_oneshot_2rank_wht6) ||
            launch == RAD_AR_FN(rad_ar_gather_2rank) ||
+           launch == RAD_AR_FN(rad_ar_gather_4rank) ||
            launch == RAD_AR_FN(rad_ar_oneshot_3rank_exact) ||
            launch == RAD_AR_FN(rad_ar_oneshot_4rank_exact) ||
            launch == RAD_AR_FN(rad_ar_twoshot_4rank_exact) ||
+           launch == RAD_AR_FN(rad_ar_wres_write_4rank) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_quant_fp8) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g_4rank) ||

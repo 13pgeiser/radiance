@@ -337,7 +337,7 @@ typedef struct RadBuildCtx {
     int      draft_head_off;
     /* --expert-split: the routed experts a layer each rank holds, comma-separated counts in rank
      * order ("104,88,104,88"), for a plugin that gives each rank whole experts
-     * (arch/common/rad_expert_split.h). Null or empty: the even split. A plugin without expert
+     * (rad_expert_split.h). Null or empty: the even split. A plugin without expert
      * parallelism ignores it. */
     const char* expert_split;
     /* --dspark-walk: nonzero asks a DSpark drafter to walk its Markov tables over the whole
@@ -536,6 +536,10 @@ typedef struct RadWeightDecl {
 } RadWeightDecl;
 
 rad_weight rad_decl_weight(RadBuilder* b, const char* name, const RadWeightDecl* d);
+
+/* True only for two byte-identical, plain BF16 matrices of this shape in mapped containers.
+ * Compares the full payload at declare. Unknown sources and runtime adapters return false. */
+int rad_same_bf16_matrix(RadBuilder* b, const char* lhs, const char* rhs, int64_t rows, int64_t cols);
 
 /* A stored weight's encoding, its logical extents in `shape` (RAD_MAX_RANK entries, may be null)
  * and its rank in `rank` (may be null). RAD_OK, or RAD_E_NOTFOUND when the model has no such
@@ -1343,6 +1347,10 @@ typedef struct RadGeneratorDecl {
     int32_t     train_steps;
     int32_t     beta_schedule;
     int32_t     zero_snr;
+    /* The three below are shared with a flow-matching model (train_steps 0), which may declare
+     * `samplers` and the two defaults too: its step op then reads the request's sampler and step
+     * per entry the same way, and the request's scheduler places the steps on the flow schedule
+     * (RAD_GEN_SCHED_SIMPLE or RAD_GEN_SCHED_BETA; see schedule_flow_beta). */
     uint32_t    samplers;
     int32_t     default_sampler;
     int32_t     default_scheduler;
@@ -1445,23 +1453,34 @@ enum { RAD_GEN_ROPE_GRID = 0, RAD_GEN_ROPE_QWEN = 1 };
 /* RadGeneratorDecl::beta_schedule: betas linear in sqrt(beta) (Stable Diffusion's
  * "scaled_linear"), or linear in beta. */
 enum { RAD_GEN_BETAS_SCALED_LINEAR = 0, RAD_GEN_BETAS_LINEAR = 1 };
-/* A discrete-time model's samplers, as k-diffusion (and ComfyUI) name and define them. */
+/* A model's samplers, as k-diffusion (and ComfyUI) name and define them. A discrete-time model
+ * serves the first three; a flow-matching model (train_steps 0) may declare any of them through
+ * RadGeneratorDecl::samplers -- its step op (flow_sampler) then takes the request's sampler and
+ * step per entry (RadGenBatch), and euler runs the plain flow Euler step, euler_ancestral
+ * ComfyUI's sample_euler_ancestral_RF (eta 1) and er_sde ComfyUI's sample_er_sde (max_stage 3,
+ * s_noise 1). Additive: the ids and names only grow. */
 enum {
     RAD_GEN_SAMPLER_EULER           = 0,   /* "euler" */
     RAD_GEN_SAMPLER_EULER_ANCESTRAL = 1,   /* "euler_ancestral", eta 1 */
     RAD_GEN_SAMPLER_DPMPP_2M        = 2,   /* "dpmpp_2m" */
-    RAD_GEN_SAMPLER_COUNT           = 3
+    RAD_GEN_SAMPLER_ER_SDE          = 3,   /* "er_sde": ComfyUI has no per-model default, but the
+                                            * Anima model card recommends it (arch/anima) */
+    RAD_GEN_SAMPLER_COUNT           = 4
 };
 /* ... and its schedulers, ComfyUI's: "normal" (timesteps evenly spaced, the last at the smallest
- * sigma), "karras" (rho 7), "exponential", "sgm_uniform" (normal without its last point) and
- * "simple" (the table read at even strides). */
+ * sigma), "karras" (rho 7), "exponential", "sgm_uniform" (normal without its last point),
+ * "simple" (the table read at even strides) and "beta" (ComfyUI's beta_scheduler: rint of the
+ * beta(0.6, 0.6) quantile times the table's length, so its steps are indices into the model's
+ * sigma_grid table, generally not among "simple"'s points; a flow-matching model serves "simple"
+ * and "beta" alone). Additive: the ids and names only grow. */
 enum {
     RAD_GEN_SCHED_NORMAL      = 0,
     RAD_GEN_SCHED_KARRAS      = 1,
     RAD_GEN_SCHED_EXPONENTIAL = 2,
     RAD_GEN_SCHED_SGM_UNIFORM = 3,
     RAD_GEN_SCHED_SIMPLE      = 4,
-    RAD_GEN_SCHED_COUNT       = 5
+    RAD_GEN_SCHED_BETA        = 5,
+    RAD_GEN_SCHED_COUNT       = 6
 };
 
 int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d);
@@ -1529,9 +1548,10 @@ int rad_lora_alias(RadBuilder* b, const char* native, const char* from, const ch
 /* Is checkpoint tensor `src` a runtime-LoRA target of this build? 1 when an adapter configured
  * for this startup targets it, 0 otherwise (no adapter, a different module, a tower, the drafter,
  * or a generator source outside a declared root). The same predicate as lora::source_targeted:
- * the leaf of a `.weight` name. A plugin asks before the weight exists, and sets a LoRA-only
- * declaration (the plain bf16 view of a rotated int8 trunk weight) only on 1. Null or an empty
- * name is 0. Additive export; RAD_ABI_VERSION does not move. */
+ * the leaf of a `.weight` name. A plugin asks before the weight exists, so it can choose a
+ * declaration only when an adapter is configured on 1 (the gated attention and DFlash2 decline
+ * their fused q|k|v GEMM for a targeted q, k or v, so each projection is its own adapter site).
+ * Null or an empty name is 0. Additive export; RAD_ABI_VERSION does not move. */
 int rad_lora_source_targeted(RadBuilder* b, const char* src);
 
 /* ================================================================== the audio generator */
@@ -1716,6 +1736,14 @@ int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d);
  * Optional, after the generator's declaration. Additive export; RAD_ABI_VERSION does not move. */
 enum { RAD_AUDIO_SPEECH = 1, RAD_AUDIO_MUSIC = 2 };
 int rad_audio_kind(RadBuilder* b, int32_t kind);
+
+/* The audio generator's own voices a request's `voice` may name, which its card and GET
+ * /v1/audio/voices list: `n_voices` distinct non-empty names (copied), NULL for none. `voice_free`
+ * 1: other names are taken too (a model that voices any name it is given). Either needs `{voice}`
+ * in a template. Optional, after the generator's declaration. Additive export; RAD_ABI_VERSION does
+ * not move. */
+int rad_audio_voices(RadBuilder* b, const char* const* voices, int32_t n_voices,
+                     int32_t voice_free);
 
 /* ================================================================== the video generator */
 /* A program that makes a video and its soundtrack from text: a text encoder reads the prompt, one
@@ -1940,6 +1968,17 @@ typedef struct RadVideoGenDecl {
 } RadVideoGenDecl;
 
 int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d);
+
+/* Rolling-window long video and keyframes with references for the video generator this program
+ * declares. `max_long_chunks` > max_chunks: a request longer than max_chunks is split into
+ * overlapping windows of at most max_chunks chunks, each continuing the last from its tail latents
+ * (rad_video_gen_cont); 0 for single-window only. `long_overlap_chunks`: the overlap between
+ * adjacent windows (0: 2, or max_chunks - 1 when fewer), less than max_chunks; long windows need
+ * `frames_tail` >= 0. `keyframes_with_refs` 1: first_frame / last_frame may come with ref_* media
+ * (task ref2va). Optional, after the generator's declaration. Additive export; RAD_ABI_VERSION does
+ * not move. */
+int rad_video_long(RadBuilder* b, int64_t max_long_chunks, int32_t long_overlap_chunks,
+                   int32_t keyframes_with_refs);
 
 /* The step and guidance ranges the model's authors recommend for the image or video generator
  * this program declares, which its card states (image_recommended_steps and
@@ -2331,6 +2370,15 @@ typedef struct RadArchProbe {
      * carries. The engine raises the default --max-num-batched-tokens to it, so such a request is
      * not refused for a step sized for chunked prompts; an operator-given value is kept. */
     int64_t step_rows;
+
+    /* ---- appended after ABI 52 (GLP fold-site control vectors) */
+    /* The name GLP vector files give this architecture ("dsv41"), set by a plugin that applies a
+     * control vector at GLP's `hc_fold_pre_engram` site: the mean over the residual copies
+     * projected where a layer's write folds in, and the attention output projected with the same
+     * direction stack. Such a plugin takes only GLP files for that site, and the loader holds them
+     * to the format's reader rules (core/cvec.h). Null: the llama.cpp `controlvector` format,
+     * projected after each layer's write. */
+    const char* control_vector_glp;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);
@@ -2496,6 +2544,18 @@ typedef struct RadChatFormat {
      * reasoning_anywhere set; anything else is refused. NULL or "": the answer has no close of its
      * own. */
     const char* content_close;
+
+    /* A format whose calls are messages of their own (Muse Glimmer's channels): a call section
+     * follows a header call_channel_open NAME call_channel_close ("to=", "<|message|>"), and a
+     * message after the first opens behind the boundary reasoning_close holds before content_open
+     * ("<|eom|><|start|>assistant "). Read by the grammar of a reply that must call (tool_choice
+     * "required" or a named function): reasoning, if any, runs to the boundary, then a declared
+     * tool's header and its section; parallel calls repeat boundary, header and section. So the
+     * reply can neither answer nor write commentary. Both set, with section_open, content_open
+     * and a reasoning_close that ends in content_open. NULL or "": calls share the reply's
+     * message. */
+    const char* call_channel_open;
+    const char* call_channel_close;
 } RadChatFormat;
 
 /* Return the format, or NULL for "derive it from the chat template". Called once at startup. */

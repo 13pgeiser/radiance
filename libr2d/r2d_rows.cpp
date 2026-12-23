@@ -11,6 +11,7 @@
 #include "rad_row_macros.h"
 
 #include <dirent.h>
+#include <unistd.h>
 
 #include <cstdio>
 #include <cstring>
@@ -939,6 +940,7 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
  * other machine declines, which is how one installation carries a library per family: the loader
  * unloads this one and carries on with the rest. */
 extern "C" int rad_plugin_open(void) {
+    if (::access("/dev/kfd", R_OK | W_OK) != 0) return RAD_E_UNSUPPORTED;
     DIR* d = opendir("/sys/class/kfd/kfd/topology/nodes");
     if (!d) return RAD_E_UNSUPPORTED;
     bool found = false;

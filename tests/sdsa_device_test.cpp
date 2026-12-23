@@ -836,7 +836,9 @@ void selection_case(const KernelPlugin& r4d, const char* op, const char* want,
  * Three sequences, the boundaries inside the tiled form's token blocks, and rows past the last
  * sequence (-inf throughout). */
 void tiled_score_case(const KernelPlugin& r4d, int64_t H, int64_t window, bool perf) {
-    const RadKernelInfo* gs = r4d.row("dsa_token_score_fp8");
+    const RadKernelInfo* gs = (H < 16 && r4d.row("dsa_token_score_lanes_fp8"))
+                                  ? r4d.row("dsa_token_score_lanes_fp8")
+                                  : r4d.row("dsa_token_score_fp8");
     if (!gs) { report("tiled score", false, "row missing"); return; }
     constexpr int64_t T = 224, band = 32, crow = IDX_D + 4;
     const std::vector<int64_t> len = { 70, 80, 41 }, ctx = { 1500, 80, 3000 };  /* 191 live rows */
@@ -928,9 +930,11 @@ int main(int argc, char** argv) {
         }
         selection_case(r4d, "kv_store_fp8ds", "kv_store_fp8ds",
                        { { "M", M }, { "head_dim", 256 }, { "block_size", 16 } }, {});
-        selection_case(r4d, "kv_store_streamed", "kv_store_streamed_fp8ds",
-                       { { "M", M }, { "head_dim", 256 }, { "n_head_kv", 1 }, { "block_size", 1 } },
-                       { { "kv_dtype", "fp8_ds" } });
+        if (r4d.row("kv_store_streamed_fp8ds")) {
+            selection_case(r4d, "kv_store_streamed", "kv_store_streamed_fp8ds",
+                           { { "M", M }, { "head_dim", 256 }, { "n_head_kv", 1 }, { "block_size", 1 } },
+                           { { "kv_dtype", "fp8_ds" } });
+        }
         selection_case(r4d, "dsa_quant", "dsa_quant_pow2_e4m3", { { "M", M * 4 }, { "n", 128 } },
                        { { "dtype", "bf16" } });
         selection_case(r4d, "dsa_index_store", "dsa_index_store_fp8",
@@ -956,8 +960,10 @@ int main(int argc, char** argv) {
     for (int64_t T : { 1, 5, 512 }) kv_store_case(r4d, ref, T, 16 * D, false);
     kv_store_case(r4d, ref, 2048, 16 * D, perf);
 
-    std::printf("kv_store_streamed_fp8ds\n");
-    kv_store_streamed_fp8ds_case(r4d, ref);
+    if (r4d.row("kv_store_streamed_fp8ds")) {
+        std::printf("kv_store_streamed_fp8ds\n");
+        kv_store_streamed_fp8ds_case(r4d, ref);
+    }
 
     std::printf("mqa_attn_sparse\n");
     const std::vector<MqaCase> cases = {

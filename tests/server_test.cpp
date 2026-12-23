@@ -5043,6 +5043,21 @@ TEST(a_responses_request_becomes_the_chat_request_it_means) {
                  R"({"input":"x","tools":[{"type":"namespace","name":"crm","tools":[{"type":"custom","name":"raw"}]}]})",
                  lim, &chat, &echo, &e), RAD_E_UNSUPPORTED);
     CHECK_EQ(e.status, 400);
+
+    /* Malformed historical function_call arguments wrap into valid JSON so replay continues. */
+    CHECK_OK(responses_to_chat(R"({
+        "model":"m",
+        "input":[
+          {"role":"user","content":"Call probe with 42."},
+          {"type":"function_call","call_id":"c_bad","name":"probe","arguments":"{\"value\":42"},
+          {"type":"function_call_output","call_id":"c_bad","output":"Invalid JSON; retry."}]})",
+        lim, &chat, &echo, &e));
+    {
+        const json c_bad = json::parse(chat);
+        const std::string a = c_bad["messages"][1]["tool_calls"][0]["function"]["arguments"];
+        const json parsed = json::parse(a);
+        CHECK_EQ(parsed.value("_raw", ""), std::string("{\"value\":42"));
+    }
     CHECK_EQ(e.param, std::string("tools[].tools"));
 
     Fixture f;

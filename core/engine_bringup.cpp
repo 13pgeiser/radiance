@@ -7,6 +7,10 @@
 #include "engine_priv.h"
 #include <dlfcn.h>
 #include "rad_internal.h"
+/* The expert-split grammar and the routed-expert kernels' contract on a per-rank count
+ * (rad_expert_split_kernel_refusal): a split no kernel can serve is refused at startup, not at the
+ * first request. Shared by the core and the architecture plugins as an ABI header. */
+#include <rad_expert_split.h>
 #include "engine_hostmem.h"
 #include "gpu_family.h"
 #include "hf_model.h"
@@ -326,22 +330,25 @@ static void report_pool_refusal(int rank, int device, const Pools& pools, const 
         bool lifted = false;
         const int64_t cap = amdgpu_pin_cap(&lifted);
         /* With room under both limits the refusal is not about size; do not advise shrinking. */
-        const int64_t pool = cfg.host_pool_total_mib() * 1024 * 1024;
+        const int64_t pool = cfg.host_pool_total_mib_for_rank(rank) * 1024 * 1024;
         std::string tables, advice = "Lower --host-pool-mib";
         if (cfg.embedding_host_mib) {
             tables += fmt(" and the token embedding's %lld MiB", (long long)cfg.embedding_host_mib);
             advice += ", keep the embedding on the card with --embedding-placement vram";
         }
         if (cfg.tower_host_mib) {
-            tables += fmt(" and the encoder towers' %lld MiB", (long long)cfg.tower_host_mib);
+            tables += fmt(" and the encoder towers' %lld MiB (shared)", (long long)cfg.tower_host_mib);
             advice += ", keep the encoder towers on the card with --vision-tower-placement vram";
         }
-        const int64_t want = (int64_t)cfg.tp * pool + pinned + mapped;
+        const int64_t want = (int64_t)cfg.tp * (cfg.host_pool_mib + cfg.embedding_host_mib) * 1024 * 1024 +
+                             cfg.tower_host_mib * 1024 * 1024 + pinned + mapped;
         const bool fits = avail >= 0 && want <= avail && (lifted || (cap > 0 && want <= cap));
         RAD_ERR("host: --host-pool-mib %lld%s is %d rank(s)' pools together, %s pinned; this "
                 "process had taken %s of pinned host memory before rank %d's pool. The amdgpu "
                 "driver caps what every process together pins at %s, and %s of RAM is available. %s",
-                (long long)(cfg.host_pool_mib * cfg.tp), tables.c_str(), cfg.tp, humanb((int64_t)cfg.tp * pool).c_str(),
+                (long long)(cfg.host_pool_mib * cfg.tp), tables.c_str(), cfg.tp,
+                humanb((int64_t)cfg.tp * (cfg.host_pool_mib + cfg.embedding_host_mib) * 1024 * 1024 +
+                       cfg.tower_host_mib * 1024 * 1024).c_str(),
                 humanb(pinned + mapped).c_str(), rank,
                 lifted    ? "no limit (amdgpu.no_system_mem_limit)"
                 : cap > 0 ? fmt("%s (RAM less 1/64 and 1.5 GiB)", humanb(cap).c_str()).c_str()
@@ -667,12 +674,12 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
             return RAD_E_INVAL;
         }
         std::string why;
-        const int64_t pin = (int64_t)cfg_.tp * align_up(tower_max, (int64_t)MiB);
+        const int64_t pin = align_up(tower_max, (int64_t)MiB);
         if (!lockable_room(pin, pools_still + (int64_t)cfg_.tp * cfg_.embedding_host_mib * MiB,
                            host_margin_bytes(), false, &why)) {
-            RAD_ERR("--vision-tower-placement ram: the encoder towers (%s a rank, pinned on every "
-                    "rank) cannot be held in host memory: %s. Use vram.", humanb(tower_max).c_str(),
-                    why.c_str());
+            RAD_ERR("--vision-tower-placement ram: the encoder towers (%s, shared across %d "
+                    "rank(s)) cannot be held in host memory: %s. Use vram.",
+                    humanb(tower_max).c_str(), cfg_.tp, why.c_str());
             return RAD_E_NOMEM;
         }
     }
@@ -683,8 +690,8 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     std::string ng_why;
     /* The fastest tier with room: the card (every rank holds the whole table), then a RAM copy,
      * then the container. */
-    const int64_t still = (int64_t)cfg_.tp * cfg_.host_pool_total_mib() * MiB +
-                          cfg_.prefix_cache_mib * MiB + host_late;
+    const int64_t still = (int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib) * MiB +
+                          cfg_.tower_host_mib * MiB + cfg_.prefix_cache_mib * MiB + host_late;
     int64_t need = align_up(ngram_bytes, (int64_t)2 << 20);
     const char* copy = ngram_device ? "a pinned copy the card reads" : "a locked copy";
     /* ram=DIR: the copy is a file other engines map too. One already complete costs this engine
@@ -1013,6 +1020,24 @@ int Engine::read_metadata() {
     meta_.n_expert        = geti("n_expert", 0);
     meta_.n_expert_used   = geti("n_expert_used", 0);
     meta_.n_expert_shared = geti("n_expert_shared", 0);
+    /* A configured expert-split whose per-rank count no routed-expert kernel accepts is refused
+     * here, at startup, naming the rank, its count and the rule -- not on the first request, where
+     * a rank that refuses mid-step leaves its peers waiting in the all-reduce (a 2-rank world hung
+     * until the 60 s watchdog exited: 506,6 gave rank 1 six experts against top_k 10, and
+     * moe_gemm_mxfp4a8 refuses `top > ne`). A list that does not parse is the block's own refusal
+     * at declare (the block names it); this adds the kernel's floor, which the block does not
+     * check. It runs before load_plugins(), so whether this model's architecture plugin honours
+     * RadBuildCtx::expert_split is not known here; the check therefore applies to every model
+     * with routed experts (n_expert > 0), whether or not its plugin reads the key. */
+    if (meta_.n_expert > 0 && !cfg_.expert_split.empty()) {
+        const std::string why = rad_expert_split_kernel_refusal(
+            meta_.n_expert, cfg_.tp, meta_.n_expert_used, 2, cfg_.expert_split.c_str(),
+            kRadExpertLimitsGroupedGemm);
+        if (!why.empty()) {
+            RAD_ERR("%s: %s", cfg_.model.c_str(), why.c_str());
+            return RAD_E_INVAL;
+        }
+    }
     meta_.rms_eps         = getf("rms_eps", 1e-6);
     meta_.rope_theta      = getf("rope_theta", 10000.0);
     /* 1 (abi/rad_builder.h): rotary scaling and its type come from the free-form keys. A
@@ -1439,7 +1464,8 @@ int Engine::declare() {
     RAD_TRY(lora_targets());
     /* KL mode measures the trunk (core/kld.h): a drafter writes no scored rows and a prefix hit
      * would skip positions the reference holds, so both are off, and an explicit depth is refused
-     * rather than ignored. The tower stays off the card; the corpus is text. */
+     * rather than ignored. The tower stays off the card unless --mm-max-patches is given: a corpus
+     * with pictures (core/kld.h) needs it. */
     if (cfg_.kld()) {
         if (cfg_.n_spec > 0) {
             RAD_ERR("--num-speculative-tokens %d: the KL mode scores the trunk's own rows and "
@@ -1940,6 +1966,13 @@ int Engine::declare() {
             }
         }
         std::string why;
+        if (pb.control_vector_glp && cfg_.control_vector_slots > 0) {
+            /* Slots fold a strength into the rows and take additive and llama.cpp files, none of
+             * which a GLP fold site applies. */
+            RAD_ERR("--control-vector-slots: the '%s' plugin applies GLP fold-site files, which "
+                    "load only through --control-vector", plugins_.arch_plugin.c_str());
+            return RAD_E_UNSUPPORTED;
+        }
         if (cfg_.control_vector_slots > 0) {
             /* A table of slots, uploaded to while serving. */
             RAD_TRY(cvec_slots_bringup(proj_path, tried));
@@ -1948,7 +1981,7 @@ int Engine::declare() {
                     cfg_.control_vector.c_str(), tried.c_str());
             return RAD_E_NOTFOUND;
         } else if (control_vector_load(proj_path, arch, meta_.n_embd, meta_.n_layers, &cvec_,
-                                       &why) != RAD_OK) {
+                                       &why, {}, pb.control_vector_glp, meta_.name) != RAD_OK) {
             RAD_ERR("--control-vector %s: %s", cfg_.control_vector.c_str(), why.c_str());
             cvec_ = ControlVector{};
             return RAD_E_INVAL;
@@ -2454,6 +2487,23 @@ int Engine::plan() {
             arena_plan_bytes(r->program, nullptr, &f.arena);
             f.statics = wf.statics;
             f.experts = wf.experts;
+            f.expert_spare = wf.expert_spare;
+            /* This rank's routed experts under --expert-split, and the least a routed-expert
+             * kernel accepts (2, or the model's top_k: the grouped MXFP4 GEMM refuses top_k >
+             * n_expert). The per-card report names the smaller card's count and suggests the most
+             * it could hold; both stay 0 for an even split, whose division is the block's. */
+            if (wf.routed && meta_.n_expert > 0) {
+                int64_t ne = 0, ne_base = 0;
+                bool given = false;
+                const bool ok = rad_expert_split(
+                    meta_.n_expert, cfg_.tp, r->index, 2,
+                    cfg_.expert_split.empty() ? nullptr : cfg_.expert_split.c_str(),
+                    &ne, &ne_base, &given);
+                /* A configured list's count, not an even split's: the even division is the
+                 * block's own, and the core would be guessing at it. */
+                if (ok && given) f.expert_count = ne;
+                f.expert_least = std::max<int64_t>(2, meta_.n_expert_used);
+            }
             wfs.push_back(wf);
             /* The cache lends where units move and the pool can return blocks in place. */
             f.lends = VMem::supported() && !cfg_.deterministic &&
@@ -2802,6 +2852,28 @@ int Engine::plan() {
         rank_cfg_.assign(ranks_.size(), cfg_);
         kv_planned_tokens_ = 0;
         /* kMiB is shared in core/rad_internal.h. */
+        /* Each card sized by its own memory (core/mem/vram_budget.cpp): on cards of different
+         * capacity under an uneven --expert-split, the larger card's surplus is already in its own
+         * weights pool, so it keeps more experts resident. The cache stays common. This subsume the
+         * arena and named-headroom re-splits below (per_card used each card's own arena and
+         * headroom), so those are skipped; the cheaper-rank KV re-split still layers on top, since
+         * it only shrinks this rank's cache and frees more for its weights. */
+        const bool per_card = !vb.per_card.empty();
+        if (per_card) {
+            for (size_t i = 0; i < ranks_.size() && i < vb.per_card.size(); ++i) {
+                const RankBudget& rb = vb.per_card[i];
+                rank_cfg_[i].vram_weights_mib = rb.weights_mib;
+                rank_cfg_[i].vram_kv_mib      = rb.kv_mib;
+                RAD_INFO("vram: card %d sized by its own memory: weights %lld MiB (the common split "
+                         "gave %lld), kv %lld MiB (common); %s of its experts resident%s",
+                         ranks_[i]->device, (long long)rb.weights_mib,
+                         (long long)cfg_.vram_weights_mib, (long long)rb.kv_mib,
+                         humanb(rb.experts).c_str(),
+                         rb.expert_off > 0
+                             ? fmt(", %s off the card", humanb(rb.expert_off).c_str()).c_str()
+                             : ", all of them");
+            }
+        }
         int64_t kv_max = 0;
         for (const VramFacts& f : facts) kv_max = std::max(kv_max, f.kv_ceiling);
         std::vector<size_t> cheaper;
@@ -2855,8 +2927,9 @@ int Engine::plan() {
                 continue;
             }
             const int64_t cap = facts[i].statics + expert_vram_floor(wfs[i], 0);
+            const int64_t from_mib = rank_cfg_[i].vram_weights_mib;
             const RankSplit rs =
-                vram_budget_rank_split(cfg_.vram_weights_mib, cfg_.vram_kv_mib, need, cap);
+                vram_budget_rank_split(from_mib, cfg_.vram_kv_mib, need, cap);
             if (!rs.resplit) {
                 RAD_INFO("%s; its pools stay the common split: it needs all %lld MiB of the common "
                          "pool to page the common %lld tokens", costs.c_str(),
@@ -2869,7 +2942,7 @@ int Engine::plan() {
             RAD_INFO("%s, so its KV pool pages the common %lld tokens in %lld MiB instead of %lld; "
                      "its weights pool grows %lld -> %lld MiB (every weight resident wants %s)%s",
                      costs.c_str(), (long long)T, (long long)rs.kv_mib, (long long)cfg_.vram_kv_mib,
-                     (long long)cfg_.vram_weights_mib, (long long)rs.weights_mib,
+                     (long long)from_mib, (long long)rs.weights_mib,
                      humanb(cap).c_str(),
                      rs.unusable_mib > 0
                          ? fmt(", and %lld MiB stay unclaimed", (long long)rs.unusable_mib).c_str()
@@ -2877,7 +2950,7 @@ int Engine::plan() {
         }
         /* A named card's larger reserve determines the common TP split. Other cards may spend
          * their additional room on experts without changing the KV coverage shared by all ranks. */
-        if (!cfg_.card_headroom_mib.empty() && cfg_.placement == "expert_tiered") {
+        if (!per_card && !cfg_.card_headroom_mib.empty() && cfg_.placement == "expert_tiered") {
             for (size_t i = 0; i < facts.size(); ++i) {
                 const int64_t spare = broker_
                     ? (grant.expert_extra.empty() ? 0 : grant.expert_extra[i] / kMiB)
@@ -2916,7 +2989,7 @@ int Engine::plan() {
          * plans no attention buffers) was charged the larger one by the common split. The
          * difference is program arithmetic, not a reading, and goes to its weights pool, up to all
          * of its weights resident: the same move as the KV re-split above. */
-        for (size_t i = 0; i < facts.size() && cfg_.placement == "expert_tiered"; ++i) {
+        for (size_t i = 0; i < facts.size() && !per_card && cfg_.placement == "expert_tiered"; ++i) {
             const int64_t saved = std::max<int64_t>(vb.arena - facts[i].arena, 0) / kMiB;
             const int64_t cap =
                 (facts[i].statics + expert_vram_floor(wfs[i], 0) + kMiB - 1) / kMiB;
@@ -2948,10 +3021,26 @@ int Engine::plan() {
             for (int64_t o : over) room -= o;
             std::string rows;
             for (size_t i = 0; i < ranks_.size(); ++i) {
-                const RankStage st = vram_budget_rank_stage(
-                    rank_cfg_[i].vram_weights_mib, facts[i].statics, facts[i].experts,
-                    facts[i].expert_layer_max, std::max<int64_t>(room, 0));
-                if (st.stage > 0) {
+                const int64_t r_on =
+                    std::max<int64_t>(rank_cfg_[i].vram_weights_mib * kMiB - facts[i].statics, 0);
+                const int64_t r_lend = facts[i].lends
+                    ? std::max<int64_t>(0, rank_cfg_[i].vram_kv_mib * kMiB - facts[i].kv_one) : 0;
+                const int64_t r_off = std::max<int64_t>(0, facts[i].experts - (r_on + r_lend));
+                const bool r_heavy = facts[i].experts > 0 && r_off * 3 > facts[i].experts * 2 &&
+                                     cfg_.max_tok <= 2048;
+                const RankStage st = r_heavy
+                    ? RankStage{ .stage = 0, .weights_mib = rank_cfg_[i].vram_weights_mib,
+                                 .pool_mib = 0, .off_card = r_off, .no_room = false }
+                    : vram_budget_rank_stage(
+                          rank_cfg_[i].vram_weights_mib, facts[i].statics, facts[i].experts,
+                          facts[i].expert_layer_max, std::max<int64_t>(room, 0));
+                if (r_heavy && facts[i].expert_layer_max > 0) {
+                    RAD_INFO("prefill ring: rank %d skipped (%s of %s experts off-card on "
+                             "single-pass prefill; zero-copy streaming keeps the ring VRAM in "
+                             "resident experts)",
+                             ranks_[i]->index, humanb(r_off).c_str(),
+                             humanb(facts[i].experts).c_str());
+                } else if (st.stage > 0) {
                     RAD_INFO("prefill ring: rank %d leaves %s of its experts off the card, so its "
                              "ring is two buffers of %s, out of its experts: its weights pool "
                              "%lld -> %lld MiB, and its host pool holds %lld MiB more (%lld MiB of "
@@ -2974,7 +3063,8 @@ int Engine::plan() {
                              ranks_[i]->index);
                 }
                 rows += fmt("%srank %d %s", i ? ", " : "", ranks_[i]->index,
-                            st.stage > 0 ? humanb(st.stage).c_str()
+                            r_heavy ? "none (heavy spill)"
+                            : st.stage > 0 ? humanb(st.stage).c_str()
                             : st.no_room ? "none (no host-pool room)" : "none (all resident)");
             }
             decide("prefill staging", rows,
@@ -3040,7 +3130,7 @@ int Engine::plan() {
         int s = RAD_OK;
         {
             TpCardPause pause({ r->device });
-            s = r->pools.configure(rc, props.vram_bytes);
+            s = r->pools.configure(rc, props.vram_bytes, nullptr, nullptr, r->index);
         }
         RAD_INFO("pools:\n%s", r->pools.fit_report().c_str());
         if (s < 0) {

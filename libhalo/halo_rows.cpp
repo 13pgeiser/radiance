@@ -28,6 +28,7 @@
 #include "rad_row_macros.h"
 
 #include <dirent.h>
+#include <unistd.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -5137,6 +5138,7 @@ extern "C" int rad_plugin_uses_generic(void) { return 1; }
  * resolve kernels without the engine's code-object check, and a library for an absent card would
  * choose the stored form of every weight it has a row for. */
 extern "C" int rad_plugin_open(void) {
+    if (::access("/dev/kfd", R_OK | W_OK) != 0) return RAD_E_UNSUPPORTED;
     const char* root = "/sys/class/kfd/kfd/topology/nodes";
     DIR* d = opendir(root);
     if (!d) return RAD_E_UNSUPPORTED;

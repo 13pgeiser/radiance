@@ -15,6 +15,7 @@
 #endif
 
 #include <dirent.h>
+#include <unistd.h>
 
 #include <cstddef>
 #include <cstdio>
@@ -1336,6 +1337,7 @@ extern "C" int rad_plugin_uses_generic(void) { return 1; }
 
 extern "C" int rad_plugin_open(void)
 {
+    if (::access("/dev/kfd", R_OK | W_OK) != 0) return RAD_E_UNSUPPORTED;
     const char* root = "/sys/class/kfd/kfd/topology/nodes";
     DIR* d = opendir(root);
     if (!d) return RAD_E_UNSUPPORTED;

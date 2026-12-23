@@ -170,14 +170,15 @@ template <int OWN>
 __device__ __forceinline__ int router_sigmoid_row_bias(const float* logits, const float (&b)[OWN],
                                                        int* ids, float* weights, long lp, long ip,
                                                        long wp, int r, int ne, int k, int norm,
-                                                       float factor, int lane) {
+                                                       float factor, int lane, int logit_bias = 0) {
     float p[OWN];
     uint32_t rk[OWN];
 #pragma unroll
     for (int i = 0; i < OWN; ++i) {
         const int e = lane + 32 * i, s = e < ne ? e : 0;
-        p[i] = 1.0f / (1.0f + expf(-logits[(long)r * lp + s]));
-        rk[i] = e < ne ? router_rank_u32(p[i] + b[i]) : 0u;
+        const float lv = logits[(long)r * lp + s];
+        p[i] = 1.0f / (1.0f + expf(-lv));
+        rk[i] = e < ne ? router_rank_u32((logit_bias ? lv : p[i]) + b[i]) : 0u;
     }
     int mine_e = 0;
     for (int j = 0; j < k; ++j) {
@@ -224,7 +225,7 @@ template <int OWN>
 __device__ __forceinline__ int router_sigmoid_row(const float* logits, const float* bias, int* ids,
                                                   float* weights, long lp, long bp, long ip,
                                                   long wp, int r, int ne, int k, int norm,
-                                                  float factor, int lane) {
+                                                  float factor, int lane, int logit_bias = 0) {
     float b[OWN];
 #pragma unroll
     for (int i = 0; i < OWN; ++i) {
@@ -232,7 +233,7 @@ __device__ __forceinline__ int router_sigmoid_row(const float* logits, const flo
         b[i] = bias[(long)s * bp];
     }
     return router_sigmoid_row_bias<OWN>(logits, b, ids, weights, lp, ip, wp, r, ne, k, norm, factor,
-                                        lane);
+                                        lane, logit_bias);
 }
 
 template <int OWN>
@@ -356,12 +357,12 @@ template <int OWN, class CH = GenUnchained>
 __global__ void __launch_bounds__(128)
     router_sigmoid_wave_kernel(const float* logits, const float* bias, int* ids, float* weights,
                                long lp, long bp, long ip, long wp, int m, int ne, int k, int norm,
-                               float factor) {
+                               float factor, int logit_bias) {
     if (CH::on) gen_chain_wait();
     const int lane = threadIdx.x & 31, r = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (r < m)
         (void)router_sigmoid_row<OWN>(logits, bias, ids, weights, lp, bp, ip, wp, r, ne, k, norm,
-                                      factor, lane);
+                                      factor, lane, logit_bias);
     if (CH::on) gen_chain_done();
 }
 
@@ -371,7 +372,7 @@ __global__ void __launch_bounds__(NW * 32)
                                   int32_t* sorted, int32_t* off, int32_t* cnt, uint16_t* gate,
                                   int32_t* inv, long lp, long bp, long ip, long wp, long gp, int m,
                                   int ne, int n_local, int k, int norm, float factor, int base,
-                                  Protect prot) {
+                                  Protect prot, int logit_bias) {
     __shared__ ScatterLds<NW> sl;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     for (int e = threadIdx.x; e < n_local; e += (int)(NW * 32)) sl.cnt[e] = 0;
@@ -386,7 +387,7 @@ __global__ void __launch_bounds__(NW * 32)
     if (CH::on) gen_chain_wait();
     for (int r = wave; r < m; r += (int)NW) {
         const int e = router_sigmoid_row_bias<OWN>(logits, b, ids, weights, lp, ip, wp, r, ne, k,
-                                                   norm, factor, lane) - base;
+                                                   norm, factor, lane, logit_bias) - base;
         if (lane < k)
             sl.e[r * k + lane] =
                 e >= 0 && e < n_local ? sort_place(e, (uint32_t)n_local, prot) : -1;
@@ -705,6 +706,7 @@ extern "C" int gen_rad_router_sigmoid_topk(const RadArgs* a, RadStream stream) {
         bias.stride[0] < 1)
         return RAD_E_SHAPE;
     const int norm = (int)(gen_geti_or(a, "norm", 0) != 0);
+    const int logit_bias = (int)(gen_geti_or(a, "logit_bias", 0) != 0);
     const bool chain = gen_geti_or(a, "chain", 0) != 0;
     const dim3 grid((unsigned)((lg.shape[0] + 3) / 4));
     if (ne <= 9 * 32)
@@ -714,14 +716,14 @@ extern "C" int gen_rad_router_sigmoid_topk(const RadArgs* a, RadStream stream) {
                         grid, dim3(128), 0,
                         (const float*)lg.data, (const float*)bias.data, (int*)ids.data,
                         (float*)w.data, lg.stride[0], bias.stride[0], ids.stride[0], w.stride[0],
-                        (int)lg.shape[0], (int)ne, (int)k, norm, factor);
+                        (int)lg.shape[0], (int)ne, (int)k, norm, factor, logit_bias);
     return GEN_EMIT(stream,
                     (chain ? router_sigmoid_wave_kernel<16, r4dchain>
                            : router_sigmoid_wave_kernel<16, GenUnchained>),
                     grid, dim3(128), 0,
                     (const float*)lg.data, (const float*)bias.data, (int*)ids.data, (float*)w.data,
                     lg.stride[0], bias.stride[0], ids.stride[0], w.stride[0], (int)lg.shape[0],
-                    (int)ne, (int)k, norm, factor);
+                    (int)ne, (int)k, norm, factor, logit_bias);
 }
 
 extern "C" int gen_rad_router_sigmoid_group_topk(const RadArgs* a, RadStream stream) {
@@ -972,6 +974,7 @@ extern "C" int gen_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream s
     const int prc = protect_of(a, nl, &prot);
     if (prc != RAD_OK) return prc;
     const int norm = (int)(gen_geti_or(a, "norm", 0) != 0);
+    const int logit_bias = (int)(gen_geti_or(a, "logit_bias", 0) != 0);
     const int nw = m <= 8 ? 8 : m <= 16 ? 16 : 32;
     const bool chain = gen_geti_or(a, "chain", 0) != 0;
 #define GEN_RSS_I(OWN, NW, INV)                                                                    \
@@ -983,7 +986,7 @@ extern "C" int gen_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream s
                     (int32_t*)cnt->data, gate ? (uint16_t*)gate->data : (uint16_t*)nullptr,        \
                     inv ? (int32_t*)inv->data : (int32_t*)nullptr, lg.stride[0], bias.stride[0],   \
                     ids.stride[0], w.stride[0], (long)gp, (int)m, (int)ne, (int)nl, (int)k, norm,  \
-                    factor, (int)base, prot)
+                    factor, (int)base, prot, logit_bias)
 #define GEN_RSS(OWN, NW)                                                                           \
     do {                                                                                           \
         if (inv) GEN_RSS_I(OWN, NW, true);                                                         \

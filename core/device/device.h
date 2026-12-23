@@ -473,9 +473,12 @@ struct DeviceBackend {
                                  int n_after, const RadEvent* done, int n_done, RadStream s);
     /* ---- rad_xp_after. Null where xp_list is, or RAD_E_UNSUPPORTED with nothing submitted. */
     int     (*xp_after)(int device, RadEvent ev);
-    /* ---- rad_event_dma_complete; null wherever event_dma is. Last, so a backend that fills this
-     * table by position leaves it null. */
+    /* ---- rad_event_dma_complete; null wherever event_dma is. */
     int     (*event_dma_complete)(RadEvent e, RadStream s);
+    /* ---- dev_trim_idle. Null on a backend that keeps no idle card resources. */
+    bool    (*trim_idle)(int device);
+    /* Like vram_used, but only this process's allocations. Null without a process counter. */
+    int     (*process_vram)(int device, int64_t* out);
 };
 
 
@@ -499,6 +502,7 @@ int     dev_peer_access(int self, int peer);
 
 /* The current backend's DeviceBackend::vram_used. */
 int     dev_vram_used(int device, int64_t* out);
+int     dev_process_vram(int device, int64_t* out);
 
 /* The current backend's DeviceBackend::code_mark and code_runs. Without them the mark is 0 and
  * every plugin runs (1). */
@@ -833,6 +837,9 @@ void    dev_stream_counts(int device, int* open, int* idle);
  * caller sees to it that nothing is launched on the card during the call: destroying a queue
  * beside a busy one can reset the card. */
 int     dev_stream_trim(int device, int keep);
+/* Release cached queues, mappings and kernel code. Only after the last engine (including
+ * parked engines) has left, with placement excluded. False if work still needs to drain. */
+bool    dev_trim_idle(int device);
 /* The device this thread last selected with rad_dev_set. */
 int     dev_current();
 /* The container at `path`, by an id for dev_page_source (the same path gives the same id). */
@@ -916,6 +923,8 @@ void rad_dev_flush_stamps(void);
  * but no card runs the host backend instead of failing at the first hipMalloc. Configure decides
  * which kernels are compiled; this decides whether there is a card to run them. */
 const DeviceBackend* hip_backend_if_present(void);
+/* Passive amdgpu counters, in bytes (DRM card total and KFD process allocation). */
+int     read_vram_counter(int fd, int64_t* out);
 /* The HIP backend with streams, events, copies and fills replaced by AQL packets the engine writes
  * itself (aql.cpp). Aborts with the reason on a machine it cannot run on. */
 const DeviceBackend* aql_backend_if_present(void);

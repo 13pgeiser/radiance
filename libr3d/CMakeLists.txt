@@ -77,6 +77,8 @@ set(R3D_UNITS
   "r3d_vocab_bf16|"
   # The vocabulary projection over an int8 head whose rows carry their own bf16 scales.
   "r3d_logits_gemm_i8|"
+  # The vocabulary projection at M <= 16 (the verify step): a wave a weight row, activations in LDS.
+  "r3d_logits_verify_bf16|"
   # The tiled GEMM on the wave-matrix: the compute-dual of the ALU fdot2 tile above.
   "r3d_vocab_bf16_wmma|"
   # The quantised GEMM at prefill heights.
@@ -85,6 +87,7 @@ set(R3D_UNITS
   # per 32 of K, the block's partials scaled at the block boundary.
   "r3d_gemm_mxfp4a8|"
   "r3d_gemm_inta8|"
+  "r3d_gemm_w4a8_skinny|"
   # The wave-matrix arm of the w8a8 grid: V_WMMA_I32_16X16X16_IU8 chains an exact i32 group
   # sub-sum, the group term the reference's. The `impl` point of the dot2 arm's row.
   "r3d_gemm_inta8_wmma|"
@@ -292,6 +295,15 @@ list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_moe_gemm_iqr.hip")
 list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_gemm_iqr.hip")
 list(APPEND R3D_DECLARATION r3d_iqr_layout.cpp r3dh_moe_iqr_layout.cpp r3dh_iqr_layout.cpp)
 list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_logits_vocab.hip")
+
+# libr3d's own host SIMD implementation for the IQR relayout's trellis transpose, compiled for
+# each CPU instruction level and dispatched at runtime.
+include(${CMAKE_CURRENT_LIST_DIR}/../cmake/RadSimdLevels.cmake)
+rad_simd_level_objects(r3dh_hsimd_libr3d
+                       ${CMAKE_CURRENT_SOURCE_DIR}/r3dh_hsimd_kernels.cpp
+                       R3DH_HSIMD_OBJS DEFINE R3DH_HSIMD_LEVEL
+                       INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
+list(APPEND R3D_DECLARATION r3dh_hsimd.cpp ${R3DH_HSIMD_OBJS})
 
 rad_add_plugin(libr3d kernels
   SOURCES     ${R3D_DECLARATION}

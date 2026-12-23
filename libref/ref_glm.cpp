@@ -184,7 +184,7 @@ int swiglu_clamped_impl(const RadArgs* a, bool post_clamp, bool oss = false) {
 }
 
 int ref_router_sigmoid_topk(const RadArgs* a, RadStream) {
-    return router_topk_scored(a, Score::Sigmoid);
+    return router_topk_scored(a, p_int(a, "logit_bias", 0) ? Score::SigmoidLogit : Score::Sigmoid);
 }
 
 /* router_sigmoid_topk with the score function named: "sigmoid", "sqrtsoftplus" (DeepSeek-V4's

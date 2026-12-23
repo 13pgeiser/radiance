@@ -111,7 +111,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `host-mib` / `host-headroom-mib` | auto / `4096` | Pinned host RAM cap or reserve left for OS |
 | `host-floor-mib` | `8192` | Host RAM a fleet of more than one model keeps free beside what it pins (`2048` or more; lowering it risks a host that stops responding while models swap) |
 | `disk-tier` | none | Directory for prefix-cache disk tier and parked models |
-| `queue-reserve` | `8` | Hardware queues reserved per card (`1..24`, ~41 MiB each) |
+| `queue-reserve` | `8` | Hardware queues reserved on each selected card when a model loads, not at idle startup (`1..24`, ~41 MiB each) |
 | `pinned-numa-node` | nearest card | NUMA node preference (or binding) for pinned host pools |
 | `pinned-numa-policy` | `prefer` | `prefer` (`MPOL_PREFERRED`) or `bind` (`MPOL_BIND` to reclaim clean local page cache instead of spilling to a remote NUMA node) |
 
@@ -182,11 +182,31 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `weight-sidecar` | none | Sidecar `.rad` overriding selected weights (`rad-sidecar`) |
 | `expert-profile` / `expert-pin-top` | none | Pin hottest decode experts resident in VRAM |
 | `expert-split` | even | Uneven per-rank expert counts for asymmetric PCIe links; the ranks with the most take the cards with the widest links, whatever order the cards are given in |
+| `per-card-budget` | `off` | Under an uneven `expert-split` on cards of different capacity, `on` sizes each card by its own memory; `off` (the default) keeps the smallest card's budget for every rank |
 | `temp`, `top-p`, `top-k`, `min-p` | model | Default sampler parameters |
 | `reasoning-effort-map` | `{}` | Rewrite requested reasoning-effort names before applying defaults |
 | `reasoning-effort-budgets` | `{}` | Per-effective-effort thinking ranges, e.g. `{low: {min-tokens: 64, max-tokens: 1024}}` |
 | `debug-graph`, `debug-selection`, `debug-placement` | `false` | Print resolved graph/kernels/placement and exit |
 | `autodiagnose` | `false` | Run automated self-verification (greedy determinism, op-repeat, op-oracle vs `libref`, prefix cache) and exit ([`docs/DIAGNOSE.md`](DIAGNOSE.md)) |
+
+**Per-card budget known limits.** `per-card-budget` re-sizes cards only under
+`placement: expert_tiered`, the one placement that already re-splits per rank; under
+`placement: auto` a per-card world stays on the common (smallest-card) split, because a rank that now fits could pick
+`all_vram` while its peer streams. Three limits are accepted rather than hidden:
+
+- The common weights pool charges the expert slab's spare slots (shadow slots, staging ring, tail
+  pad) on every rank. On a card whose whole expert plane fits, that reserve is not needed by the
+  mover and sits unused inside `vram_weights` (a few hundred MiB); it never blocks an expert from
+  fitting, since the same reserve is what the all-resident cap includes.
+- `gpu-memory-mib` caps the *smallest* card from above (it becomes a common headroom), so under a
+  per-card budget a larger card is sized `its own capacity - that headroom`, not capped at the named
+  figure. Use `gpu-headroom-mib` (or a per-card `card-headroom-mib`) for per-card control.
+- Only the first card of least capacity gets the suggestion line, so a three-card world with two
+  tied smallest cards names one of them. The drafter's own `top_k` is not checked against the split:
+  a model whose draft head routes to more experts than the trunk is refused by the block, not here.
+
+Prefix-cache tier staging and the DSpark KV buffers are charged per card by the same arithmetic
+and have no known defect under a per-card budget.
 
 ### Plugin options
 
@@ -234,7 +254,7 @@ option reads no plugin.
 - **Disaggregated Prefill:** With spare cards, run two engines of the same container inside one fleet — one computing prompts (`handoff-pool-mib`) and one decoding (`prefill-model`), both with `prefix-cache-mib` set — to isolate decode latency from concurrent long-prompt prefills. Set `flex: {kv: {min-tokens: N}}` on both models to pre-back KV capacity and avoid on-demand growth during handoff ([`docs/DISAGG.md`](DISAGG.md)).
 - **Speculative Decoding:** Containers with bundled DFlash2, MTP, DSpark or LiliCorr drafters activate automatically (`num-speculative-tokens: auto`). Set `num-speculative-tokens: 0` to disable, or `draft-window: adaptive` for workloads with variable acceptance rates.
 - **Multi-Card TP:** `tp: 2`, `3`, `4` and `8` are supported (see [`docs/TP3.md`](TP3.md) for arbitrary world sizes). `tp-wire: wht6` reduces all-reduce traffic on PCIe links.
-- **Runtime LoRAs & Control Vectors:** Load LoRAs via `lora:` in YAML or `POST /v1/load_lora_adapter`, then address them as `"model": "<base>:<adapter>"`. On rotated W8A8 trunks, see [`docs/LORA-ROTATED.md`](LORA-ROTATED.md). Control vectors support live updates via `/admin/control-vectors`. `control-vector-file` names one model's exact GGUF instead of automatic discovery (sidecar, model dir, `$RADIANCE_HOME/vectors/`, and the persistent Hugging Face cache `<download-dir>/StillDeadcode/radiance-vectors`, fetched on demand via `scripts/hfget.sh`). Discovery keys vectors by the model's structural identity (`<arch>-<n_embd>-<n_layers>-control-vector.gguf`, with an optional model-name prefix) read from the container header.
+- **Runtime LoRAs & Control Vectors:** Load LoRAs via `lora:` in YAML or `POST /v1/load_lora_adapter`, then address them as `"model": "<base>:<adapter>"`. Adapters bind to plain fp GEMMs and to the rotated int8 / IQR GEMMs (`i8a8h`, `w4a8i8_asym`) of text models and generators alike, applied in the rotated basis with no copy of the weight; see [`docs/LORA-ROTATED.md`](LORA-ROTATED.md). Control vectors support live updates via `/admin/control-vectors`. `control-vector-file` names one model's exact GGUF instead of automatic discovery (sidecar, model dir, `$RADIANCE_HOME/vectors/`, and the persistent Hugging Face cache `<download-dir>/StillDeadcode/radiance-vectors`, fetched on demand via `scripts/hfget.sh`). Discovery keys vectors by the model's structural identity (`<arch>-<n_embd>-<n_layers>-control-vector.gguf`, with an optional model-name prefix) read from the container header.
 
 ---
 
@@ -314,6 +334,12 @@ curl -s localhost:8000/v1/images/generations -H 'Content-Type: application/json'
   | python3 -c 'import sys,json,base64; open("out.png","wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
 ```
 
+A model that declares samplers also takes `"sampler"` and `"scheduler"` on a generation request,
+by ComfyUI's names: `euler`, `euler_ancestral` (which `euler_a` is also accepted as) and `er_sde`,
+with the sigma schedules `simple` and `beta`. A model that declares none answers either field with an
+error, and so does one that does not serve the name asked for -- the sampler's error lists what it
+does serve.
+
 **Video generation (async job):**
 ```sh
 ID=$(curl -s localhost:8000/v1/videos -H 'Content-Type: application/json' \
@@ -367,6 +393,8 @@ An audio model's card states what a request may carry: `audio_kind` (`"speech"`,
 whose `input` is the lyrics), `audio_max_seconds` (the longest `duration`, a piece's on a model
 that cuts its input; without one the model ends the audio itself), `audio_instructions` and
 `audio_instructions_required`, `audio_voice` (a `voice` names one of the model's own),
+`audio_voices` (the model's own voices it declares, `[]` when it lists none), `audio_voice_free`
+(it takes names beyond that list: Ming-3.0-TTS voices any built-in `ip` name, such as `US_Emma`),
 `audio_voice_library` (`GET /v1/audio/voices` lists voices for it), `audio_max_references` and
 `audio_response_formats`.
 
@@ -383,9 +411,10 @@ A request's `"voice": "narrator"` then clones `narrator.wav` with its transcript
 sending them in `references` would. Instructions still direct it on a model that takes both. A
 request's own `references` win, and a name the library doesn't hold is the model's own voice
 (a library name shadows a built-in voice of the same name). `GET /v1/audio/voices` lists the
-library's voices that have both a clip and a transcript, as `{"voices": [...]}`. The model's
-built-in voices are not listed; their names are in the model's documentation. There is no
-default folder.
+library's voices that have both a clip and a transcript, as `{"voices": [...]}`, and the
+model's built-in voices apart, as `"builtin": [...]` (its card's `audio_voices`). A model whose
+voices are open-ended (`audio_voice_free`) lists none there; their names are in its
+documentation. On a multi-model server, `?model=` picks the model. There is no default folder.
 
 **Word times (`/v1/audio/align`):** a forced aligner (Qwen3-ForcedAligner-0.6B) answers where each
 word of a known transcript is spoken. It takes the recording and its text as a form, and an

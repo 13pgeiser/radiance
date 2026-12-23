@@ -1251,7 +1251,7 @@ int Engine::run_server() {
             RAD_TRY(image_bridge.aux.init(aux_vocab_));
             image_bridge.has_aux = true;
         }
-        in.samplers = gd.train_steps > 0 ? gd.samplers : 0;
+        in.samplers = gd.samplers;
         in.default_sampler = gd.default_sampler;
         in.default_scheduler = gd.default_scheduler;
         in.chunk_tokens = gd.chunk_tokens;
@@ -1329,6 +1329,8 @@ int Engine::run_server() {
         in.ref_max = ad.ref_max;
         in.ref_pad_left = ad.ref_pad_left != 0;
         in.split_words = ad.split_words;
+        in.voices = pg.agen_str.voices;
+        in.voice_free = pg.audio_voice_free != 0;
         in.kind = pg.audio_kind == RAD_AUDIO_MUSIC    ? "music"
                   : pg.audio_kind == RAD_AUDIO_SPEECH ? "speech"
                                                       : "";
@@ -1423,6 +1425,8 @@ int Engine::run_server() {
         in.frames_tail = vd.frames_tail;
         in.min_chunks = vd.min_chunks;
         in.max_chunks = vd.max_chunks;
+        in.max_long_chunks = pg.video_long.max_long_chunks;
+        in.keyframes_with_refs = pg.video_long.keyframes_with_refs != 0;
         in.size_multiple = vd.size_multiple;
         in.min_side = vd.min_side;
         in.max_area = vd.max_area;

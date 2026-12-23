@@ -186,6 +186,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
              * pre-existing prefix blocks (if any) at block-id identity. Fresh prompts (ctx == 0)
              * copy zero bytes from the host mirror. */
             kb->handoff_runs.clear();
+            kb->handoff_valid = false;
             if (blocks > 0 && layers > 0 && ks->slots > 0 && ks->slots < blocks) {
                 stage_pipe_drain(c, st, /*sync_stream=*/false);
                 bool ok = wipe_maps(), partial = false, ident = ok;
@@ -217,7 +218,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                 bool ok = wipe_maps(), partial = false, ident = false;
                 kb->stage_dirty = !ok;
                 int64_t filled = 0;
-                if (ok) {
+                if (ok && kb->handoff_valid) {
                     ok = ring_prefill_from_mirror(c, kb, ks, b->kv[i].block_size,
                                                   &partial, &filled, &ident);
                     if (!ok && partial && !wipe_maps()) kb->stage_dirty = true;
@@ -235,6 +236,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                 kb->stage_dirty = false;
             }
             kb->handoff_runs.clear();
+            kb->handoff_valid = false;
         } else if (kb->depth == 1 && b->draft_pass == 0) {
             /* Entering Stage view from Ring view: wipe stale ring residency maps (`res[blk]`)
              * before any staged store runs so streamed store kernels do not see stale ring slots
@@ -253,6 +255,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                     st.src.bytes > 0) {
                     if (kb->handoff_pass_id != st.pass_id) {
                         kb->handoff_runs = kb->stage_runs;
+                        kb->handoff_valid = b->n_out > 0;
                         kb->handoff_pass_id = st.pass_id;
                     }
                     kb->stage_dirty = true;
@@ -739,6 +742,8 @@ int kvstage_run(Ctx* c, int group, int layer, bool after) {
         }
         if (kb->handoff_pass_id != st.pass_id) {
             kb->handoff_runs = kb->stage_runs;
+            if (!b || b->draft_pass == 0 || b->n_out > 0)
+                kb->handoff_valid = (b && b->n_out > 0);
             kb->handoff_pass_id = st.pass_id;
         }
         kb->stage_dirty = true;

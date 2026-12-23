@@ -30,6 +30,7 @@ rad-info --meta model.rad             # metadata table
 rad-info --recipe model.rad           # embedded conversion recipe
 rad-info --plugins                    # list all plugins found in $RADIANCE_HOME, with their options
 rad-info --unreferenced model.rad     # byte ranges reclaimable after --in-place --replace
+rad-info --weights-dump w.bin model.rad   # every weight's identity and plane bytes, to compare files
 ```
 
 ---
@@ -193,3 +194,5 @@ kld:   code                      60000 pos  mean 0.01100  median 0.002500  p99 0
 (The numbers above only show the layout.) Read the tail as well as the mean: a small mean can hide confidently wrong positions, which is why p99.9, p99.99 and the maximum are printed. Give different kinds of text different `source` values and compare the lines; a conversion that damages code or non-English text shows there first. `--kld-lora NAME` scores a runtime adapter named by `--lora` through the same steps.
 
 `--kld-record` and `--kld-ref` exclude each other; `--kld-corpus` belongs to `--kld-record` alone. With `--calib-dir`, a `--kld-record` run also records the calibration statistics over the same corpus (see [`docs/IQR.md`](IQR.md)).
+
+`--kld-progress FILE` (a `--kld-ref` run) starts `FILE` anew and writes one JSON line to it as each document's last position is scored (`doc`, `source`, `row0`, `rows`, `kl_sum`, `top1`, `kl_off`, `t`) and the document's per-position KL (f32) to `FILE.kl`, in the order documents finish, so a watcher can stop a run early. The report and `FILE.rows` are unchanged.

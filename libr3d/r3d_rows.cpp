@@ -55,6 +55,7 @@
 #endif
 
 #include <dirent.h>
+#include <unistd.h>
 
 #include <cstddef>
 #include <cstdio>
@@ -1209,6 +1210,11 @@ static const RadConstraint cGemmQW4A8M16[]  = { C_IN("dtype", "w4a8"),
 static const RadConstraint cGemmQW8A8M16[]  = { C_IN("dtype", "w8a8"),
                                                 C_GE("M", 1), C_LE("M", 16),
                                                 C_DIV("K", 128), C_GE("N", 1) };
+/* The w4a8 decode band again, for the bandwidth kernel (r3d_gemm_w4a8_skinny.hip): the same
+ * constraints as cGemmQW4A8M16, ranked above it. */
+static const RadConstraint cGemmQW4A8Skinny[] = { C_IN("dtype", "w4a8"),
+                                                  C_GE("M", 1), C_LE("M", 16),
+                                                  C_DIV("K", 128), C_GE("N", 1) };
 
 /* The w8a8 wave-matrix arm at prefill heights. 17 <= M <= 127 complements cGemmQW8A8M16's
  * M <= 16, so the two rows never compete for a band. K % 128 is the scale group. */
@@ -2309,6 +2315,9 @@ static const RadConstraint cHaloLogitsGemm[] = { C_GE("M", 1), C_GE("n_vocab", 1
  * band the way the halo pair does. */
 extern "C" int r3dh_rad_logits_gemm_cols(const RadArgs*, RadStream);
 static const RadConstraint cLogitsGemmCols[] = { C_EQ("n_embd", 4096), C_IN("dtype", "bf16") };
+/* r3d_logits_verify_bf16.hip: the head streamed once for up to 16 activation rows, activations in LDS. */
+static const RadConstraint cLogitsVerify[] = { C_GE("M", 2), C_LE("M", 16), C_GE("n_vocab", 65536),
+                                               C_DIV("n_embd", 8), C_IN("dtype", "bf16") };
 /* libhalo's moe_scatter and moe_gather (../libhalo/halo_moe.hip); the native rows stay. */
 extern "C" int halo_rad_moe_scatter(const RadArgs*, RadStream);
 extern "C" int64_t halo_rad_moe_scatter_scratch(const RadArgs*);
@@ -2711,6 +2720,13 @@ static const RadConstraint cDs41PostCollapseNorm[] = {
 
 /* DeepSeek-V4.1's sparse indexer (libr4d's r4d_ds41_sparse.inc): the launch checks of
  * r3d_ds41_sparse.hip. */
+/* The 512-wide latent, at most 1024 window and 2048 selected keys a row (the scalar form keeps
+ * every key in LDS; wider geometries fall to the next smaller head group or are refused). */
+static const RadConstraint cDs41AttnSparseSink[] = {
+    C_GE("M", 1),       C_GE("heads", 1), C_EQ("dim", 512), C_GE("window", 1), C_LE("window", 1024),
+    C_GE("ratio", 0),   C_LE("ratio", 64), C_GE("topk", 0),  C_LE("topk", 2048),
+    C_IN("dtype", "bf16"),
+};
 /* 128-wide index keys held in registers, a slot dim/ratio wide read 16 bytes at a time. */
 static const RadConstraint cDs41IndexScore[] = {
     C_GE("M", 1),     C_GE("heads", 1), C_EQ("dim", 128),      C_GE("ratio", 1), C_LE("ratio", 16),
@@ -3718,6 +3734,12 @@ ROW_DEV_NOTUNE("gemm_nt_q_w4a8_m16", "gemm_nt_q", "gemm",
     "M <= 16, K a multiple of 128; one wave a weight row, 64 codes a lane from two 16-byte loads, the pair fold at the group boundary, the group terms scaled in the epilogue",
     "I8 a in the step order with an f32 scale per row, I4 codes b (two a byte) with an f16 scale per (row, 128 of K), bf16 y, fp32 accumulation; the sub-sums are exact integers under 2^24, and the store is the only narrowing; no zero point, so no a_sum",
     R3D_PRIO_GEMM_FP8, cGemmQW4A8M16, r3d_rad_gemm_nt_q_w4a8_m16, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_w4a8),
+
+ROW_DEV_NOTUNE("gemm_nt_q_w4a8_skinny", "gemm_nt_q", "gemm",
+    "the symmetric 4-bit weight grid at decode: signed int4 codes against int8 activations, the group's integer sub-sum scaled once by the activation's row scale and the weight's group scale",
+    "M <= 16, K a multiple of 128; a wave two weight columns, 32 codes a lane from one 16-byte load, the weight read once for all M rows, x staged in LDS 512 codes a step; the group sub-sum an exact i32 (sudot4), each lane adds its group terms in K-step order (one f32 fma a step), the 16 lanes of a half are summed by a fixed xor tree, and a split-K launch adds its slices in slice order",
+    "I8 a in the step order with an f32 scale per row, I4 codes b (two a byte) with an f16 scale per (row, 128 of K), bf16 y, fp32 accumulation; the sub-sums are exact integers under 2^24, and the store is the only narrowing; no zero point, so no a_sum",
+    R3D_PRIO_GEMM_FP8 + 5, cGemmQW4A8Skinny, r3d_rad_gemm_nt_q_w4a8_skinny, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_w4a8),
 
 ROW_DEV("gemm_nt_q_w8a8_m16", "gemm_nt_q", "gemm",
     "the symmetric 8-bit weight grid at decode: signed int8 codes against int8 activations, the group's integer sub-sum scaled once by the activation's row scale and the weight's group scale",
@@ -4881,6 +4903,11 @@ ROW_DEV_NOTUNE("logits_gemm_bf16_wmma", "logits_gemm", "vocab",
     "17 <= M <= 64, dense rows, n_embd a multiple of 16",
     "bf16 x and lm_head, F32 LOGITS OUT, fp32 accumulate. NOT byte-identical to logits_gemm_bf16: the WMMA summation order differs (opt-in row, off by default)",
     R3D_PRIO_LOGITS_WMMA, cLogitsGemmWmma, halo_rad_logits_gemm_bf16_wmma, nullptr, nullptr, nullptr, r3d_shape_logits_gemm_bf16),
+ROW_DEV_NOTUNE("logits_gemm_bf16_verify", "logits_gemm", "vocab",
+    "the lm_head projection at the verify step: C[M, n_vocab] f32 = x[M, n_embd] @ lm_head[n_vocab, n_embd]^T",
+    "M from 2 to 16, n_vocab >= 65536, n_embd a multiple of 8. A wave a vocabulary column, 4 columns at once, the activation staged to LDS in 512-k chunks and read as 16 B vectors, each weight byte read once for every row",
+    "bf16 x and lm_head, v_dot2_f32_bf16 (two products a rounding), fp32 accumulate k ascending a lane then a 32-lane butterfly, F32 LOGITS OUT; against the halo row about 1e-6 relative",
+    R3D_PRIO_VOCAB_M1 + 12, cLogitsVerify, r3d_rad_logits_gemm_verify_bf16, nullptr, nullptr, nullptr, r3d_shape_logits_gemm_bf16),
 
 ROW_DEV_NOTUNE("logits_gemm_i8", "logits_gemm", "vocab",
     "the lm_head projection over an int8 head: C[M, n_vocab] f32 = x[M, n_embd] @ dequant(W)^T, i8 codes and each row's own bf16 scale per 128 columns in the row's tail",
@@ -5486,6 +5513,17 @@ ROW_DEV_NOTUNE("dspark_walk_step_f32", "dspark_walk_step", "dflash",
 /* ---------------------------------- DeepSeek-V4.1's sparse indexer (r3d_ds41_sparse.hip) -------
  * R3D_PRIO_ONLY. The rows' r4d prose names the WMMA prefill form for index_score; r3d runs the
  * scalar kernel at every height (libref's bits everywhere -- see r3d_ds41_sparse.hip). */
+{ "ds41_attn_sparse_sink_d512_bf16", "attn_sparse_sink", "attn",
+  "latent attention (key = value) over the window keys and selected compressed entries, per-head "
+  "sinks; libref's key order and roundings, so libref's bits at every height",
+  "dim 512, any heads, window <= 1024, topk <= 2048, ratio 0..64; the scalar workgroup form, "
+  "head group 1/2/4/8 by row count, one or two d halves",
+  "bf16 q, caches and out, or an E4M3 compressed cache (latent_format e4m3_e4m3_16: widened as "
+  "read to the bf16 cache's words, its bits in every form); f32 sinks; i32 tables, positions, "
+  "selections",
+  RAD_DOMAIN_DEVICE, R3D_PRIO_ONLY, ROW(cDs41AttnSparseSink), NOTUNE,
+  nullptr, nullptr, r3d_rad_ds41_attn_sparse_sink, nullptr, nullptr, nullptr,
+  r3d_shape_attn_sparse_sink },
 { "ds41_index_score_d128_bf16", "index_score", "attn",
   "indexer score sum_h relu(q_h.k_j) w_h over a paged index cache, libref's roundings and order",
   "dim 128, any heads, ratio 1..16, row_part; a thread an entry (1, 2, 4 or 8 waves an entry "
@@ -5875,6 +5913,7 @@ extern "C" int rad_plugin_uses_generic(void) { return 1; }
  * open, so a container without /dev/kfd sees the CPU node alone; with no topology at all there is
  * no card, and the library declines too. */
 extern "C" int rad_plugin_open(void) {
+    if (::access("/dev/kfd", R_OK | W_OK) != 0) return RAD_E_UNSUPPORTED;
     const char* root = "/sys/class/kfd/kfd/topology/nodes";
     DIR* d = opendir(root);
     if (!d) return RAD_E_UNSUPPORTED;

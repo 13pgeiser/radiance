@@ -86,7 +86,7 @@ An optional `capabilities:` mapping on a model supplies static fields to `/v1/mo
 
 With `server.capabilities-cache: FILE`, each model's capabilities from its last open are written to that file and describe its cold card after a restart, below a declared `capabilities:` mapping. An entry is used only while the engine's version and the model's configuration, cards and file size and modification time are unchanged, so a model needs one load after it is added or changed, or after an upgrade. Put the file on storage that outlives the process.
 
-A generator that is not open answers `GET /v1/loras` from its configuration without loading: the `.safetensors` files under its `lora-dir` and the adapters `lora:` names. It counts as a generator once its capabilities are known, declared or from an earlier open; adapters loaded or unloaded at runtime show once it opens. A generator with adapters states `loras: true` on its card, with `max_loras`, the adapter combinations it holds at once, and `max_lora_rank`, the rank each is sized for (a combination above it is truncated). Each adapter in `GET /v1/loras` states its `rank`, the largest among its modules, read from the file's tensor shapes.
+A generator that is not open answers `GET /v1/loras` from its configuration without loading: the `.safetensors` files under its `lora-dir` and the adapters `lora:` names. It counts as a generator once its capabilities are known, declared or from an earlier open; adapters loaded or unloaded at runtime show once it opens. A generator with adapters states `loras: true` on its card, with `max_loras`, the adapter combinations it holds at once, and `max_lora_rank`, the rank each is sized for (a combination above it is truncated). Each adapter in `GET /v1/loras` states its `rank`, the largest among its modules, read from the file's tensor shapes, and its `sha256`, the lowercase hex SHA-256 of the file as stored (the hash image sites such as Civitai match a picture's adapters by). A file is hashed by a background thread the first time a listing finds it new or changed, so `sha256` is missing from the listings before that finishes; the hash is kept while the file's size and modification time stay the same.
 
 A chat model that is not open answers its token counts (`/v1/chat/completions/input_tokens`, `/v1/responses/input_tokens`, `/v1/messages/count_tokens`) from its tokenizer and chat template without loading, under its configured template options, and the count is the loaded model's. It needs `chat: true` among its known capabilities, declared or from an earlier open. A request the tokenizer alone cannot count (images, audio, files, logprobs, control vectors), or a model without a chat template, loads the model as before, and so does a virtual id. The few models asked last keep their tokenizers in memory, read again once the configuration or file changes.
 
@@ -170,6 +170,26 @@ All fleet admin endpoints require loopback access or a valid API key. The per-mo
 While a model loads, its `/admin/fleet` row and its card in `GET /v1/models` carry `load_progress`, for example `{"phase": "reading", "read_bytes": 21474836480, "total_bytes": 53687091200}`. `phase` is `preparing` (devices, kernels and the plan, before any weight is read), `reading` (its weights, from the container or a checkpoint) or `starting` (its cache and contexts, until it serves). `read_bytes` and `total_bytes` appear once the read is planned and stand still outside `reading`; from a checkpoint they count what is handed to the workers that read it, up to 4 GiB ahead of them. A model that is not loading has no `load_progress`.
 
 ---
+
+## Idle VRAM
+
+For an on-demand server, set `preload: false` on unpinned models and `scheduler.warm-up: false`.
+A full unload releases Radiance's queues on an empty card. Use `park: unload` with `ttl` if
+you want this after an idle timeout; a parked model keeps resources for its return.
+
+ROCm can still keep a utility queue and some VRAM until process exit.
+
+The dashboard's **Model VRAM** counts model allocations only. **Radiance total** (the
+dashed line) is this server's GPU allocation, including open queues, runtime and buffers.
+Queue sizes are estimates; the runtime figure is what remains of the process total after
+models and queues. **Other apps & driver** is the rest of the card's usage. The counters
+can briefly disagree during loads and unloads. Without process accounting, the dashboard
+labels the remainder **Unattributed**.
+
+In `/admin/fleet`, each card reports `used_bytes` (card-wide) and `process_bytes` (this
+server) when the driver provides them. Linux KFD uses host process IDs, so a server in a
+private PID namespace omits `process_bytes`. `free_bytes` remains the allocation budget
+on active cards, which can differ from physical free memory.
 
 ## Current Limitations
 

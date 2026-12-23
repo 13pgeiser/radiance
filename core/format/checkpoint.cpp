@@ -4,6 +4,7 @@
 #include "lq_ggml_planes.h"
 #include "rad_plugin.h"
 #include "../rad_internal.h"
+#include "../lora/scaling.h"
 
 #include "util/json.h"
 
@@ -509,6 +510,30 @@ int meta_from_params_json(const std::string& dir, MetaOwn* out) {
     m.n_expert        = gi("moe.num_experts", 0);
     m.n_expert_used   = gi("moe.num_experts_per_tok", 0);
     m.n_expert_shared = m.n_expert ? gi("moe.num_shared_experts", 0) : 0;
+    /* Validate optional per-layer routed expert width overrides (`moe.expert_hidden_dim_per_layer.<L>`).
+     * The scalar `moe.expert_hidden_dim` stays intact for uniform containers and for shared_ff. */
+    {
+        static constexpr std::string_view kPfx = "moe.expert_hidden_dim_per_layer.";
+        for (size_t i = 0; i < out->keys.size(); ++i) {
+            const std::string& k = out->keys[i];
+            if (!k.starts_with(kPfx)) continue;
+            const char* sfx = k.c_str() + kPfx.size();
+            char* ke = nullptr;
+            const long long lay = std::strtoll(sfx, &ke, 10);
+            if (!*sfx || !ke || *ke || lay < 0) {
+                RAD_ERR("%s: invalid per-layer expert width key '%s'", path.c_str(), k.c_str());
+                return RAD_E_FORMAT;
+            }
+            const char* vs = out->vals[i].c_str();
+            char* ve = nullptr;
+            const long long w = std::strtoll(vs, &ve, 10);
+            if (!*vs || !ve || *ve || w <= 0) {
+                RAD_ERR("%s: '%s' is '%s'; expected a positive integer", path.c_str(), k.c_str(),
+                        vs);
+                return RAD_E_FORMAT;
+            }
+        }
+    }
     m.n_ff            = gi("hidden_dim", 0);
     m.n_vocab     = gi("vocab_size", 0);
     m.n_ctx_train = gi("max_position_embeddings", 0);
@@ -1245,7 +1270,13 @@ int Checkpoint::open_diffusers() {
         std::unordered_map<std::string, std::string> owner;
         RAD_TRY(shard_list(lm_dir, lm_dir + "/model.safetensors.index.json", false, &shards,
                            &owner));
-        for (const auto& sh : shards) RAD_TRY(add_shard(sh, "", owner.empty() ? nullptr : &owner));
+        for (const auto& sh : shards) {
+            if (allow_missing_shards_ && !path_exists(sh)) {
+                missing_shards_.push_back(sh);
+                continue;
+            }
+            RAD_TRY(add_shard(sh, "", owner.empty() ? nullptr : &owner));
+        }
         RAD_TRY(meta_from_config_json(lm_dir, &meta_));
         RAD_TRY(meta_merge_generation_config(lm_dir, &meta_));
     }
@@ -3318,7 +3349,13 @@ int Checkpoint::open_safetensors(const std::string& path) {
         RAD_TRY(shard_list(dir_, is_index ? path : dir_ + "/model.safetensors.index.json",
                            is_index, &shards, &owner));
     }
-    for (const auto& sh : shards) RAD_TRY(add_shard(sh, "", owner.empty() ? nullptr : &owner));
+    for (const auto& sh : shards) {
+        if (allow_missing_shards_ && !path_exists(sh)) {
+            missing_shards_.push_back(sh);
+            continue;
+        }
+        RAD_TRY(add_shard(sh, "", owner.empty() ? nullptr : &owner));
+    }
 
     const std::string& md = meta_dir_.empty() ? dir_ : meta_dir_;
     /* A Mistral-native release states its geometry in params.json and ships no config.json; a
@@ -4770,9 +4807,14 @@ int Checkpoint::add_lora(const std::string& path, double strength,
     if (map_json && lora_map_read(*map_json, &strips, &rules) < 0) return RAD_E_FORMAT;
     for (const char* pre : kLoraPrefixes) strips.push_back(pre);
 
-    /* PEFT's `target_parameters` (LoRA on a stacked expert parameter): adapter_config.json beside
-     * the adapter lists the parameters, and the safetensors names only their parent module. */
+    /* PEFT's adapter_config.json beside the adapter. Its `target_parameters` (LoRA on a stacked
+     * expert parameter) list the parameters, and the safetensors names only their parent module.
+     * Its `lora_alpha` (with `r`, `use_rslora`, `rank_pattern`, `alpha_pattern`) states the scale
+     * as the runtime loader reads it (lora::read_adapter_scaling), so a merged adapter runs at the
+     * scale a served one does. */
     std::vector<std::string> tparams;
+    lora::AdapterScaling cfg_scaling;
+    bool has_cfg_scaling = false;
     {
         const std::filesystem::path dir = std::filesystem::is_directory(path, ec)
                                               ? std::filesystem::path(path)
@@ -4781,10 +4823,25 @@ int Checkpoint::add_lora(const std::string& path, double strength,
         if (std::filesystem::exists(cfg, ec)) {
             Json j;
             std::string why;
-            if (read_checkpoint_json(cfg, &j, &why) == RAD_OK && j.is_object() &&
-                j.contains("target_parameters") && j["target_parameters"].is_array())
+            if (read_checkpoint_json(cfg, &j, &why) != RAD_OK || !j.is_object()) {
+                RAD_ERR("lora: %s: %s", cfg.c_str(), why.empty() ? "not a JSON object" : why.c_str());
+                return RAD_E_FORMAT;
+            }
+            if (j.contains("target_parameters") && j["target_parameters"].is_array())
                 for (const auto& t : j["target_parameters"])
                     if (t.is_string()) tparams.push_back(t.get<std::string>());
+            if (j.contains("lora_alpha")) {
+                if (lora::read_adapter_scaling(j, cfg, &cfg_scaling, &why) != RAD_OK) {
+                    RAD_ERR("lora: %s", why.c_str());
+                    return RAD_E_FORMAT;
+                }
+                has_cfg_scaling = true;
+                RAD_INFO("lora     %s: lora_alpha %g, r %lld%s%s from adapter_config.json",
+                         path.c_str(), cfg_scaling.alpha, (long long)cfg_scaling.r,
+                         cfg_scaling.rslora ? ", rsLoRA (alpha / sqrt(r))" : "",
+                         cfg_scaling.rank_pattern.empty() && cfg_scaling.alpha_pattern.empty()
+                             ? "" : ", with rank_pattern / alpha_pattern");
+            }
         }
     }
 
@@ -4919,6 +4976,63 @@ int Checkpoint::add_lora(const std::string& path, double strength,
                 }
             }
         }
+        /* One pair's scale at its tensors' rank r. adapter_config.json's rules when it states
+         * lora_alpha, which a `.alpha` tensor or __metadata__.alpha must then agree with; else
+         * the `.alpha` tensor, else __metadata__.alpha, over r; else 1. Times the strength.
+         * `param` is the parameter's own ".name" when the config lists it in target_parameters
+         * (PEFT matches the patterns against the parameter's full name then), else "". */
+        auto pair_scale = [&](const Pair& p, int64_t r, const std::string& param,
+                              float* scale) -> int {
+            *scale = (float)strength;
+            if (p.al) {
+                const int64_t n_el = p.al->shape.empty() ? 1 : p.al->numel();
+                if (n_el != 1 || !p.al->data ||
+                    (p.al->dtype != RAD_F32 && p.al->dtype != RAD_BF16 && p.al->dtype != RAD_F16)) {
+                    RAD_ERR("lora: '%s.alpha' is not a single number", p.module.c_str());
+                    return RAD_E_FORMAT;
+                }
+            }
+            if (!has_cfg_scaling) {
+                if (p.al)
+                    *scale *= rad_load_f32(p.al->data, p.al->dtype, 0) / (float)r;
+                else if (has_file_alpha)
+                    *scale *= (float)(file_alpha / (double)r);
+                return RAD_OK;
+            }
+            /* The module as the runtime loader names it: the first base_model.model. removed. */
+            std::string mod = p.module;
+            if (const size_t at = mod.find("base_model.model."); at != std::string::npos)
+                mod.erase(at, 17);
+            mod += param;
+            const int64_t cr = cfg_scaling.rank_of(mod);
+            const double  ca = cfg_scaling.alpha_of(mod);
+            if (cr != r) {
+                RAD_ERR("lora: '%s' has rank %lld, but adapter_config.json states %lld "
+                        "(r / rank_pattern)", p.module.c_str(), (long long)r, (long long)cr);
+                return RAD_E_FORMAT;
+            }
+            /* The config's alpha as the stated one is stored (bf16 / f16 / f32), so an alpha that
+             * only rounds differently is not a disagreement. */
+            const uint32_t sdt = p.al ? p.al->dtype : (uint32_t)RAD_F32;
+            uint8_t cb[4];
+            rad_store_f32(cb, sdt, 0, (float)ca);
+            const float stated = p.al ? rad_load_f32(p.al->data, p.al->dtype, 0)
+                                      : (float)file_alpha;
+            if ((p.al || has_file_alpha) && rad_load_f32(cb, sdt, 0) != stated) {
+                RAD_ERR("lora: '%s' states alpha %g in %s but %g in adapter_config.json; which "
+                        "one the adapter was trained at is not known; correct or remove the wrong one",
+                        p.module.c_str(), (double)stated,
+                        p.al ? "its .alpha tensor" : "__metadata__", ca);
+                return RAD_E_FORMAT;
+            }
+            *scale *= (float)cfg_scaling.scale(ca, r);
+            if (!std::isfinite(*scale)) {
+                RAD_ERR("lora: module %s: alpha %g over rank %lld is no finite f32 scale "
+                        "(at strength %g)", p.module.c_str(), ca, (long long)r, strength);
+                return RAD_E_FORMAT;
+            }
+            return RAD_OK;
+        };
         for (Pair& p : pairs) {
             if (!p.a && !p.b) continue;
             if (!p.b) {
@@ -4994,6 +5108,7 @@ int Checkpoint::add_lora(const std::string& path, double strength,
              * a rank-3 [E, N, K] tensor, A [E r, K] and B [N, E r]. */
             if (tg.empty() && !tparams.empty()) {
                 const SrcTensor* X = nullptr;
+                std::string param;
                 int hits = 0;
                 for (const std::string& tp : tparams)
                     for (const std::string* m : { &norm, &norm2 })
@@ -5004,7 +5119,7 @@ int Checkpoint::add_lora(const std::string& path, double strength,
                             if (!W)
                                 for (const char* pre : kLoraCkptPrefixes)
                                     if ((W = find(std::string(pre) + tp)) != nullptr) break;
-                            if (W && W != X) { X = W; ++hits; }
+                            if (W && W != X) { X = W; param = tp.substr(m->size()); ++hits; }
                             break;
                         }
                 if (hits > 1) {
@@ -5041,16 +5156,8 @@ int Checkpoint::add_lora(const std::string& path, double strength,
                         return RAD_E_UNSUPPORTED;
                     }
                     const int64_t r = A.shape[0] / E;
-                    float scale = (float)strength;
-                    if (p.al) {
-                        if (!p.al->data || (p.al->shape.empty() ? 1 : p.al->numel()) != 1) {
-                            RAD_ERR("lora: '%s.alpha' is not a single number", p.module.c_str());
-                            return RAD_E_FORMAT;
-                        }
-                        scale *= rad_load_f32(p.al->data, p.al->dtype, 0) / (float)r;
-                    } else if (has_file_alpha) {
-                        scale *= (float)(file_alpha / (double)r);
-                    }
+                    float scale = 0.0f;
+                    RAD_TRY(pair_scale(p, r, param, &scale));
                     LoraPatch lp{ &A, &B, 0, K, scale };
                     lp.n_expert = E;
                     lp.r = r;
@@ -5115,18 +5222,13 @@ int Checkpoint::add_lora(const std::string& path, double strength,
                         (long long)B.shape[0]);
                 return RAD_E_FORMAT;
             }
-            float scale = (float)strength;
-            if (p.al) {
-                const int64_t n_el = p.al->shape.empty() ? 1 : p.al->numel();
-                if (n_el != 1 || !p.al->data ||
-                    (p.al->dtype != RAD_F32 && p.al->dtype != RAD_BF16 && p.al->dtype != RAD_F16)) {
-                    RAD_ERR("lora: '%s.alpha' is not a single number", p.module.c_str());
-                    return RAD_E_FORMAT;
-                }
-                scale *= rad_load_f32(p.al->data, p.al->dtype, 0) / (float)r;
-            } else if (has_file_alpha) {
-                scale *= (float)(file_alpha / (double)r);
-            }
+            /* target_parameters may also name a plain module's `weight`, in full or by its end. */
+            std::string param;
+            for (const std::string& tp : tparams)
+                if (tp.ends_with(".weight") && ("." + norm2 + ".weight").ends_with("." + tp))
+                    param = ".weight";
+            float scale = 0.0f;
+            RAD_TRY(pair_scale(p, r, param, &scale));
             /* Record lazy LoraPatch descriptors instead of materializing W + scale * B @ A into
              * `owned_`. `piece_f32` / `ckpt_plane_rows` evaluate them on the fly in row bands. */
             int64_t off = 0;
@@ -5140,11 +5242,17 @@ int Checkpoint::add_lora(const std::string& path, double strength,
         }
         opened.push_back(std::move(st));
     }
+    float lo = staged.front().patch.scale, hi = lo;
+    for (const StagedPatch& sp : staged) {
+        lo = std::min(lo, sp.patch.scale);
+        hi = std::max(hi, sp.patch.scale);
+    }
     for (auto& st : opened) lora_files_.push_back(std::move(st));
     for (const StagedPatch& sp : staged) tensors_[sp.tensor_idx].loras.push_back(sp.patch);
     if (merged)
         merged->insert(merged->end(), staged_merged.begin(), staged_merged.end());
-    RAD_INFO("lora     %s: %d tensor(s) merged at strength %g", path.c_str(), n_merged, strength);
+    RAD_INFO("lora     %s: %d tensor(s) merged at strength %g, effective scale %s", path.c_str(),
+             n_merged, strength, lo == hi ? fmt("%g", lo).c_str() : fmt("%g to %g", lo, hi).c_str());
     return RAD_OK;
 }
 
